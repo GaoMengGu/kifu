@@ -230,6 +230,112 @@
       error && h(Muted, { className: "text-destructive" }, error));
   }
 
+  // ── projects: when was work done, and how long ──────────────────────
+  // Data: /projects (Hermes' own project store + the keyword overlay) and /projects/<key>
+  // (kifu turn occupancy, git commits, kanban agent runs). Effort, not reach and not cost.
+  const HOURS_SHADE = (hours) =>
+    hours <= 0 ? "bg-muted"
+      : hours <= 1 ? "bg-primary/25"
+      : hours <= 2 ? "bg-primary/45"
+      : hours <= 4 ? "bg-primary/70"
+      : "bg-primary";
+
+  function Heatmap({ days, weeks }) {
+    const today = new Date();
+    const start = new Date(today);
+    start.setDate(start.getDate() - (weeks * 7 - 1));
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));   // back to a Monday
+    const iso = (d) => d.toISOString().slice(0, 10);
+    const cols = [];
+    let cursor = new Date(start);
+    while (cursor <= today) {
+      const col = [];
+      const first = new Date(cursor);
+      for (let i = 0; i < 7; i++) {
+        const key = iso(cursor);
+        col.push(cursor <= today ? { key, hours: (days[key] || 0) / 60 } : null);
+        cursor.setDate(cursor.getDate() + 1);
+      }
+      cols.push({ first, col });
+    }
+    const monthOf = (d) => d.toLocaleString(undefined, { month: "short" });
+    return h("div", { className: "overflow-x-auto" },
+      h("div", { className: "flex gap-[3px]" }, cols.map(({ first, col }, i) => {
+        const label = first.getDate() <= 7 ? monthOf(first) : "";
+        return h("div", { key: i, className: "flex flex-col gap-[3px]" },
+          h("div", { className: "h-3 text-[9px] leading-3 text-muted-foreground" }, label),
+          col.map((cell, r) => h("div", {
+            key: r,
+            title: cell ? `${cell.key}: ${cell.hours ? cell.hours.toFixed(1) + " h" : "nothing"}` : "",
+            className: `h-3 w-3 rounded-[2px] ${cell ? HOURS_SHADE(cell.hours) : ""}`,
+          })));
+      })),
+      h("div", { className: "mt-2 flex items-center gap-1 text-xs text-muted-foreground" },
+        "less",
+        [0, 1, 2, 4, 8].map((hrs, i) => h("div", { key: i, className: `h-3 w-3 rounded-[2px] ${HOURS_SHADE(hrs)}` })),
+        "more · a square is a day, shaded by hours worked"));
+  }
+
+  function ProjectDetail({ projectKey }) {
+    const [{ loading, error, data }] = useAsync(
+      () => SDK.fetchJSON(`${API}/projects/${encodeURIComponent(projectKey)}`), [projectKey]);
+    if (loading) return h(Muted, null, "Measuring…");
+    if (error) return h(Note, { message: error, tone: "error" });
+    const t = data.totals;
+    const hours = (m) => `${Math.floor(m / 60)} h ${String(Math.round(m % 60)).padStart(2, "0")}`;
+    const sessions = Object.entries(data.sessions || {})
+      .sort((a, b) => b[1].minutes - a[1].minutes).slice(0, 6);
+    return h("div", { className: "space-y-4" },
+      h("div", { className: "grid grid-cols-2 gap-3 sm:grid-cols-4" },
+        h(Stat, { label: "your time", value: hours(t.minutes), sub: `${t.days_worked} day(s)` }),
+        h(Stat, { label: "agent time", value: hours(t.agent_minutes), sub: "machine, not yours" }),
+        h(Stat, { label: "commits", value: String(t.commits), sub: t.first ? `${t.first} → ${t.last}` : "—" }),
+        h(Stat, { label: "board", value: (data.project && data.project.board) || "—",
+                  sub: data.project && data.project.keywords_guessed ? "keywords guessed" : "" })),
+      h(C.Card, null, h(C.CardContent, { className: "p-4" },
+        h(Heatmap, { days: data.days || {}, weeks: data.weeks || 26 }))),
+      sessions.length > 0 && h("div", null,
+        h("div", { className: "mb-2 text-sm font-medium" }, "Where the time went"),
+        h("div", { className: "space-y-1" }, sessions.map(([sid, s]) => h("div",
+          { key: sid, className: "flex items-baseline justify-between gap-3 text-sm" },
+          h("span", { className: "truncate" }, s.title),
+          h(Muted, null, `${hours(s.minutes)} · ${s.hit_turns}/${s.turns} turns`))))),
+      (data.done && data.done.cards || []).length > 0 && h("div", null,
+        h("div", { className: "mb-2 text-sm font-medium" },
+          `Finished${data.done.since ? ` since ${data.done.since}` : ""}`,
+          h(Muted, { className: "ml-2" }, `${data.done.cards.length} card(s)` +
+            (data.done.other_on_board ? ` · ${data.done.other_on_board} more on the board belong to other work` : ""))),
+        h("div", { className: "space-y-1" }, data.done.cards.slice(0, 12).map((c) => h("div",
+          { key: c.card, className: "flex items-baseline justify-between gap-3 text-sm" },
+          h("span", { className: "truncate" }, c.title),
+          h(Muted, null, `${c.done} · ${c.assignee}` + (c.runs ? ` · ${c.runs} run(s)` : ""))))),
+        h(Muted, { className: "mt-1 block" },
+          "Matched by the card's project id, or by the project's keywords on its board.")),
+      (data.cards || []).length > 0 && h("div", null,
+        h("div", { className: "mb-2 text-sm font-medium" }, "Agent runs on its cards"),
+        h("div", { className: "space-y-1" }, data.cards.slice(0, 6).map((c) => h("div",
+          { key: c.card, className: "flex items-baseline justify-between gap-3 text-sm" },
+          h("span", { className: "truncate" }, `${c.created} · ${c.title}`),
+          h(Muted, null, `${c.runs} run(s) · ${Math.round(c.run_minutes)} min · ${c.status}`))))),
+      h(Muted, null, "Blind spots: thinking away from the keyboard, and work in sessions that never name the project."));
+  }
+
+  function Projects() {
+    const [{ loading, error, data }] = useAsync(() => SDK.fetchJSON(`${API}/projects`), []);
+    const [active, setActive] = useState(null);
+    if (loading) return h(Muted, null, "Loading projects…");
+    if (error) return h(Note, { message: error, tone: "error" });
+    const list = (data && data.projects) || [];
+    if (!list.length) return h(Note, { message: "No projects yet — `hermes project create`." });
+    const current = active || list[0].key;
+    return h("div", { className: "space-y-4" },
+      h("div", { className: "flex flex-wrap gap-2" }, list.map((p) => h(C.Button, {
+        key: p.key, size: "sm", variant: p.key === current ? "default" : "outline",
+        onClick: () => setActive(p.key),
+      }, p.label, !p.keywords.length && h(Muted, { className: "ml-1" }, "·no keywords")))),
+      h(ProjectDetail, { key: current, projectKey: current }));
+  }
+
   // ── page ────────────────────────────────────────────────────────────
   function KifuPage() {
     const [tab, setTab] = useState("ideas");
@@ -239,7 +345,7 @@
     const st = data.stats;
     const projects = st.areas || [];
     const tools = st.tools || [];
-    const TABS = [["ideas", "Open ideas"], ["habits", "How you work"]];
+    const TABS = [["ideas", "Open ideas"], ["habits", "How you work"], ["projects", "Projects"]];
     return h("div", { className: "p-4" },
       h("div", { className: "mb-4 flex flex-wrap items-end justify-between gap-3" },
         h("div", null,
@@ -255,7 +361,9 @@
           h(C.TabsList, { key: "tabs" }, TABS.map(([key, label]) => h(C.TabsTrigger, {
             key, value: key, active: current === key, onClick: () => go(key) }, label))),
           h("div", { key: "panel", className: "mt-4" },
-            current === "habits" ? h(Habits, { overview: data }) : h(Ideas, { projects, tools })),
+            current === "projects" ? h(Projects, null)
+              : current === "habits" ? h(Habits, { overview: data })
+              : h(Ideas, { projects, tools })),
         ];
       }));
   }

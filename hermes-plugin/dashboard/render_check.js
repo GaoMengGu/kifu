@@ -83,6 +83,32 @@ function fetchJSON(url, init) {
     const d = fixtures["/lines/"][decodeURIComponent(clean.slice(7))];
     return d ? Promise.resolve(d) : Promise.reject(new Error("404"));
   }
+  // projects: effort per project. Planted here rather than dumped from the store, because the
+  // numbers come from kifu's turns, Hermes' project store and the kanban runs, not from the API.
+  if (clean === "/projects") return Promise.resolve({ projects: [
+    { key: "rosi", label: "Abendausgabe (Rosi)", board: "film", hermes: false, keywords: ["Rosi"] },
+    { key: "mala", label: "Mala", board: null, hermes: true, keywords: [] },
+  ] });
+  if (clean.startsWith("/projects/")) {
+    const key = decodeURIComponent(clean.slice(10));
+    const days = key === "rosi"
+      ? { "2026-09-15": 250.0, "2026-09-17": 253.0, "2026-09-19": 89.0 }
+      : {};
+    return Promise.resolve({
+      project: { key, label: key, board: "film", keywords_guessed: key !== "rosi" },
+      days, weeks: 6,
+      totals: { minutes: Object.values(days).reduce((a, b) => a + b, 0), days_worked: Object.keys(days).length,
+        agent_minutes: 205.8, commits: 31, first: "2026-09-15", last: "2026-09-19" },
+      sessions: key === "rosi" ? { s1: { title: "Evening Rosi episode", minutes: 312.6, turns: 79, hit_turns: 36 } } : {},
+      done: key === "rosi"
+        ? { since: "2026-09-12", other_on_board: 3, cards: [
+            { card: "t_9", board: "film", title: "Review: evening edition 2026-09-19", assignee: "reviewer",
+              via: "keywords", done: "2026-09-19", runs: 2, run_minutes: 105.3 }] }
+        : { since: "2026-09-12", other_on_board: 0, cards: [] },
+      cards: key === "rosi" ? [{ card: "t_1", board: "film", title: "Review: evening edition", status: "done",
+        created: "2026-09-19", runs: 2, run_minutes: 105.3 }] : [],
+    });
+  }
   return Promise.reject(new Error("no fixture for " + u));
 }
 
@@ -145,6 +171,20 @@ if (!registered.kifu) { console.error("FAIL: bundle registered nothing under 'ki
     await click(button(el, /How you work/)); await settle();
     check(/Focus stretch/.test(el.textContent) && /Questions left behind/.test(el.textContent), "habits tab renders");
 
+    await click(button(el, /^Projects$/)); await settle();
+    check(/your time/.test(el.textContent), "projects tab shows the effort stats");
+    check(el.querySelectorAll("div[title]").length > 30, "the activity grid draws a square per day");
+    check(/Evening Rosi episode/.test(el.textContent), "where the time went is listed");
+    check(/Review: evening edition/.test(el.textContent), "agent runs on its cards are listed");
+    check(/Finished since 2026-09-12/.test(el.textContent), "finished cards are listed with their window");
+    check(/3 more on the board belong to other work/.test(el.textContent),
+      "a shared board does not donate its cards to one project");
+    const other = button(el, /^Mala/);
+    await click(other); await settle();
+    check(calls.some((c) => c.url.startsWith("/projects/mala")), "switching project refetches");
+    check(/keywords guessed/.test(el.textContent), "a project without keywords says so");
+
+    await click(button(el, /Open ideas/)); await settle();
     await click(button(el, /^Pull$/)); await settle(2200);
     check(calls.some((c) => c.method === "POST" && c.url === "/jobs"), "Pull starts a job");
     check(calls.some((c) => c.url.startsWith("/jobs/job1")), "the job is polled");

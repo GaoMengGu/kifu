@@ -53,6 +53,69 @@ class Job(BaseModel):
     kind: Literal["pull", "run"]
 
 
+# ── projects: effort per project, from ~/.hermes/scripts/project_time.py ──────────────────
+# Not kifu's own data model: the script reads kifu's turn timestamps, Hermes' project store and the
+# kanban runs, and answers "when was work done on this, and how long". kifu owns the timestamps and
+# this tab already promises "how you work", so the view lives here until Growbox has its own tab.
+PROJECT_TIME = Path.home() / ".hermes" / "scripts" / "project_time.py"
+
+
+def _project_time(args: list) -> dict:
+    import json as _json
+    import subprocess
+    import sys as _sys
+    if not PROJECT_TIME.exists():
+        raise HTTPException(501, f"{PROJECT_TIME} is not installed")
+    run = subprocess.run([_sys.executable, str(PROJECT_TIME)] + args + ["--json"],
+                         capture_output=True, text=True, timeout=300)
+    if run.returncode != 0:
+        raise HTTPException(500, (run.stderr or run.stdout or "project_time failed").strip()[:400])
+    try:
+        return _json.loads(run.stdout)
+    except ValueError as exc:
+        raise HTTPException(500, f"project_time did not return JSON: {exc}") from exc
+
+
+@router.get("/projects")
+def projects():
+    """Every measurable project: the Hermes projects, plus overlay-only ones."""
+    import sqlite3
+    import sys as _sys
+    _sys.path.insert(0, str(PROJECT_TIME.parent))
+    try:
+        import project_time as pt
+    except Exception as exc:  # the script is optional
+        raise HTTPException(501, f"project_time.py not importable: {exc}") from exc
+    try:
+        known = pt.hermes_projects()
+        overlay = pt.load_overlay()
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(500, str(exc)) from exc
+    out = []
+    for key in sorted(set(known) | set(overlay)):
+        base = known.get(key, {})
+        over = overlay.get(key, {})
+        out.append({"key": key, "label": base.get("label") or over.get("label") or key,
+                    "board": base.get("board"), "hermes": key in known,
+                    "keywords": over.get("keywords") or []})
+    return {"projects": out}
+
+
+@router.get("/projects/{key}")
+def project_time(key: str, weeks: int = 26, done_since: str = "30d"):
+    data = _project_time(["--project", key, "--done-since", done_since])
+    days = data.get("days") or {}
+    minutes = sum(days.values())
+    agent = sum(c.get("run_minutes", 0) for c in data.get("cards") or [])
+    commits = sum(t.get("commits", 0) for _d, t in (data.get("repos") or {}).values())
+    return {"project": data.get("project"), "days": days, "weeks": weeks,
+            "totals": {"minutes": round(minutes, 1), "days_worked": len(days),
+                       "agent_minutes": round(agent, 1), "commits": commits,
+                       "first": min(days) if days else None, "last": max(days) if days else None},
+            "sessions": data.get("sessions") or {}, "cards": data.get("cards") or [],
+            "done": data.get("done") or {"cards": [], "other_on_board": 0, "since": None}}
+
+
 @router.get("/overview")
 def overview():
     data = _call("GET", "/api/overview", params={"top": 5})
