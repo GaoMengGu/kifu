@@ -88,7 +88,12 @@ def _pull_sqlite(src):
 
 
 def pull(log=print, only_local=False):
-    """Copy each source into the archive. No deletes: the archive only grows. Returns the sources that failed."""
+    """Copy each source into the archive. No deletes: the archive only grows. Returns the sources that failed.
+
+    A source marked ``optional`` is a machine that is expected to be off some of the time (a laptop).
+    It is pulled and its failure is logged like any other, but it is left out of the returned list, so
+    one sleeping laptop does not turn an otherwise complete run into a failed one.
+    """
     failed = []
     for src in config.get().source_list():
         if (only_local and src.ssh) or not archived(src):
@@ -96,8 +101,12 @@ def pull(log=print, only_local=False):
         label = src.host if src.kind == "claude" else f"{src.host}/{src.kind}"
         result, dest = _pull_sqlite(src) if src.kind in SQLITE_KINDS else _pull_files(src)
         if result.returncode:
-            log(f"{label}: pull failed: {(result.stderr or result.stdout).strip()[-300:]}")
-            failed.append(label)
+            reason = (result.stderr or result.stdout).strip()[-300:]
+            if src.optional:
+                log(f"{label}: unreachable, skipped (optional): {reason}")
+            else:
+                log(f"{label}: pull failed: {reason}")
+                failed.append(label)
         else:
             log(f"{label}: pulled into {dest}")
     return failed

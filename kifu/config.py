@@ -27,6 +27,8 @@ The file is ~/.config/kifu/config.toml (or $KIFU_CONFIG). Every key is optional:
     host = "studio"
     ssh = "studio.local"
     kind = "codex"                       # codex, gemini, cline, hermes, opencode; path defaults per kind
+    optional = true                      # a laptop that is often off: it is still pulled and still
+                                         # logged when it fails, but it no longer fails `kifu pull`
 
     [embeddings]                         # any OpenAI-compatible /v1/embeddings endpoint
     url = "http://localhost:11434/v1/embeddings"
@@ -81,6 +83,7 @@ class Source:
     path: str
     ssh: str | None = None
     kind: str = "claude"        # claude, codex, gemini, cline, hermes, opencode
+    optional: bool = False      # a machine that is often off (a laptop): unreachable is not a failed run
 
 
 @dataclass
@@ -165,7 +168,8 @@ def load(path: str | os.PathLike | None = None) -> Config:
         moved_paths={_path(k): _path(v) for k, v in raw.get("moved_paths", {}).items()},
         other_hosts=list(raw.get("other_hosts", [])),
         sources=[Source(host=s["host"], kind=s.get("kind", "claude"), ssh=s.get("ssh"),
-                        path=s.get("path") or DEFAULT_PATHS.get(s.get("kind", "claude"), "~/.claude/projects"))
+                        path=s.get("path") or DEFAULT_PATHS.get(s.get("kind", "claude"), "~/.claude/projects"),
+                        optional=bool(s.get("optional", False)))
                  for s in raw.get("sources", [])],
         embed_url=emb.get("url", Config.embed_url),
         embed_model=emb.get("model", Config.embed_model),
