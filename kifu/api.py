@@ -9,12 +9,14 @@ import contextlib
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import urllib.parse
 import uuid
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -22,11 +24,12 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from . import __version__, auth, config, db, embed, habits, ingest, link, marks, report
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-JOB_KINDS = ("pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain")
+JOB_KINDS = ("pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain", "sync_link")
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
     threading.Thread(target=_queue_watcher, daemon=True, name="kifu-queue").start()
+    threading.Thread(target=_schedule_watcher, daemon=True, name="kifu-schedule").start()
     yield
 
 
@@ -96,6 +99,7 @@ def _fingerprint(c, with_marks):
         parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated), TOTAL(LENGTH(COALESCE(project, ''))) FROM marks").fetchone()))
         parts.append(tuple(c.execute("SELECT COUNT(*), SUM(archived), MAX(updated) FROM projects").fetchone()))
         parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated) FROM session_projects").fetchone()))
+        parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated) FROM session_marks").fetchone()))
     return repr(parts)
 
 
@@ -187,6 +191,7 @@ def health(request: Request):
     row = c.execute("SELECT COUNT(*) n, MAX(ended) last FROM sessions").fetchone()
     cfg = config.get()
     parsed = urllib.parse.urlparse(cfg.embed_url) if cfg.embed_url else None
+    sched = _load_schedule(c)
     out.update({
         "sessions": row["n"],
         "latest_session": row["last"],
@@ -196,6 +201,9 @@ def health(request: Request):
         "embed_model": cfg.embed_model,
         "embed_endpoint": f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed and parsed.netloc else cfg.embed_url,
         "backend": cfg.backend,
+        "schedule_enabled": bool(sched.get("enabled")),
+        "schedule_next_run": sched.get("next_run"),
+        "schedule_kind": sched.get("kind"),
     })
     return out
 
@@ -503,6 +511,63 @@ def set_session_project(session_id: str, project: str = Body(..., embed=True)):
     return next(x for x in payload()["sessions"] if x["id"] == sid)
 
 
+def _resolve_session_id(c, session_id: str) -> str:
+    s = c.execute("SELECT id FROM sessions WHERE id >= ? AND id < ? LIMIT 2", db.prefix_range(session_id)).fetchall()
+    if len(s) != 1:
+        raise HTTPException(404 if not s else 409, "no such session" if not s else "ambiguous session prefix")
+    return s[0]["id"]
+
+
+@app.put("/api/sessions/{session_id}/mark", summary="Archive or restore a session (e.g. dismiss a no-thread session)")
+def set_session_mark(session_id: str,
+                     state: Literal["archived", "open"] = Body(..., embed=True),
+                     note: str = Body("", embed=True)):
+    c = con()
+    sid = _resolve_session_id(c, session_id)
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    if state == "open":
+        c.execute("DELETE FROM session_marks WHERE session_id=?", (sid,))
+    else:
+        c.execute("INSERT OR REPLACE INTO session_marks(session_id, state, note, updated) VALUES (?,?,?,?)",
+                  (sid, state, note.strip(), now))
+    c.commit()
+    _invalidate()
+    return next(x for x in payload()["sessions"] if x["id"] == sid)
+
+
+@app.post("/api/sessions/{session_id}/reanalyze", summary="Reset a session back to pending analysis (for rerun or Agent distillation)")
+def reanalyze_session(session_id: str):
+    c = con()
+    sid = _resolve_session_id(c, session_id)
+    c.execute("DELETE FROM analyzed WHERE session_id=?", (sid,))
+    c.execute("DELETE FROM session_marks WHERE session_id=?", (sid,))
+    c.commit()
+    _invalidate()
+    return next(x for x in payload()["sessions"] if x["id"] == sid)
+
+
+@app.post("/api/sessions/archive-no-threads", summary="Batch archive all unarchived no-thread sessions (optionally filtered by session_ids)")
+def archive_no_thread_sessions(session_ids: list[str] | None = Body(None, embed=True)):
+    data = payload()
+    wanted = set(session_ids) if session_ids is not None else None
+    targets = [
+        s["id"] for s in data["sessions"]
+        if s.get("pipeline", {}).get("stage") == "no_threads"
+        and (wanted is None or s["id"] in wanted)
+    ]
+    if not targets:
+        return {"archived": 0}
+    c = con()
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    c.executemany(
+        "INSERT OR REPLACE INTO session_marks(session_id, state, note, updated) VALUES (?,'archived','',?)",
+        [(sid, now) for sid in targets],
+    )
+    c.commit()
+    _invalidate()
+    return {"archived": len(targets)}
+
+
 # ---- corrections -------------------------------------------------------------------------------------------
 
 def _correct(kind, keys):
@@ -563,7 +628,12 @@ def _current_job_summary():
 
 
 def _run_job(job):
-    steps = ("pull", "scan") if job["kind"] == "pull" else (job["kind"],)
+    if job["kind"] == "pull":
+        steps = ("pull", "scan")
+    elif job["kind"] == "sync_link":
+        steps = ("pull", "scan", "embed", "link")
+    else:
+        steps = (job["kind"],)
     cfg = config.get()
     for step in steps:
         job["log"].append(f"[{step}]")
@@ -582,15 +652,26 @@ def _run_job(job):
             break
     job["status"] = "done" if job["exit_code"] == 0 else "failed"
     job["finished"] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    if job.get("trigger") == "schedule":
+        try:
+            c = con()
+            sched = _load_schedule(c, compute=False)
+            sched["last_run"] = job["finished"]
+            sched["last_status"] = job["status"]
+            sched["last_job_id"] = job["id"]
+            sched["last_error"] = (job["log"][-1] if job["status"] == "failed" and job["log"] else None)
+            _save_schedule(c, sched)
+        except Exception:
+            pass
     _invalidate()
 
 
-@app.post("/api/jobs", status_code=202, summary="Start pull, scan, embed, analyze, link or run in the background")
-def start_job(kind: Literal["pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain"] = Body(..., embed=True)):
+@app.post("/api/jobs", status_code=202, summary="Start pull, scan, embed, analyze, link, sync_link or run in the background")
+def start_job(kind: Literal["pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain", "sync_link"] = Body(..., embed=True)):
     cfg = config.get()
     if kind in {"analyze", "notes", "verify", "run", "drain"} and not cfg.analysis_configured():
         raise HTTPException(503, "请先配置分析模型的 API 密钥，或使用 Agent Skill 自主提炼并提交。")
-    if kind in {"embed", "link"} and not cfg.embed_configured():
+    if kind in {"embed", "link", "sync_link"} and not cfg.embed_configured():
         raise HTTPException(503, "请先配置自行部署的外部向量化服务地址与模型（[embeddings] 或 KIFU_EMBED_URL）。")
     job = _start(kind)
     if job is None:
@@ -691,18 +772,209 @@ def api_ingest_bundle(payload: dict = Body(...)):
     return res
 
 
-def _start(kind):
+def _start(kind, trigger="manual"):
     """Start a job unless one is running; returns the job or None."""
     with _jobs_lock:
         if any(j["status"] == "running" for j in _jobs.values()):
             return None
-        job = {"id": uuid.uuid4().hex[:12], "kind": kind, "status": "running", "log": [], "exit_code": None,
-               "started": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "finished": None}
+        job = {"id": uuid.uuid4().hex[:12], "kind": kind, "trigger": trigger, "status": "running", "log": [],
+               "exit_code": None, "started": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"), "finished": None}
         _jobs[job["id"]] = job
         while len(_jobs) > 50:
             _jobs.popitem(last=False)
     threading.Thread(target=_run_job, args=(job,), daemon=True).start()
     return job
+
+
+# ---- scheduled sync & organize -----------------------------------------------------------------------------
+
+_schedule_event = threading.Event()
+_schedule_lock = threading.Lock()
+_DEFAULT_SCHEDULE = {
+    "enabled": False,
+    "mode": "interval",
+    "interval_minutes": 180,
+    "daily_time": "03:00",
+    "kind": "sync_link",
+    "last_run": None,
+    "last_status": None,
+    "last_job_id": None,
+    "last_error": None,
+    "updated": None,
+}
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _parse_utc(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return parsed.astimezone(dt.UTC) if parsed.tzinfo else parsed.replace(tzinfo=dt.UTC)
+    except ValueError:
+        return None
+
+
+def _tzinfo():
+    tz_name = config.get().timezone or "UTC"
+    try:
+        return ZoneInfo(tz_name), tz_name
+    except Exception:
+        return dt.UTC, "UTC"
+
+
+def _compute_next_run(sched: dict, now_utc: dt.datetime | None = None) -> str | None:
+    if not sched.get("enabled"):
+        return None
+    now = now_utc or dt.datetime.now(dt.UTC)
+    mode = sched.get("mode") or "interval"
+    if mode == "daily":
+        m = _TIME_RE.match(str(sched.get("daily_time") or "03:00"))
+        hour, minute = (int(m.group(1)), int(m.group(2))) if m else (3, 0)
+        tz, _ = _tzinfo()
+        now_local = now.astimezone(tz)
+        today_slot = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        last_dt = _parse_utc(sched.get("last_run"))
+        upd_dt = _parse_utc(sched.get("updated"))
+        last_local = last_dt.astimezone(tz) if last_dt else None
+        upd_local = upd_dt.astimezone(tz) if upd_dt else None
+        # Due today if today's slot is in the future, OR if today's slot passed after the schedule was saved and hasn't run yet.
+        already_ran_today = bool(last_local and last_local >= today_slot)
+        configured_after_slot = bool(upd_local and upd_local >= today_slot)
+        if now_local < today_slot:
+            candidate = today_slot
+        elif not already_ran_today and not configured_after_slot:
+            candidate = today_slot
+        else:
+            candidate = today_slot + dt.timedelta(days=1)
+        return candidate.astimezone(dt.UTC).isoformat(timespec="seconds")
+
+    minutes = max(15, min(1440, int(sched.get("interval_minutes") or 180)))
+    base = _parse_utc(sched.get("last_run")) or _parse_utc(sched.get("updated")) or now
+    nxt = base + dt.timedelta(minutes=minutes)
+    return nxt.isoformat(timespec="seconds")
+
+
+def _load_schedule(c, compute: bool = True) -> dict:
+    with _schedule_lock:
+        row = c.execute("SELECT value, updated FROM settings WHERE key='schedule'").fetchone()
+    sched = dict(_DEFAULT_SCHEDULE)
+    if row:
+        try:
+            saved = json.loads(row["value"] or "{}")
+            if isinstance(saved, dict):
+                sched.update(saved)
+        except json.JSONDecodeError:
+            pass
+        if row["updated"]:
+            sched["updated"] = row["updated"]
+    if compute:
+        cfg = config.get()
+        _, tz_name = _tzinfo()
+        sched["next_run"] = _compute_next_run(sched)
+        sched["timezone"] = tz_name
+        sched["analysis_configured"] = cfg.analysis_configured()
+        sched["embed_configured"] = cfg.embed_configured()
+    return sched
+
+
+def _save_schedule(c, sched: dict):
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    keep = {k: sched.get(k, _DEFAULT_SCHEDULE[k]) for k in _DEFAULT_SCHEDULE}
+    keep["updated"] = now
+    with _schedule_lock:
+        c.execute("INSERT OR REPLACE INTO settings(key, value, updated) VALUES ('schedule', ?, ?)",
+                  (json.dumps(keep, ensure_ascii=False), now))
+        c.commit()
+    return keep
+
+
+@app.get("/api/schedule", summary="Get automatic scheduled sync/organize policy and status")
+def get_schedule():
+    return _load_schedule(con())
+
+
+@app.put("/api/schedule", summary="Update automatic scheduled sync/organize policy")
+def update_schedule(
+    enabled: bool = Body(..., embed=True),
+    mode: Literal["interval", "daily"] = Body("interval", embed=True),
+    interval_minutes: int = Body(180, ge=15, le=1440, embed=True),
+    daily_time: str = Body("03:00", embed=True),
+    kind: Literal["pull", "sync_link", "run"] = Body("sync_link", embed=True),
+):
+    if mode == "daily" and not _TIME_RE.match(daily_time.strip()):
+        raise HTTPException(422, "每日执行时间格式应为 HH:MM（00:00–23:59）")
+    c = con()
+    sched = _load_schedule(c, compute=False)
+    sched.update({
+        "enabled": bool(enabled),
+        "mode": mode,
+        "interval_minutes": int(interval_minutes),
+        "daily_time": daily_time.strip(),
+        "kind": kind,
+    })
+    _save_schedule(c, sched)
+    _schedule_event.set()
+    return _load_schedule(c)
+
+
+@app.post("/api/schedule/run-now", status_code=202, summary="Run the configured scheduled job immediately")
+def run_schedule_now():
+    c = con()
+    sched = _load_schedule(c, compute=False)
+    kind = sched.get("kind") or "sync_link"
+    cfg = config.get()
+    if kind == "run" and not cfg.analysis_configured():
+        raise HTTPException(503, "请先配置分析模型密钥，或将定时任务类型切换为「仅同步」/「同步并汇总」。")
+    if kind == "sync_link" and not cfg.embed_configured():
+        raise HTTPException(503, "请先配置外部向量化服务，或将定时任务类型切换为「仅同步」。")
+    job = _start(kind, trigger="schedule")
+    if job is None:
+        with _jobs_lock:
+            running = next(j for j in _jobs.values() if j["status"] == "running")
+        raise HTTPException(409, f"job {running['id']} ({running['kind']}) is still running")
+    return {k: job[k] for k in ("id", "kind", "status", "started")}
+
+
+def _schedule_tick(c, now_utc: dt.datetime | None = None):
+    """Evaluate due scheduled sync/organize policy once (used by watcher thread and unit tests)."""
+    now = now_utc or dt.datetime.now(dt.UTC)
+    sched = _load_schedule(c, compute=False)
+    if not sched.get("enabled"):
+        return None
+    nxt = _parse_utc(_compute_next_run(sched, now_utc=now))
+    if not nxt or now < nxt:
+        return None
+    kind = sched.get("kind") or "sync_link"
+    cfg = config.get()
+    if kind == "run" and not cfg.analysis_configured():
+        sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "skipped",
+                      "last_error": "未配置分析模型密钥"})
+        _save_schedule(c, sched)
+        return None
+    if kind == "sync_link" and not cfg.embed_configured():
+        sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "skipped",
+                      "last_error": "未配置外部向量化服务"})
+        _save_schedule(c, sched)
+        return None
+    job = _start(kind, trigger="schedule")
+    if job is not None:
+        sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "running",
+                      "last_job_id": job["id"], "last_error": None})
+        _save_schedule(c, sched)
+    return job
+
+
+def _schedule_watcher():
+    """Periodically check whether the configured scheduled sync/organize task is due."""
+    while True:
+        _schedule_event.wait(timeout=30)
+        _schedule_event.clear()
+        try:
+            with contextlib.closing(con()) as c:
+                _schedule_tick(c)
+        except Exception:
+            pass
 
 
 # ---- queue from the SessionEnd hook ------------------------------------------------------------------------

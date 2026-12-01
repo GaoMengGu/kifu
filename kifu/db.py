@@ -86,6 +86,14 @@ CREATE TABLE IF NOT EXISTS projects(
 CREATE TABLE IF NOT EXISTS session_projects(
   session_id TEXT PRIMARY KEY, project TEXT, updated TEXT);
 
+-- User-managed session status (e.g. archived/dismissed no-thread or refused sessions).
+CREATE TABLE IF NOT EXISTS session_marks(
+  session_id TEXT PRIMARY KEY, state TEXT, note TEXT DEFAULT '', updated TEXT);
+
+-- Persistent application settings (e.g. scheduled sync/organize policy).
+CREATE TABLE IF NOT EXISTS settings(
+  key TEXT PRIMARY KEY, value TEXT, updated TEXT);
+
 -- The user's corrections to how threads are grouped into ideas. keys: thread keys (session:turn:title hash).
 -- merge: these threads are one idea. detach: this thread is an idea of its own.
 CREATE TABLE IF NOT EXISTS corrections(

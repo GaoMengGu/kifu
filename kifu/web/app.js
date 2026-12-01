@@ -10,10 +10,10 @@ const LABELS = {
   shipped: "已交付", started: "已开始", proposed: "已提出", parked: "暂缓", dropped: "已放弃", answered: "已回答",
   done: "已完成", dismissed: "已忽略", quiet: "已沉寂", open: "待继续",
   "go on": "继续确认", "answered later": "稍后回答", "switched topic": "切换话题", "session ended": "会话结束",
-  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析",
-  running: "运行中", failed: "失败", queued: "等待中",
+  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析", sync_link: "同步并汇总",
+  running: "运行中", failed: "失败", queued: "等待中", skipped: "已跳过",
   linked: "已汇总", pending_link: "待汇总", pending_analyze: "待提炼", pending_embed: "待向量化",
-  no_threads: "已提炼·无线索", refused: "已拒答",
+  no_threads: "已提炼·无线索", refused: "已拒答", archived: "已归档",
   "shipped or done": "已交付 / 完成", "dropped or dismissed": "已放弃 / 忽略",
   "parked or gone quiet": "暂缓 / 沉寂", "still open": "仍待继续",
 };
@@ -42,20 +42,17 @@ const fmtDateTime = ts => {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 };
 
-// ---- Theme Toggle ----
-const THEMES = ["auto", "light", "dark"];
+// ---- Theme ----
+function currentTheme() {
+  return document.documentElement.getAttribute("data-theme") || "auto";
+}
 function applyTheme(t) {
-  if (t === "auto") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.setAttribute("data-theme", t);
-  try { localStorage.setItem("kifu-theme", t); } catch (e) {}
-  const btn = $("#btn-theme");
-  if (btn) btn.title = `主题：${t === "auto" ? "跟随系统" : t === "light" ? "浅色" : "深色"}（点击切换）`;
+  const val = (t === "light" || t === "dark") ? t : "auto";
+  if (val === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", val);
+  try { localStorage.setItem("kifu-theme", val); } catch (e) {}
 }
 applyTheme((() => { try { return localStorage.getItem("kifu-theme") || "auto"; } catch (e) { return "auto"; } })());
-$("#btn-theme")?.addEventListener("click", () => {
-  const cur = document.documentElement.getAttribute("data-theme") || "auto";
-  applyTheme(THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length]);
-});
 
 // ---- Toast ----
 function toast(msg, kind = "") {
@@ -198,11 +195,6 @@ if (LIVE) {
     } finally {
       btn.disabled = false; btn.textContent = "验证并进入控制台";
     }
-  });
-
-  $("#btn-logout").addEventListener("click", async () => {
-    try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
-    showAuthGate();
   });
 }
 
@@ -588,7 +580,7 @@ function renderAji() {
       <div>暂无匹配的待继续想法。</div>
       ${LIVE ? `<div class="empty-actions">
         <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步</button>
-        <button class="btn btn-accent-soft" onclick="document.getElementById('btn-agent-hub')?.click()">通过 Agent Skill 接入与提炼</button>
+        <button class="btn btn-accent-soft" data-open-settings="agent">通过 Agent Skill 接入与提炼</button>
       </div>` : ""}
     </div>`;
     return;
@@ -743,9 +735,9 @@ function renderSessions() {
     for (const t of l.threads) (ideasBySession[t.session] ||= []).push([l, t]);
   }
 
-  // First pass: filter by area/tool/archived/search so every stage filter pill shows exact matching counts.
+  // First pass: filter by area/tool/archived-project/search so every stage filter pill shows exact counts.
   const baseMatched = [];
-  const stageCounts = {linked: 0, pending_link: 0, pending_analyze: 0, pending_embed: 0, no_threads: 0, refused: 0};
+  const stageCounts = {linked: 0, pending_link: 0, pending_analyze: 0, pending_embed: 0, no_threads: 0, refused: 0, archived: 0};
   for (const s of [...DATA.sessions].reverse()) {
     if (!area && !showArchived && ARCHIVED_PROJECTS.has(s.area)) continue;
     if (area && s.area !== area) continue;
@@ -758,16 +750,19 @@ function renderSessions() {
     baseMatched.push([s, ideas, stg]);
   }
 
+  const activeTotal = showArchived ? baseMatched.length : (baseMatched.length - stageCounts.archived);
+
   // Uniform clickable stage filter bar (every single chip filters consistently!)
   const pipe = st.pipeline || null;
   const stageDefs = [
-    ["", "全部", baseMatched.length, false, true],
+    ["", "全部", activeTotal, false, true],
     ["linked", "已汇总", stageCounts.linked, false, true],
     ["pending_link", "待汇总", stageCounts.pending_link, true, false],
     ["pending_analyze", "待提炼", stageCounts.pending_analyze, true, false],
     ["pending_embed", "待向量化", stageCounts.pending_embed, true, false],
     ["no_threads", "无线索", stageCounts.no_threads, false, false],
     ["refused", "已拒答", stageCounts.refused, true, false],
+    ["archived", "已归档", stageCounts.archived, false, false],
   ];
   const filterBtns = stageDefs
     .filter(([key, , cnt, , always]) => always || cnt > 0 || stage === key)
@@ -780,27 +775,50 @@ function renderSessions() {
     <div class="pipeline-sync-time">${pipe?.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
   </div>`;
 
+  const visibleNoThreadIds = baseMatched.filter(([, , stg]) => stg === "no_threads").map(([s]) => s.id);
+  const actionBannerHtml = (LIVE && stage === "no_threads" && visibleNoThreadIds.length > 0)
+    ? `<div class="session-action-banner">
+        <span>当前有 <b>${visibleNoThreadIds.length}</b> 条已分析但未提取出想法线索的会话（常见于一次性问答或杂项操作）。可逐条「归档」移出待办、点击「重新提炼」，或一键批量清理：</span>
+        <button type="button" class="btn btn-ghost btn-xs" data-archive-no-threads="${esc(visibleNoThreadIds.join(","))}">一键归档当前 ${visibleNoThreadIds.length} 条无线索会话</button>
+      </div>`
+    : "";
+
   const byDay = new Map();
   for (const [s, ideas, stg] of baseMatched) {
-    if (stage && stg !== stage) continue;
+    if (stage) {
+      if (stg !== stage) continue;
+    } else if (!showArchived && stg === "archived") {
+      continue;
+    }
     const day = fmtDay(s.started);
     if (!byDay.has(day)) byDay.set(day, []);
-    byDay.get(day).push([s, ideas]);
+    byDay.get(day).push([s, ideas, stg]);
   }
-  let html = barHtml;
+  let html = barHtml + actionBannerHtml;
   let count = 0;
   for (const [day, items] of byDay) {
     count += items.length;
     html += `<div class="day-group"><div class="day">${day}${APP_TZ ? ` · ${esc(APP_TZ)}` : ""}</div>`;
-    for (const [s, ideas] of items) {
+    for (const [s, ideas, stg] of items) {
       const projTip = s.auto_project ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}` : (s.cwd || s.project);
-      html += `<div class="srow">
+      let sessStateBtns = "";
+      if (LIVE) {
+        if (stg === "no_threads" || stg === "refused") {
+          sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="archived" title="标记为已归档，不再挂在无线索列表">归档</button>`
+            + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="重置提炼缓存以便重新分析">重新提炼</button>`;
+        } else if (stg === "archived") {
+          sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="open" title="恢复此会话的正常状态">恢复</button>`
+            + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="恢复并重置为待提炼">重新提炼</button>`;
+        }
+      }
+      html += `<div class="srow${stg === "archived" ? " is-archived" : ""}">
         <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
         <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}${ARCHIVED_PROJECTS.has(s.area) ? " · 归档" : ""}</span></span>
         <span class="ttl">
           <span>${esc(s.title || "（未命名）")}</span>
           ${pipeBadge(s.pipeline)}
           <span class="chip">${s.turns} 条提问</span>
+          ${sessStateBtns}
           ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>` : ""}
           ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-inspect-session="${esc(s.id)}">查看轮次</button>` : ""}
           ${cmdChip(resumeCmd(s.id))}
@@ -810,7 +828,7 @@ function renderSessions() {
     }
     html += `</div>`;
   }
-  $("#view-sessions").innerHTML = count ? html : `${barHtml}<div class="empty">暂无匹配的会话。</div>`;
+  $("#view-sessions").innerHTML = count ? html : `${barHtml}${actionBannerHtml}<div class="empty">暂无匹配的会话。</div>`;
 }
 
 // ---- Habits Charts ----
@@ -1033,45 +1051,305 @@ function showTip(html, x, y) {
 }
 const hideTip = () => { $("#tip").hidden = true; };
 
-// ---- Mobile Action Sheet (Magpie Style) ----
-function openMobileMenu() {
+// ---- Unified Settings Center (General / Schedule / Projects / Agent Hub) ----
+let settingsTab = "general";
+
+function settingsTabsHtml(active) {
+  const tabs = LIVE
+    ? [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]]
+    : [["general", "外观主题"]];
+  return `<div class="settings-tabs" role="tablist">${tabs.map(([id, name]) =>
+    `<button type="button" role="tab" data-stab="${id}" aria-selected="${active === id}">${name}</button>`
+  ).join("")}</div>`;
+}
+
+function renderSettingsGeneral(container) {
+  const theme = currentTheme();
+  const embedOk = Boolean(HEALTH_INFO?.embed_configured);
   const analysisReady = HEALTH_INFO?.analysis_configured !== false;
-  const embedLabel = HEALTH_INFO?.embed_configured ? `向量服务：${HEALTH_INFO.embed_model}` : "向量服务未配置";
   const pipeInfo = pipelineSummaryText(st.pipeline);
-  openModal({
-    title: "控制台操作",
-    bodyHtml: `
-      <div style="margin-bottom:12px;font-size:12.5px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
-        <div>${esc(embedLabel)}</div>
-        ${pipeInfo.text ? `<div style="color:${pipeInfo.warn ? "var(--started)" : "var(--ok)"}">处理状态：${esc(pipeInfo.text)}（${esc(pipeInfo.tip)}）</div>` : ""}
+
+  container.innerHTML = `
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <h3>主题外观</h3>
+        <div class="theme-segment" role="group" aria-label="选择主题颜色">
+          <button type="button" data-set-theme="auto" aria-pressed="${theme === "auto"}">跟随系统</button>
+          <button type="button" data-set-theme="light" aria-pressed="${theme === "light"}">浅色</button>
+          <button type="button" data-set-theme="dark" aria-pressed="${theme === "dark"}">深色</button>
+        </div>
       </div>
-      <div class="sheet-actions">
-        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-pull">同步 — 拉取并扫描会话（不调模型）</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-link">汇总 — 重新向量聚类（免大模型 API）</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-primary" id="ms-run" ${analysisReady ? "" : "disabled"}>分析 — 全量增量分析与 Git 核实</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-projects">项目管理 — 新建、归档与项目归属</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-accent-soft" id="ms-hub">Agent 接入与 Skill 配置中心</button>` : ""}
-        ${LIVE && AUTH_REQUIRED ? `<button type="button" class="btn btn-danger" id="ms-logout">退出登录</button>` : ""}
+      <div class="settings-desc">偏好保存在当前浏览器本地，立即生效。</div>
+    </div>
+
+    ${LIVE ? `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>外部向量化服务状态</h3>
+          <span class="status-pill${embedOk ? "" : " warn"}">${embedOk ? "已配置" : "未配置"}</span>
+        </div>
+        <div style="font-size:13px;font-weight:600;margin-bottom:3px">${esc(HEALTH_INFO?.embed_model || "未配置向量模型")}</div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "请在 .env 或 config.toml 的 [embeddings] 段配置外部向量服务")}</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-test-embed">测试向量连通性</button>
+          <span id="embed-test-res" style="font-size:12px;color:var(--muted)"></span>
+        </div>
       </div>
-    `,
-    onOpen: () => {
-      $("#ms-pull")?.addEventListener("click", () => { closeModal(); startJobKind("pull"); });
-      $("#ms-link")?.addEventListener("click", () => { closeModal(); startJobKind("link"); });
-      $("#ms-run")?.addEventListener("click", () => { closeModal(); startJobKind("run"); });
-      $("#ms-projects")?.addEventListener("click", () => { closeModal(); openProjectsModal(); });
-      $("#ms-hub")?.addEventListener("click", () => { closeModal(); openAgentHub(); });
-      $("#ms-logout")?.addEventListener("click", async () => {
-        closeModal();
-        try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
-        showAuthGate();
-      });
-    },
+
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>会话处理进度与快捷任务</h3>
+          ${pipeInfo.text ? `<span class="status-pill${pipeInfo.warn ? " warn" : ""}">${esc(pipeInfo.text)}</span>` : ""}
+        </div>
+        ${pipeInfo.tip ? `<div class="settings-desc">${esc(pipeInfo.tip)}</div>` : ""}
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <button type="button" class="btn btn-ghost btn-sm" id="st-pull">同步</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="st-link">汇总</button>
+          <button type="button" class="btn btn-primary btn-sm" id="st-run" ${analysisReady ? "" : "disabled"}>分析</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="st-goto-sessions">前往会话记录</button>
+        </div>
+      </div>
+    ` : ""}
+
+    ${LIVE && AUTH_REQUIRED ? `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>访问密钥会话</h3>
+          <button type="button" class="btn btn-danger btn-sm" id="st-logout">退出登录</button>
+        </div>
+        <div class="settings-desc">当前浏览器已通过 <code>KIFU_AUTH_KEY</code> 验证，退出后需重新输入密钥。</div>
+      </div>
+    ` : ""}
+  `;
+
+  container.querySelectorAll("[data-set-theme]").forEach(btn => btn.onclick = () => {
+    applyTheme(btn.dataset.setTheme);
+    renderSettingsGeneral(container);
+  });
+  $("#btn-test-embed")?.addEventListener("click", async () => {
+    const btn = $("#btn-test-embed"), out = $("#embed-test-res");
+    btn.disabled = true; out.textContent = "测试中…";
+    try {
+      const res = await send("POST", "api/embeddings/test", {});
+      out.style.color = "var(--ok)";
+      out.textContent = `正常 · ${res.dimensions} 维 · ${res.latency_ms}ms`;
+    } catch (ex) {
+      out.style.color = "var(--danger)";
+      out.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#st-pull")?.addEventListener("click", () => { closeModal(); startJobKind("pull"); });
+  $("#st-link")?.addEventListener("click", () => { closeModal(); startJobKind("link"); });
+  $("#st-run")?.addEventListener("click", () => { closeModal(); startJobKind("run"); });
+  $("#st-goto-sessions")?.addEventListener("click", () => {
+    sessionStage = pipeInfo.targetStage || "";
+    closeModal();
+    show("sessions");
+  });
+  $("#st-logout")?.addEventListener("click", async () => {
+    closeModal();
+    try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
+    showAuthGate();
   });
 }
 
-// ---- Agent Hub Modal (with Windows / macOS-Linux Tabs) ----
-async function openAgentHub() {
-  openModal({title: "Agent 接入与 Skill 自主提炼中心", bodyHtml: '<div class="empty">正在加载接入状态…</div>'});
+async function renderSettingsSchedule(container) {
+  container.innerHTML = '<div class="empty">正在读取定时整理配置…</div>';
+  try {
+    const sc = await apiFetch("api/schedule");
+    const presetIntervals = [30, 60, 180, 360, 720, 1440];
+    const isCustomInterval = !presetIntervals.includes(Number(sc.interval_minutes));
+    container.innerHTML = `
+      <form id="sched-form" class="settings-card">
+        <div class="settings-card-head">
+          <h3>自动定时同步与整理</h3>
+          <label class="toggle-chip" style="font-weight:600;color:var(--ink)">
+            <input type="checkbox" id="sched-enabled" ${sc.enabled ? "checked" : ""}>
+            <span>启用定时任务</span>
+          </label>
+        </div>
+        <div class="settings-desc">服务在后台按计划自动拉取归档、扫描新会话并整理汇总；若此时已有手动任务在运行会自动让行。</div>
+
+        <div class="sched-grid">
+          <div class="sched-field">
+            <label for="sched-kind">整理模式</label>
+            <select id="sched-kind">
+              <option value="pull" ${sc.kind === "pull" ? "selected" : ""}>仅同步（拉取并扫描，不调模型）</option>
+              <option value="sync_link" ${sc.kind === "sync_link" ? "selected" : ""}>同步并汇总（同步 + 向量化 + 聚类，免分析 API）</option>
+              <option value="run" ${sc.kind === "run" ? "selected" : ""} ${sc.analysis_configured ? "" : "disabled"}>全量分析整理（同步 + 大模型分析 + 汇总 + Git 核实）</option>
+            </select>
+          </div>
+
+          <div class="sched-field">
+            <label for="sched-mode">触发方式</label>
+            <select id="sched-mode">
+              <option value="interval" ${sc.mode === "interval" ? "selected" : ""}>按固定间隔循环</option>
+              <option value="daily" ${sc.mode === "daily" ? "selected" : ""}>每天定时执行（${esc(sc.timezone || APP_TZ || "UTC")}）</option>
+            </select>
+          </div>
+
+          <div class="sched-field" id="sched-interval-wrap" ${sc.mode === "daily" ? "hidden" : ""}>
+            <label for="sched-interval">执行间隔</label>
+            <select id="sched-interval">
+              <option value="30" ${sc.interval_minutes == 30 ? "selected" : ""}>每 30 分钟</option>
+              <option value="60" ${sc.interval_minutes == 60 ? "selected" : ""}>每 1 小时</option>
+              <option value="180" ${sc.interval_minutes == 180 ? "selected" : ""}>每 3 小时（推荐）</option>
+              <option value="360" ${sc.interval_minutes == 360 ? "selected" : ""}>每 6 小时</option>
+              <option value="720" ${sc.interval_minutes == 720 ? "selected" : ""}>每 12 小时</option>
+              <option value="1440" ${sc.interval_minutes == 1440 ? "selected" : ""}>每 24 小时</option>
+              ${isCustomInterval ? `<option value="${sc.interval_minutes}" selected>每 ${sc.interval_minutes} 分钟</option>` : ""}
+            </select>
+          </div>
+
+          <div class="sched-field" id="sched-daily-wrap" ${sc.mode === "daily" ? "" : "hidden"}>
+            <label for="sched-daily-time">每日执行时间（${esc(sc.timezone || APP_TZ || "UTC")}）</label>
+            <input id="sched-daily-time" type="time" value="${esc(sc.daily_time || "03:00")}" required>
+          </div>
+        </div>
+
+        <div class="sched-status-box">
+          <div><span>当前状态</span><b>${sc.enabled ? "已启用" : "未启用"}</b></div>
+          <div><span>下次预计执行</span><b>${sc.next_run ? esc(fmtDateTime(sc.next_run)) : "—"}</b></div>
+          <div><span>上次自动执行</span><b>${sc.last_run ? `${esc(fmtDateTime(sc.last_run))} (${label(sc.last_status || "done")})` : "尚未运行"}</b></div>
+        </div>
+        ${sc.last_error ? `<div class="auth-error" style="margin-top:8px">上次错误：${esc(sc.last_error)}</div>` : ""}
+
+        <div class="sched-actions">
+          <button type="submit" class="btn btn-primary btn-sm" id="sched-save">保存计划</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="sched-run-now">立即试运行一次</button>
+        </div>
+      </form>
+    `;
+
+    const modeSel = $("#sched-mode");
+    modeSel.onchange = () => {
+      const isDaily = modeSel.value === "daily";
+      $("#sched-interval-wrap").hidden = isDaily;
+      $("#sched-daily-wrap").hidden = !isDaily;
+    };
+
+    $("#sched-form").onsubmit = async e => {
+      e.preventDefault();
+      const btn = $("#sched-save");
+      btn.disabled = true;
+      try {
+        const updated = await send("PUT", "api/schedule", {
+          enabled: $("#sched-enabled").checked,
+          mode: $("#sched-mode").value,
+          interval_minutes: Number($("#sched-interval").value || 180),
+          daily_time: $("#sched-daily-time").value || "03:00",
+          kind: $("#sched-kind").value,
+        });
+        if (HEALTH_INFO) {
+          HEALTH_INFO.schedule_enabled = updated.enabled;
+          HEALTH_INFO.schedule_next_run = updated.next_run;
+        }
+        toast(updated.enabled ? "定时整理计划已启用" : "定时整理计划已保存（未启用）", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast("保存失败：" + ex.message, "error");
+      }
+    };
+
+    $("#sched-run-now").onclick = async () => {
+      try {
+        const j = await send("POST", "api/schedule/run-now", {});
+        closeModal();
+        followJob(j.id);
+        toast(`已启动「${label(j.kind)}」任务`, "ok");
+      } catch (ex) { toast("启动失败：" + ex.message, "error"); }
+    };
+  } catch (ex) {
+    container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
+  }
+}
+
+function renderSettingsProjects(container) {
+  const active = PROJECTS_LIST.filter(p => !p.archived);
+  const archived = PROJECTS_LIST.filter(p => p.archived);
+  const rowHtml = p => `
+    <div class="proj-row${p.archived ? " is-archived" : ""}">
+      <div class="proj-info">
+        <div class="proj-name">
+          <span>${esc(p.name)}</span>
+          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
+          ${p.custom ? `<span class="chip">自定义</span>` : ""}
+        </div>
+        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
+      </div>
+      <div class="proj-ops">
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
+        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
+      </div>
+    </div>
+  `;
+
+  container.innerHTML = `
+    <form id="proj-create-form" class="proj-form">
+      <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
+      <input id="proj-new-note" type="text" placeholder="备注（可选）">
+      <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
+    </form>
+    <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
+    <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div style="color:var(--muted);font-size:12.5px;padding:6px 0">暂无活跃项目</div>'}</div>
+    ${archived.length ? `
+      <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
+      <div class="proj-list">${archived.map(rowHtml).join("")}</div>
+    ` : ""}
+  `;
+
+  $("#proj-create-form").onsubmit = async e => {
+    e.preventDefault();
+    const name = $("#proj-new-name").value.trim();
+    const note = $("#proj-new-note").value.trim();
+    if (!name) return;
+    try {
+      await send("POST", "api/projects", {name, note});
+      await refreshReport();
+      toast(`项目「${name}」已创建`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) { toast("创建失败：" + ex.message, "error"); }
+  };
+  container.querySelectorAll("[data-proj-filter]").forEach(btn => btn.onclick = () => {
+    $("#area").value = btn.dataset.projFilter;
+    closeModal();
+    render();
+  });
+  container.querySelectorAll("[data-proj-archive]").forEach(btn => btn.onclick = async () => {
+    const name = btn.dataset.projArchive;
+    const arch = btn.dataset.nextArch === "1";
+    btn.disabled = true;
+    try {
+      await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
+      await refreshReport();
+      toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) {
+      btn.disabled = false;
+      toast("操作失败：" + ex.message, "error");
+    }
+  });
+  container.querySelectorAll("[data-proj-delete]").forEach(btn => btn.onclick = async () => {
+    const name = btn.dataset.projDelete;
+    btn.disabled = true;
+    try {
+      await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
+      await refreshReport();
+      toast(`已删除空项目「${name}」`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) {
+      btn.disabled = false;
+      toast("删除失败：" + ex.message, "error");
+    }
+  });
+}
+
+async function renderSettingsAgent(container) {
+  container.innerHTML = '<div class="empty">正在加载接入状态…</div>';
   try {
     const info = await apiFetch("api/ingest/status");
     const baseUrl = location.origin;
@@ -1079,13 +1357,12 @@ async function openAgentHub() {
       ? info.tools.map(t => `<span class="chip chip-tool" data-tool="${esc(t.tool)}">${esc(t.tool)} · ${t.sessions} 次</span>`).join(" ")
       : '<span style="color:var(--muted);font-size:12px">尚未收到会话</span>';
 
-    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，VS Code / Cursor / Antigravity IDE 免重启即生效）
+    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，IDE 免重启即生效）
 python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
 
 # 备选 PowerShell 环境变量（当前窗口）：
 $env:KIFU_URL = "${baseUrl}"
-$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"
-# 备选 CMD 永久变量（需重开窗口）：setx KIFU_URL "${baseUrl}"`;
+$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"`;
 
     const winRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
 python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
@@ -1114,81 +1391,78 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
 
     const isWin = /Windows/i.test(navigator.userAgent || "");
 
-    openModal({
-      title: "Agent 接入与 Skill 自主提炼中心",
-      bodyHtml: `
-        <div class="hub-grid">
-          <div class="hub-box">
-            <h4>外部向量化服务（用户自部署）</h4>
-            <div style="font-size:13px;font-weight:600;margin-bottom:3px">${esc(info.embed_model || "未配置")}</div>
-            <div style="font-size:11.5px;color:var(--muted);margin-bottom:7px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "")}</div>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-test-embed">测试向量连通性</button>
-            <span id="embed-test-res" style="font-size:12px;margin-left:6px;color:var(--muted)"></span>
-          </div>
-          <div class="hub-box">
-            <h4>Agent 待提炼队列</h4>
-            <div style="font-size:20px;font-weight:700;color:var(--accent)">${info.pending_sessions} <span style="font-size:12px;font-weight:400;color:var(--muted)">条会话待提炼</span></div>
-            <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px">${toolsHtml}</div>
-          </div>
+    container.innerHTML = `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>Agent 待提炼队列</h3>
+          <span style="font-size:15px;font-weight:700;color:var(--accent)">${info.pending_sessions} 条待提炼</span>
         </div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px">${toolsHtml}</div>
+      </div>
 
-        <div class="hub-section">
-          <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
-          <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
-          <div class="os-tabs" role="tablist">
-            <button type="button" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
-            <button type="button" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
-          </div>
-          <div id="os-panel-win" ${isWin ? "" : "hidden"}>
-            <p>Windows 如无 <code>python</code> 命令可改用 <code>py -3</code>；开启 Clash / 系统代理访问局域网或 Tailscale 时建议加 <code>--set-no-proxy</code>。</p>
-            <pre class="hub-code" data-copy>${esc(winSetup)}</pre>
-            <pre class="hub-code" data-copy>${esc(winRun)}</pre>
-          </div>
-          <div id="os-panel-unix" ${isWin ? "hidden" : ""}>
-            <pre class="hub-code" data-copy>${esc(unixSetup)}</pre>
-            <pre class="hub-code" data-copy>${esc(unixRun)}</pre>
-          </div>
+      <div class="hub-section">
+        <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
+        <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
+        <div class="os-tabs" role="tablist">
+          <button type="button" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
+          <button type="button" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
         </div>
+        <div id="os-panel-win" ${isWin ? "" : "hidden"}>
+          <p>Windows 如无 <code>python</code> 命令可改用 <code>py -3</code>；开启代理访问局域网或 Tailscale 时建议加 <code>--set-no-proxy</code>。</p>
+          <pre class="hub-code" data-copy>${esc(winSetup)}</pre>
+          <pre class="hub-code" data-copy>${esc(winRun)}</pre>
+        </div>
+        <div id="os-panel-unix" ${isWin ? "hidden" : ""}>
+          <pre class="hub-code" data-copy>${esc(unixSetup)}</pre>
+          <pre class="hub-code" data-copy>${esc(unixRun)}</pre>
+        </div>
+      </div>
 
-        <div class="hub-section">
-          <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
-          <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
-          <ul style="margin:4px 0;padding-left:18px;font-size:12.5px;color:var(--ink-soft)">
-            <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
-            <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
-            <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
-            <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
-          </ul>
-        </div>
-      `,
-      footHtml: `<button type="button" class="btn btn-primary" id="m-hub-close">知道了</button>`,
-      onOpen: () => {
-        $("#m-hub-close").onclick = () => closeModal();
-        document.querySelectorAll(".os-tabs button").forEach(btn => btn.onclick = () => {
-          const os = btn.dataset.os;
-          document.querySelectorAll(".os-tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.os === os));
-          $("#os-panel-win").hidden = os !== "win";
-          $("#os-panel-unix").hidden = os !== "unix";
-        });
-        $("#btn-test-embed").onclick = async () => {
-          const btn = $("#btn-test-embed"), out = $("#embed-test-res");
-          btn.disabled = true; out.textContent = "测试中…";
-          try {
-            const res = await send("POST", "api/embeddings/test", {});
-            out.style.color = "var(--ok)";
-            out.textContent = `正常 · ${res.dimensions} 维 · ${res.latency_ms}ms`;
-          } catch (ex) {
-            out.style.color = "var(--danger)";
-            out.textContent = ex.message;
-          } finally {
-            btn.disabled = false;
-          }
-        };
-      },
+      <div class="hub-section">
+        <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
+        <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
+        <ul style="margin:4px 0;padding-left:18px;font-size:12.5px;color:var(--ink-soft)">
+          <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
+          <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
+          <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
+          <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
+        </ul>
+      </div>
+    `;
+
+    container.querySelectorAll(".os-tabs button").forEach(btn => btn.onclick = () => {
+      const os = btn.dataset.os;
+      container.querySelectorAll(".os-tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.os === os));
+      $("#os-panel-win").hidden = os !== "win";
+      $("#os-panel-unix").hidden = os !== "unix";
     });
   } catch (ex) {
-    openModal({title: "Agent 接入中心", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
+    container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
   }
+}
+
+function openSettingsModal(initialTab = "general") {
+  settingsTab = LIVE ? initialTab : "general";
+  const renderTab = () => {
+    openModal({
+      title: "设置",
+      bodyHtml: `${settingsTabsHtml(settingsTab)}<div id="settings-panel"></div>`,
+      footHtml: `<button type="button" class="btn btn-ghost" id="m-settings-close">关闭</button>`,
+      onOpen: () => {
+        $("#m-settings-close").onclick = () => closeModal();
+        $("#modal-body").querySelectorAll("[data-stab]").forEach(btn => btn.onclick = () => {
+          settingsTab = btn.dataset.stab;
+          renderTab();
+        });
+        const panel = $("#settings-panel");
+        if (settingsTab === "schedule") renderSettingsSchedule(panel);
+        else if (settingsTab === "projects") renderSettingsProjects(panel);
+        else if (settingsTab === "agent") renderSettingsAgent(panel);
+        else renderSettingsGeneral(panel);
+      },
+    });
+  };
+  renderTab();
 }
 
 // ---- Session Inspector Modal ----
@@ -1220,93 +1494,7 @@ async function inspectSession(sid) {
   }
 }
 
-// ---- Project Management & Reassignment Modals ----
-function openProjectsModal() {
-  const active = PROJECTS_LIST.filter(p => !p.archived);
-  const archived = PROJECTS_LIST.filter(p => p.archived);
-  const rowHtml = p => `
-    <div class="proj-row${p.archived ? " is-archived" : ""}">
-      <div class="proj-info">
-        <div class="proj-name">
-          <span>${esc(p.name)}</span>
-          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
-          ${p.custom ? `<span class="chip">自定义</span>` : ""}
-        </div>
-        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
-      </div>
-      <div class="proj-ops">
-        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
-        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
-        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
-      </div>
-    </div>
-  `;
-
-  openModal({
-    title: "项目管理",
-    bodyHtml: `
-      <form id="proj-create-form" class="proj-form">
-        <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
-        <input id="proj-new-note" type="text" placeholder="备注（可选）">
-        <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
-      </form>
-      <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
-      <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div style="color:var(--muted);font-size:12.5px;padding:6px 0">暂无活跃项目</div>'}</div>
-      ${archived.length ? `
-        <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
-        <div class="proj-list">${archived.map(rowHtml).join("")}</div>
-      ` : ""}
-    `,
-    footHtml: `<button type="button" class="btn btn-ghost" id="m-proj-close">关闭</button>`,
-    onOpen: () => {
-      $("#m-proj-close").onclick = () => closeModal();
-      $("#proj-create-form").onsubmit = async e => {
-        e.preventDefault();
-        const name = $("#proj-new-name").value.trim();
-        const note = $("#proj-new-note").value.trim();
-        if (!name) return;
-        try {
-          await send("POST", "api/projects", {name, note});
-          await refreshReport();
-          toast(`项目「${name}」已创建`, "ok");
-          openProjectsModal();
-        } catch (ex) { toast("创建失败：" + ex.message, "error"); }
-      };
-      $("#modal-body").querySelectorAll("[data-proj-filter]").forEach(btn => btn.onclick = () => {
-        $("#area").value = btn.dataset.projFilter;
-        closeModal();
-        render();
-      });
-      $("#modal-body").querySelectorAll("[data-proj-archive]").forEach(btn => btn.onclick = async () => {
-        const name = btn.dataset.projArchive;
-        const arch = btn.dataset.nextArch === "1";
-        btn.disabled = true;
-        try {
-          await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
-          await refreshReport();
-          toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
-          openProjectsModal();
-        } catch (ex) {
-          btn.disabled = false;
-          toast("操作失败：" + ex.message, "error");
-        }
-      });
-      $("#modal-body").querySelectorAll("[data-proj-delete]").forEach(btn => btn.onclick = async () => {
-        const name = btn.dataset.projDelete;
-        btn.disabled = true;
-        try {
-          await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
-          await refreshReport();
-          toast(`已删除空项目「${name}」`, "ok");
-          openProjectsModal();
-        } catch (ex) {
-          btn.disabled = false;
-          toast("删除失败：" + ex.message, "error");
-        }
-      });
-    },
-  });
-}
+// ---- Project Reassignment Modal ----
 
 function openAssignProjectModal({kind, id, title, currentProject, autoProject}) {
   const activeNames = PROJECTS_LIST.filter(p => !p.archived).map(p => p.name);
@@ -1477,27 +1665,17 @@ function initJobs() {
     dismissBtn.onclick = () => { banner.hidden = true; logEl.hidden = true; };
     document.querySelectorAll("#jobs button[data-job]").forEach(b =>
       b.addEventListener("click", () => startJobKind(b.dataset.job)));
-    $("#btn-projects")?.addEventListener("click", openProjectsModal);
-    $("#btn-agent-hub").addEventListener("click", openAgentHub);
   }
 
   apiFetch("api/health").then(h => {
     HEALTH_INFO = h;
     analysisReady = h.analysis_configured !== false;
-    const pill = $("#embed-pill");
-    if (h.embed_configured) {
-      pill.textContent = `向量：${h.embed_model}`;
-      pill.className = "status-pill";
-      pill.hidden = false;
-    } else {
-      pill.textContent = "向量服务未配置";
-      pill.className = "status-pill warn";
-      pill.hidden = false;
-    }
+    const badge = $("#settings-badge");
+    if (badge) badge.hidden = Boolean(h.embed_configured);
     const runBtn = document.querySelector('[data-job="run"]');
     if (!analysisReady && runBtn) {
       runBtn.disabled = true;
-      runBtn.title = "未配置服务端分析 API 密钥；可使用「Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
+      runBtn.title = "未配置服务端分析 API 密钥；可在「设置 → Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
     }
     if (h.job) follow(h.job.id);
     else apiFetch("api/jobs").then(jobs => { if (jobs[0]?.status === "failed") follow(jobs[0].id); }).catch(() => {});
@@ -1539,7 +1717,7 @@ function wireEventsOnce() {
   $("#btn-filter-toggle")?.addEventListener("click", () => {
     $("#filters-controls").classList.toggle("is-open");
   });
-  $("#btn-mobile-menu")?.addEventListener("click", openMobileMenu);
+  $("#btn-settings")?.addEventListener("click", () => openSettingsModal("general"));
   $("#drawer-close")?.addEventListener("click", closeIdeaDrawer);
   $("#drawer-backdrop")?.addEventListener("click", closeIdeaDrawer);
   $("#drawer-prev")?.addEventListener("click", () => stepDrawer(-1));
@@ -1661,8 +1839,60 @@ function wireEventsOnce() {
       updateFilterBadge();
       return;
     }
+    const openSettingsBtn = e.target.closest("[data-open-settings]");
+    if (openSettingsBtn) { openSettingsModal(openSettingsBtn.dataset.openSettings || "general"); return; }
+
     const inspectBtn = e.target.closest("[data-inspect-session]");
     if (inspectBtn) { inspectSession(inspectBtn.dataset.inspectSession); return; }
+
+    const markSessBtn = e.target.closest("[data-mark-session]");
+    if (markSessBtn) {
+      markSessBtn.disabled = true;
+      const sid = markSessBtn.dataset.markSession;
+      const state = markSessBtn.dataset.sessionState || "archived";
+      try {
+        await send("PUT", `api/sessions/${encodeURIComponent(sid)}/mark`, {state});
+        await refreshReport();
+        toast(state === "archived" ? "已归档该会话" : "已恢复该会话", "ok");
+      } catch (ex) {
+        markSessBtn.disabled = false;
+        toast("操作失败：" + ex.message, "error");
+      }
+      return;
+    }
+
+    const reanaBtn = e.target.closest("[data-reanalyze-session]");
+    if (reanaBtn) {
+      reanaBtn.disabled = true;
+      const sid = reanaBtn.dataset.reanalyzeSession;
+      try {
+        await send("POST", `api/sessions/${encodeURIComponent(sid)}/reanalyze`, {});
+        await refreshReport();
+        toast("已重置为待提炼，可点击顶部「分析」或由 Agent Skill 重新提炼", "ok");
+      } catch (ex) {
+        reanaBtn.disabled = false;
+        toast("重置失败：" + ex.message, "error");
+      }
+      return;
+    }
+
+    const batchArchBtn = e.target.closest("[data-archive-no-threads]");
+    if (batchArchBtn) {
+      const ids = batchArchBtn.dataset.archiveNoThreads.split(",").filter(Boolean);
+      const ok = await confirmDialog("批量归档无线索会话", `确定将当前筛选出的 ${ids.length} 条无线索会话全部归档吗？（之后仍可在「已归档」中随时恢复）`, "确认归档");
+      if (!ok) return;
+      batchArchBtn.disabled = true;
+      try {
+        const res = await send("POST", "api/sessions/archive-no-threads", {session_ids: ids});
+        if (sessionStage === "no_threads") sessionStage = "";
+        await refreshReport();
+        toast(`已归档 ${res.archived} 条无线索会话`, "ok");
+      } catch (ex) {
+        batchArchBtn.disabled = false;
+        toast("批量归档失败：" + ex.message, "error");
+      }
+      return;
+    }
 
     const assignSessBtn = e.target.closest("[data-assign-session-project]");
     if (assignSessBtn) {
@@ -1750,7 +1980,6 @@ async function refreshReport() {
 
 async function bootApp() {
   $("#app-shell").hidden = false;
-  $("#btn-logout").hidden = !AUTH_REQUIRED;
   if (LIVE) {
     $("#stats").innerHTML = '<span class="kpi-pill">正在加载…</span>';
     DATA = await apiFetch("api/report");

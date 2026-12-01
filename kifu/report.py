@@ -12,7 +12,7 @@ TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "report.html")
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 
 
-def _session_pipeline(s, move_stats, analyzed_map, thread_stats):
+def _session_pipeline(s, move_stats, analyzed_map, thread_stats, sess_marks=None):
     sid = s["id"]
     n_moves, n_emb = move_stats.get(sid, (0, 0))
     embed_state = "done" if (n_moves > 0 and n_emb >= n_moves) else ("partial" if n_emb > 0 else "pending")
@@ -43,7 +43,10 @@ def _session_pipeline(s, move_stats, analyzed_map, thread_stats):
     else:
         link_state = "pending"
 
-    if analyze_state == "refused":
+    mark = (sess_marks or {}).get(sid)
+    if mark and mark.get("state") == "archived":
+        stage = "archived"
+    elif analyze_state == "refused":
         stage = "refused"
     elif analyze_state in ("pending", "stale"):
         stage = "pending_analyze" if embed_state == "done" else "pending_embed"
@@ -73,6 +76,7 @@ def collect(con, habits_data=None):
     local_hosts = {src.host for src in config.get().source_list() if not src.ssh} or {socket.gethostname()}
     proj_rows = {r["name"]: dict(r) for r in con.execute("SELECT * FROM projects")}
     sess_proj_ov = {r["session_id"]: r["project"] for r in con.execute("SELECT session_id, project FROM session_projects")}
+    sess_marks = {r["session_id"]: dict(r) for r in con.execute("SELECT session_id, state, note, updated FROM session_marks")}
     move_stats = {
         r["session_id"]: (r["n_moves"], r["n_emb"])
         for r in con.execute("""SELECT m.session_id, COUNT(*) n_moves, COUNT(v.text_hash) n_emb
@@ -91,14 +95,16 @@ def collect(con, habits_data=None):
     for s in con.execute("SELECT * FROM sessions WHERE automated=0 ORDER BY started"):
         override = sess_proj_ov.get(s["id"])
         proj = override or s["project"]
+        smark = sess_marks.get(s["id"])
         sess.append({"id": s["id"], "project": proj, "area": area_of(proj),
                      "auto_project": s["project"] if override else None,
+                     "mark": smark if (smark and smark.get("state")) else None,
                      "cwd": s["cwd"], "host": s["host"] or "",
                      "local": not s["host"] or s["host"] in local_hosts,
                      "tool": s["tool"] or "claude",
                      "title": s["title"] or s["ai_title"] or "", "started": s["started"], "ended": s["ended"],
                      "turns": s["n_turns"],
-                     "pipeline": _session_pipeline(s, move_stats, analyzed_map, thread_stats)})
+                     "pipeline": _session_pipeline(s, move_stats, analyzed_map, thread_stats, sess_marks)})
     for s in sess:
         s["resume"] = resume_command(s)
     by_id = {s["id"]: s for s in sess}
@@ -194,9 +200,11 @@ def collect(con, habits_data=None):
         "sessions_total": len(sess),
         "sessions_embedded": sum(1 for s in sess if s["pipeline"]["embed_state"] == "done"),
         "sessions_analyzed": sum(1 for s in sess if s["pipeline"]["analyze_state"] in ("done", "refused")),
-        "sessions_pending_analyze": sum(1 for s in sess if s["pipeline"]["analyze_state"] in ("pending", "stale")),
+        "sessions_pending_analyze": sum(1 for s in sess if s["pipeline"]["stage"] in ("pending_analyze", "pending_embed")),
         "sessions_linked": sum(1 for s in sess if s["pipeline"]["stage"] == "linked"),
         "sessions_pending_link": sum(1 for s in sess if s["pipeline"]["stage"] == "pending_link"),
+        "sessions_no_threads": sum(1 for s in sess if s["pipeline"]["stage"] == "no_threads"),
+        "sessions_archived": sum(1 for s in sess if s["pipeline"]["stage"] == "archived"),
         "threads_pending_link": sum(1 for t in threads if t["line_id"] is None),
         "latest_sync": latest_sync,
     }
