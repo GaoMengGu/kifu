@@ -28,7 +28,25 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-DEFAULT_STATE = os.path.expanduser("~/.local/share/kifu-sync/state.json")
+
+def _default_config_path() -> str:
+    if os.environ.get("KIFU_SYNC_CONFIG"):
+        return os.path.expanduser(os.environ["KIFU_SYNC_CONFIG"])
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return os.path.join(os.environ["APPDATA"], "kifu-sync", "config.json")
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return os.path.join(os.path.expanduser(xdg), "kifu-sync", "config.json")
+    return os.path.expanduser("~/.config/kifu-sync/config.json")
+
+
+def _default_state_path() -> str:
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
+        return os.path.join(os.environ["LOCALAPPDATA"], "kifu-sync", "state.json")
+    return os.path.expanduser("~/.local/share/kifu-sync/state.json")
+
+
+DEFAULT_STATE = _default_state_path()
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _AGY_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -59,6 +77,12 @@ def _default_tool_paths() -> dict[str, list[str]]:
             os.path.join(appdata, "Code", "User", "globalStorage", "saoudrizwan.claude-dev"),
             os.path.join(appdata, "Cursor", "User", "globalStorage", "saoudrizwan.claude-dev"),
         ]
+    opencode_paths = ["~/.local/share/opencode/opencode.db"]
+    localappdata = os.environ.get("LOCALAPPDATA", "")
+    if localappdata:
+        opencode_paths.append(os.path.join(localappdata, "opencode", "opencode.db"))
+    if appdata:
+        opencode_paths.append(os.path.join(appdata, "opencode", "opencode.db"))
     return {
         "claude": ["~/.claude/projects"],
         "codex": ["~/.codex/sessions"],
@@ -67,21 +91,54 @@ def _default_tool_paths() -> dict[str, list[str]]:
         "dsh": ["~/.dsh/sessions"],
         "cline": cline_paths,
         "hermes": ["~/.hermes/state.db"],
-        "opencode": ["~/.local/share/opencode/opencode.db"],
+        "opencode": opencode_paths,
     }
 
 
-def _env_url(arg: str | None) -> str:
-    return (arg or os.environ.get("KIFU_URL") or "http://127.0.0.1:8765").rstrip("/")
+def _load_config(path: str | None = None) -> dict:
+    cfg_path = path or _default_config_path()
+    try:
+        data = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
-def _env_key(arg: str | None) -> str:
+def _save_config(data: dict, path: str | None = None) -> str:
+    cfg_path = path or _default_config_path()
+    os.makedirs(os.path.dirname(os.path.abspath(cfg_path)), exist_ok=True)
+    Path(cfg_path).write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(cfg_path, 0o600)
+        except OSError:
+            pass
+    return cfg_path
+
+
+def _env_url(arg: str | None, cfg: dict | None = None) -> str:
+    cfg = _load_config() if cfg is None else cfg
+    return (arg or os.environ.get("KIFU_URL") or cfg.get("url") or "http://127.0.0.1:8765").strip().rstrip("/")
+
+
+def _env_key(arg: str | None, cfg: dict | None = None) -> str:
+    cfg = _load_config() if cfg is None else cfg
     for val in (arg, os.environ.get("KIFU_API_KEY"), os.environ.get("KIFU_INGEST_KEY"),
                 os.environ.get("KIFU_AUTH_KEY"), os.environ.get("KIFU_MANAGEMENT_KEY"),
-                os.environ.get("KIFU_AUTH_PASSWORD")):
-        if val and val.strip():
-            return val.strip()
+                os.environ.get("KIFU_AUTH_PASSWORD"), cfg.get("key")):
+        if val and str(val).strip():
+            return str(val).strip()
     return ""
+
+
+def _resolve_no_proxy(arg: bool, cfg: dict | None = None) -> bool:
+    if arg:
+        return True
+    env_flag = (os.environ.get("KIFU_NO_PROXY") or "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    cfg = _load_config() if cfg is None else cfg
+    return bool(cfg.get("no_proxy", False))
 
 
 def _host_slug(host: str) -> str:
@@ -141,7 +198,8 @@ def _unquote(val):
     return val
 
 
-def _http(base_url: str, api_key: str, method: str, path: str, body=None, timeout: int = 120):
+def _http(base_url: str, api_key: str, method: str, path: str, body=None, timeout: int = 120,
+          no_proxy: bool = False):
     url = f"{base_url}{path}"
     data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
     headers = {"Accept": "application/json"}
@@ -150,8 +208,11 @@ def _http(base_url: str, api_key: str, method: str, path: str, body=None, timeou
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    bypass_proxy = no_proxy or host in ("127.0.0.1", "localhost", "::1")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if bypass_proxy else urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
@@ -181,7 +242,8 @@ def _file_sig(path: str) -> tuple[list, float]:
 
 
 def _ro_sqlite(path: str):
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     return con
 
@@ -666,16 +728,60 @@ def _read_json_input(source: str):
     return json.loads(raw)
 
 
+def _ctx(args) -> tuple[str, str, dict, bool]:
+    cfg = _load_config(args.config)
+    return _env_url(args.url, cfg), _env_key(args.key, cfg), cfg, _resolve_no_proxy(args.no_proxy, cfg)
+
+
+def cmd_config(args):
+    cfg_path = args.config or _default_config_path()
+    if args.clear:
+        if os.path.exists(cfg_path):
+            os.remove(cfg_path)
+            print(json.dumps({"cleared": True, "path": cfg_path}, indent=2, ensure_ascii=False))
+        else:
+            print(json.dumps({"cleared": False, "path": cfg_path, "message": "config file not found"}, indent=2, ensure_ascii=False))
+        return
+    cfg = _load_config(cfg_path)
+    changed = False
+    for attr, key_name in (("set_url", "url"), ("set_key", "key"), ("set_host", "host")):
+        val = getattr(args, attr, None)
+        if val is not None:
+            cfg[key_name] = val.strip()
+            changed = True
+    if args.set_no_proxy is not None:
+        cfg["no_proxy"] = args.set_no_proxy
+        changed = True
+    if changed:
+        _save_config(cfg, cfg_path)
+    eff_url = _env_url(args.url, cfg)
+    eff_key = _env_key(args.key, cfg)
+    key_source = ("cli" if args.key else
+                  "env" if any(os.environ.get(v) for v in ("KIFU_API_KEY", "KIFU_INGEST_KEY", "KIFU_AUTH_KEY",
+                                                           "KIFU_MANAGEMENT_KEY", "KIFU_AUTH_PASSWORD")) else
+                  "config" if cfg.get("key") else "none")
+    print(json.dumps({
+        "config_path": cfg_path,
+        "state_path": DEFAULT_STATE,
+        "saved": changed,
+        "url": eff_url,
+        "key_configured": bool(eff_key),
+        "key_source": key_source,
+        "host": cfg.get("host") or socket.gethostname(),
+        "no_proxy": _resolve_no_proxy(args.no_proxy, cfg),
+    }, indent=2, ensure_ascii=False))
+
+
 def cmd_status(args):
-    url, key = _env_url(args.url), _env_key(args.key)
-    health = _http(url, key, "GET", "/api/health")
-    ingest_st = _http(url, key, "GET", "/api/ingest/status") if health.get("authenticated", True) else None
+    url, key, _, no_proxy = _ctx(args)
+    health = _http(url, key, "GET", "/api/health", no_proxy=no_proxy)
+    ingest_st = _http(url, key, "GET", "/api/ingest/status", no_proxy=no_proxy) if health.get("authenticated", True) else None
     print(json.dumps({"url": url, "health": health, "ingest": ingest_st}, indent=2, ensure_ascii=False))
 
 
 def cmd_collect(args):
-    url, key = _env_url(args.url), _env_key(args.key)
-    host = args.host or socket.gethostname()
+    url, key, cfg, no_proxy = _ctx(args)
+    host = args.host or cfg.get("host") or socket.gethostname()
     state = {} if args.force else _load_state(args.state)
     defaults = _default_tool_paths()
     tools = list(COLLECTORS) if args.tool == "all" else [args.tool]
@@ -720,7 +826,7 @@ def cmd_collect(args):
             "host": host,
             "auto_embed": not args.no_embed,
             "sessions": [s for _, _, s in chunk],
-        })
+        }, no_proxy=no_proxy)
         pushed.append(res)
         for state_key, sig, _ in chunk:
             state[state_key] = sig
@@ -731,6 +837,7 @@ def cmd_collect(args):
 
 
 def cmd_push_session(args):
+    url, key, _, no_proxy = _ctx(args)
     data = _read_json_input(args.file)
     if isinstance(data, list):
         body = {"sessions": data, "auto_embed": not args.no_embed}
@@ -738,14 +845,15 @@ def cmd_push_session(args):
         body = {**data, "auto_embed": not args.no_embed}
     else:
         body = {"sessions": [data], "auto_embed": not args.no_embed}
-    res = _http(_env_url(args.url), _env_key(args.key), "POST", "/api/ingest/sessions", body)
+    res = _http(url, key, "POST", "/api/ingest/sessions", body, no_proxy=no_proxy)
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_pull_pending(args):
+    url, key, _, no_proxy = _ctx(args)
     qs = urllib.parse.urlencode({k: v for k, v in (("limit", args.limit), ("tool", args.tool),
                                                    ("session_id", args.session_id)) if v is not None})
-    res = _http(_env_url(args.url), _env_key(args.key), "GET", f"/api/ingest/pending?{qs}")
+    res = _http(url, key, "GET", f"/api/ingest/pending?{qs}", no_proxy=no_proxy)
     text = json.dumps(res, indent=2, ensure_ascii=False)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -754,6 +862,7 @@ def cmd_pull_pending(args):
 
 
 def cmd_push_analysis(args):
+    url, key, _, no_proxy = _ctx(args)
     data = _read_json_input(args.file)
     if isinstance(data, list):
         body = {"analyses": data}
@@ -763,12 +872,13 @@ def cmd_push_analysis(args):
         body.setdefault("analyzer", args.analyzer)
     body["auto_embed"] = not args.no_embed
     body["auto_link"] = not args.no_link
-    res = _http(_env_url(args.url), _env_key(args.key), "POST", "/api/ingest/analysis", body)
+    res = _http(url, key, "POST", "/api/ingest/analysis", body, no_proxy=no_proxy)
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_pull_links(args):
-    res = _http(_env_url(args.url), _env_key(args.key), "GET", f"/api/ingest/pending-links?limit={args.limit}")
+    url, key, _, no_proxy = _ctx(args)
+    res = _http(url, key, "GET", f"/api/ingest/pending-links?limit={args.limit}", no_proxy=no_proxy)
     text = json.dumps(res, indent=2, ensure_ascii=False)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -777,23 +887,42 @@ def cmd_pull_links(args):
 
 
 def cmd_push_links(args):
+    url, key, _, no_proxy = _ctx(args)
     data = _read_json_input(args.file)
     body = {"consolidations": data} if isinstance(data, list) else data
-    res = _http(_env_url(args.url), _env_key(args.key), "POST", "/api/ingest/links", body)
+    res = _http(url, key, "POST", "/api/ingest/links", body, no_proxy=no_proxy)
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_push_bundle(args):
+    url, key, _, no_proxy = _ctx(args)
     data = _read_json_input(args.file)
-    res = _http(_env_url(args.url), _env_key(args.key), "POST", "/api/ingest/bundle", data)
+    res = _http(url, key, "POST", "/api/ingest/bundle", data, no_proxy=no_proxy)
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--url", help="Kifu server base URL (or $KIFU_URL)")
-    p.add_argument("--key", help="Kifu access/ingest key (or $KIFU_API_KEY)")
+    p.add_argument("--url", help="Kifu server base URL (priority: --url > $KIFU_URL > config.json)")
+    p.add_argument("--key", help="Kifu access/ingest key (priority: --key > $KIFU_API_KEY > config.json)")
+    p.add_argument("--config", help="Override local config file path (or $KIFU_SYNC_CONFIG)")
+    p.add_argument("--no-proxy", action="store_true", help="Bypass OS/environment HTTP proxy (useful on Windows LAN/Tailscale)")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    cfg_p = sub.add_parser("config", help="Save or inspect persistent local Kifu URL/key config (works across all shells & IDEs)")
+    cfg_p.add_argument("--set-url", dest="set_url", help="Save Kifu server URL to local config")
+    cfg_p.add_argument("--set-key", dest="set_key", help="Save Kifu API/ingest key to local config")
+    cfg_p.add_argument("--set-host", dest="set_host", help="Save default machine label to local config")
+    cfg_p.add_argument("--set-no-proxy", dest="set_no_proxy", action=argparse.BooleanOptionalAction, default=None,
+                       help="Persist proxy bypass for LAN/Tailscale access")
+    cfg_p.add_argument("--clear", action="store_true", help="Delete saved local config file")
 
     sub.add_parser("status", help="Check Kifu server status and pending counts")
 
@@ -836,6 +965,7 @@ def main(argv=None):
 
     args = p.parse_args(argv)
     {
+        "config": cmd_config,
         "status": cmd_status,
         "collect": cmd_collect,
         "push-session": cmd_push_session,

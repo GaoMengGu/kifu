@@ -4,7 +4,7 @@ import json
 import os
 import socket
 
-from . import config, habits, notes, verify
+from . import analyze, config, habits, notes, verify
 from .extract import area_of, is_project
 from .link import thread_key
 
@@ -12,16 +12,93 @@ TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "report.html")
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 
 
+def _session_pipeline(s, move_stats, analyzed_map, thread_stats):
+    sid = s["id"]
+    n_moves, n_emb = move_stats.get(sid, (0, 0))
+    embed_state = "done" if (n_moves > 0 and n_emb >= n_moves) else ("partial" if n_emb > 0 else "pending")
+
+    ana = analyzed_map.get(sid)
+    digest = s["digest_hash"] or ""
+    if not ana:
+        analyze_state, analyzer = "pending", None
+    else:
+        analyzer = ana["backend"] or ""
+        base_backend = analyzer.split(":", 1)[0]
+        up_to_date = (
+            (analyzer.startswith("agent:") and ana["digest_hash"] == f"agent:{digest}")
+            or (base_backend and ana["digest_hash"] == analyze.cache_key(digest, base_backend))
+        )
+        if analyzer.endswith(":refused") and up_to_date:
+            analyze_state = "refused"
+        elif up_to_date:
+            analyze_state = "done"
+        else:
+            analyze_state = "stale"
+
+    n_threads, n_linked = thread_stats.get(sid, (0, 0))
+    if n_threads > 0:
+        link_state = "linked" if n_linked >= n_threads else "pending"
+    elif analyze_state in ("done", "refused"):
+        link_state = "none"
+    else:
+        link_state = "pending"
+
+    if analyze_state == "refused":
+        stage = "refused"
+    elif analyze_state in ("pending", "stale"):
+        stage = "pending_analyze" if embed_state == "done" else "pending_embed"
+    elif n_threads > 0 and n_linked >= n_threads:
+        stage = "linked"
+    elif n_threads > 0:
+        stage = "pending_link"
+    else:
+        stage = "no_threads"
+
+    return {
+        "synced": True,
+        "moves": n_moves,
+        "embedded": n_emb,
+        "embed_state": embed_state,
+        "analyze_state": analyze_state,
+        "analyzer": analyzer,
+        "threads": n_threads,
+        "linked_threads": n_linked,
+        "link_state": link_state,
+        "stage": stage,
+    }
+
+
 def collect(con, habits_data=None):
     # A source without ssh is read from this machine, so its sessions resume here.
     local_hosts = {src.host for src in config.get().source_list() if not src.ssh} or {socket.gethostname()}
+    proj_rows = {r["name"]: dict(r) for r in con.execute("SELECT * FROM projects")}
+    sess_proj_ov = {r["session_id"]: r["project"] for r in con.execute("SELECT session_id, project FROM session_projects")}
+    move_stats = {
+        r["session_id"]: (r["n_moves"], r["n_emb"])
+        for r in con.execute("""SELECT m.session_id, COUNT(*) n_moves, COUNT(v.text_hash) n_emb
+                                FROM moves m LEFT JOIN vectors v ON v.text_hash=m.text_hash
+                                GROUP BY m.session_id""")
+    }
+    analyzed_map = {r["session_id"]: r for r in con.execute("SELECT * FROM analyzed")}
+    thread_stats = {
+        r["session_id"]: (r["n_threads"], r["n_linked"] or 0)
+        for r in con.execute("""SELECT session_id, COUNT(*) n_threads,
+                                SUM(CASE WHEN line_id IS NOT NULL THEN 1 ELSE 0 END) n_linked
+                                FROM threads GROUP BY session_id""")
+    }
+
     sess = []
     for s in con.execute("SELECT * FROM sessions WHERE automated=0 ORDER BY started"):
-        sess.append({"id": s["id"], "project": s["project"], "area": area_of(s["project"]), "cwd": s["cwd"],
-                     "host": s["host"] or "", "local": not s["host"] or s["host"] in local_hosts,
+        override = sess_proj_ov.get(s["id"])
+        proj = override or s["project"]
+        sess.append({"id": s["id"], "project": proj, "area": area_of(proj),
+                     "auto_project": s["project"] if override else None,
+                     "cwd": s["cwd"], "host": s["host"] or "",
+                     "local": not s["host"] or s["host"] in local_hosts,
                      "tool": s["tool"] or "claude",
                      "title": s["title"] or s["ai_title"] or "", "started": s["started"], "ended": s["ended"],
-                     "turns": s["n_turns"]})
+                     "turns": s["n_turns"],
+                     "pipeline": _session_pipeline(s, move_stats, analyzed_map, thread_stats)})
     for s in sess:
         s["resume"] = resume_command(s)
     by_id = {s["id"]: s for s in sess}
@@ -31,19 +108,35 @@ def collect(con, habits_data=None):
     for t in threads:
         by_line.setdefault(t["line_id"], []).append(t)
     share = _turn_shares(by_line)
-    marks = {m["anchor"]: dict(m) for m in con.execute("SELECT anchor, state, note, updated, title FROM marks")}
+    marks = {m["anchor"]: dict(m) for m in con.execute("SELECT anchor, state, note, updated, title, project FROM marks")}
     checks = {c["anchor"]: c for c in con.execute("SELECT * FROM checks")}
     lines = []
     for l in con.execute("SELECT * FROM lines ORDER BY score DESC, last_ts DESC"):
         members = by_line.get(l["id"], [])
+        m = marks.get(l["anchor"]) or {}
+        custom_project = m.get("project")
+        if custom_project:
+            line_project = custom_project
+            line_areas = [area_of(custom_project)]
+        else:
+            # Respect session-level project override when all member sessions were reassigned.
+            member_areas = sorted({by_id[t["session_id"]]["area"] for t in members if t["session_id"] in by_id})
+            latest_sess = by_id.get(members[-1]["session_id"]) if members else None
+            line_project = latest_sess["project"] if (latest_sess and latest_sess.get("auto_project")) else l["project"]
+            line_areas = member_areas or json.loads(l["areas"] or "[]")
+        primary_area = next((a for a in line_areas if a in proj_rows or is_project(a)), line_areas[0] if line_areas else "")
+        is_archived = bool(proj_rows.get(primary_area, {}).get("archived"))
         lines.append({
             "id": l["id"], "anchor": l["anchor"],
-            "mark": marks[l["anchor"]] if marks.get(l["anchor"], {}).get("state") else None,
-            "title": (marks.get(l["anchor"]) or {}).get("title") or l["title"],
-            "analyzed_title": l["title"] if (marks.get(l["anchor"]) or {}).get("title") else None,
+            "mark": marks[l["anchor"]] if m.get("state") else None,
+            "title": m.get("title") or l["title"],
+            "analyzed_title": l["title"] if m.get("title") else None,
             "check": verify.summarize(checks.get(l["anchor"]), json.loads(l["loose_ends"] or "[]")),
-            "summary": l["summary"], "status": l["status"], "project": l["project"],
-            "areas": json.loads(l["areas"] or "[]"), "first": l["first_ts"], "last": l["last_ts"],
+            "summary": l["summary"], "status": l["status"],
+            "project": line_project,
+            "analyzed_project": l["project"] if custom_project else None,
+            "areas": line_areas, "archived": is_archived,
+            "first": l["first_ts"], "last": l["last_ts"],
             "n_sessions": l["n_sessions"], "score": l["score"], "verdict": l["verdict"] or "",
             "loose": json.loads(l["loose_ends"] or "[]"), "next": l["next_step"] or "",
             "kinds": sorted({t["kind"] for t in members}),
@@ -66,21 +159,72 @@ def collect(con, habits_data=None):
             line["score"] = round(line["score"] * verify.LIKELY_DONE_FACTOR, 2)
     lines.sort(key=lambda l: l["last"], reverse=True)           # among equal scores, most recent first
     lines.sort(key=lambda l: l["score"], reverse=True)
+
+    # Build unified project directory (custom + discovered from sessions & lines).
+    proj_names = set(proj_rows)
+    for s in sess:
+        if is_project(s["area"]):
+            proj_names.add(s["area"])
+    for l in lines:
+        for a in l["areas"]:
+            if is_project(a):
+                proj_names.add(a)
+    projects = []
+    for name in sorted(proj_names):
+        pr = proj_rows.get(name)
+        s_cnt = sum(1 for s in sess if s["area"] == name)
+        l_all = [l for l in lines if name in l["areas"]]
+        l_open = sum(1 for l in l_all if l["score"] > 0 and not l["mark"])
+        projects.append({
+            "name": name,
+            "archived": bool(pr and pr["archived"]),
+            "note": (pr or {}).get("note") or "",
+            "custom": pr is not None,
+            "sessions": s_cnt,
+            "open_ideas": l_open,
+            "total_ideas": len(l_all),
+        })
+    projects.sort(key=lambda p: (p["archived"], -p["open_ideas"], -p["sessions"], p["name"]))
+
+    # Pipeline summary across all non-automated sessions.
+    latest_mtime = con.execute("SELECT MAX(mtime) FROM files").fetchone()[0]
+    latest_sync = (dt.datetime.fromtimestamp(latest_mtime, dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+                   if latest_mtime else None)
+    pipeline = {
+        "sessions_total": len(sess),
+        "sessions_embedded": sum(1 for s in sess if s["pipeline"]["embed_state"] == "done"),
+        "sessions_analyzed": sum(1 for s in sess if s["pipeline"]["analyze_state"] in ("done", "refused")),
+        "sessions_pending_analyze": sum(1 for s in sess if s["pipeline"]["analyze_state"] in ("pending", "stale")),
+        "sessions_linked": sum(1 for s in sess if s["pipeline"]["stage"] == "linked"),
+        "sessions_pending_link": sum(1 for s in sess if s["pipeline"]["stage"] == "pending_link"),
+        "threads_pending_link": sum(1 for t in threads if t["line_id"] is None),
+        "latest_sync": latest_sync,
+    }
+
+    archived_set = {p["name"] for p in projects if p["archived"]}
+    active_areas = sorted(
+        ({a for l in lines if l["score"] > 0 for a in l["areas"] if is_project(a)}
+         | {p["name"] for p in projects if not p["archived"]})
+        - archived_set
+    )
     stats = {
         "sessions": len(sess),
         "turns": sum(s["turns"] for s in sess),
         "threads": len(threads),
         "lines": len(lines),
-        "open": sum(1 for l in lines if l["score"] > 0 and not l["mark"]),
-        "loose": sum(len(l["loose"]) for l in lines if l["score"] > 0 and not l["mark"]),
+        "open": sum(1 for l in lines if l["score"] > 0 and not l["mark"] and not l["archived"]),
+        "loose": sum(len(l["loose"]) for l in lines if l["score"] > 0 and not l["mark"] and not l["archived"]),
         "marked": sum(1 for l in lines if l["mark"]),
-        "areas": sorted({a for l in lines if l["score"] > 0 for a in l["areas"] if is_project(a)}),
+        "areas": active_areas,
+        "archived_areas": sorted(p["name"] for p in projects if p["archived"]),
         "tools": sorted({t for l in lines if l["score"] > 0 for t in l["tools"]}),
         "handoffs": handoffs(lines),
         "effort": effort_by_outcome(lines, con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0]),
         "now": con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0],
+        "timezone": config.get().timezone or "",
+        "pipeline": pipeline,
     }
-    return {"lines": lines, "sessions": sess, "stats": stats,
+    return {"lines": lines, "sessions": sess, "projects": projects, "stats": stats,
             "habits": habits_data if habits_data is not None else habits.compute(con)}
 
 

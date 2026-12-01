@@ -589,8 +589,10 @@ def test_dns_rebinding_and_cross_site_writes_are_refused(client, store):
     assert client.post("/api/jobs", json={"kind": "pull"}, headers={"origin": "https://evil.example"}).status_code == 403
     assert client.put(f"/api/lines/{anchor}/mark", json={"state": "open"},
                       headers={"origin": "http://127.0.0.1:8765"}).status_code == 200
-    cfg.allowed_hosts = ["kifu.example.org"]
+    cfg.allowed_hosts = ["kifu.example.org", "https://proxy.example.org:9390/"]
     assert client.get("/api/stats", headers={"host": "kifu.example.org"}).status_code == 200
+    assert client.put(f"/api/lines/{anchor}/mark", json={"state": "open"},
+                      headers={"host": "127.0.0.1:8765", "origin": "https://proxy.example.org:9390"}).status_code == 200
 
 
 def test_a_mark_follows_its_idea_when_reanalysis_moves_the_anchor(store):
@@ -1213,3 +1215,74 @@ def test_effort_splits_a_turn_among_the_ideas_it_served(store):
     total = sum(v[0] for v in report._turn_costs(con).values())
     counted = sum(l["effort"]["minutes"] for l in data["lines"])
     assert counted <= total + len(data["lines"]), "ideas never count more time than the turns hold (rounding aside)"
+
+
+# ---- projects & session pipeline status --------------------------------------------------------------------
+
+def test_projects_create_archive_delete_and_reassign_api(client, store):
+    _, con = store
+    # Create a custom project and verify it appears in /api/projects and stats.areas.
+    r = client.post("/api/projects", json={"name": "workbench", "note": "Side experiments"})
+    assert r.status_code == 201 and r.json()["name"] == "workbench" and r.json()["note"] == "Side experiments"
+    projs = {p["name"]: p for p in client.get("/api/projects").json()}
+    assert "workbench" in projs and projs["workbench"]["custom"] is True and projs["workbench"]["archived"] is False
+    assert "workbench" in client.get("/api/stats").json()["areas"]
+
+    # Reassign an idea to the new project and verify it survives link.build_lines().
+    anchor = one(con, "SELECT anchor FROM lines WHERE title='Offline mode for tidepool'")
+    moved = client.put(f"/api/lines/{anchor}/project", json={"project": "workbench"}).json()
+    assert moved["project"] == "workbench" and moved["areas"] == ["workbench"]
+    assert moved["analyzed_project"] == "tidepool"
+    link.build_lines(con, backend="fixture", workers=1, log=lambda m: None)
+    rebuilt = client.get(f"/api/lines/{anchor}").json()
+    assert rebuilt["project"] == "workbench" and rebuilt["areas"] == ["workbench"]
+
+    # Archive the project: idea becomes archived and disappears from active stats.areas / open count.
+    open_before = client.get("/api/stats").json()["open"]
+    arch = client.put("/api/projects/workbench/archive", json={"archived": True}).json()
+    assert arch["archived"] is True
+    st = client.get("/api/stats").json()
+    assert "workbench" not in st["areas"] and "workbench" in st["archived_areas"]
+    assert client.get(f"/api/lines/{anchor}").json()["archived"] is True
+    assert st["open"] == open_before - 1
+
+    # Unarchive & restore line's automatic project.
+    assert client.put("/api/projects/workbench/archive", json={"archived": False}).json()["archived"] is False
+    restored = client.put(f"/api/lines/{anchor}/project", json={"project": ""}).json()
+    assert restored["project"] == "tidepool" and restored["analyzed_project"] is None
+
+    # Reassign a session's project and restore it.
+    sid = one(con, "SELECT id FROM sessions WHERE automated=0 LIMIT 1")
+    orig_proj = one(con, "SELECT project FROM sessions WHERE id=?", sid)
+    s_moved = client.put(f"/api/sessions/{sid}/project", json={"project": "workbench"}).json()
+    assert s_moved["project"] == "workbench" and s_moved["auto_project"] == orig_proj
+    s_back = client.put(f"/api/sessions/{sid}/project", json={"project": ""}).json()
+    assert s_back["project"] == orig_proj and s_back["auto_project"] is None
+
+    # Delete custom empty project.
+    assert client.delete("/api/projects/workbench").status_code == 200
+    assert "workbench" not in {p["name"] for p in client.get("/api/projects").json()}
+
+
+def test_report_pipeline_status_tracks_embed_analyze_and_link(store):
+    _, con = store
+    data = report.collect(con, habits_data={})
+    pipe = data["stats"]["pipeline"]
+    assert pipe["sessions_total"] == len(data["sessions"]) > 0
+    assert pipe["sessions_analyzed"] == pipe["sessions_total"]
+    assert pipe["sessions_pending_analyze"] == 0
+    assert any(s["pipeline"]["stage"] == "linked" for s in data["sessions"])
+
+    # Mark one session as un-analyzed and another as analyzed-but-unlinked.
+    sids = [s["id"] for s in data["sessions"][:2]]
+    con.execute("DELETE FROM analyzed WHERE session_id=?", (sids[0],))
+    con.execute("UPDATE threads SET line_id=NULL WHERE session_id=?", (sids[1],))
+    con.commit()
+    data2 = report.collect(con, habits_data={})
+    by_id = {s["id"]: s for s in data2["sessions"]}
+    assert by_id[sids[0]]["pipeline"]["stage"] in ("pending_analyze", "pending_embed")
+    assert by_id[sids[0]]["pipeline"]["analyze_state"] == "pending"
+    assert data2["stats"]["pipeline"]["sessions_pending_analyze"] == 1
+    if by_id[sids[1]]["pipeline"]["threads"] > 0:
+        assert by_id[sids[1]]["pipeline"]["stage"] == "pending_link"
+        assert data2["stats"]["pipeline"]["sessions_pending_link"] >= 1

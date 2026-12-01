@@ -51,7 +51,7 @@ async def only_this_machine(request: Request, call_next):
     The SPA shell at `/` and auth bootstrap endpoints are public so the browser renders a clean
     management-key login screen (CLIProxyAPI / Magpie style) instead of a native Basic Auth popup.
     """
-    allowed = LOOPBACK | set(config.get().allowed_hosts)
+    allowed = LOOPBACK | {_hostname(h.strip()) for h in config.get().allowed_hosts if h and h.strip()}
     if _hostname(request.headers.get("host", "")) not in allowed:
         return JSONResponse({"detail": "host not allowed"}, status_code=421)
     origin = request.headers.get("origin")
@@ -81,6 +81,9 @@ _cache_lock = threading.Lock()
 def _fingerprint(c, with_marks):
     # Content, not just ids: `kifu link` deletes and re-inserts lines, and SQLite reuses their ids.
     parts = [tuple(c.execute("SELECT COUNT(*), MAX(ended), SUM(n_turns) FROM sessions").fetchone()),
+             tuple(c.execute("SELECT COUNT(*), MAX(mtime) FROM files").fetchone()),
+             tuple(c.execute("SELECT COUNT(*) FROM vectors").fetchone()),
+             tuple(c.execute("SELECT COUNT(*), SUM(n_threads) FROM analyzed").fetchone()),
              tuple(c.execute("SELECT COUNT(*), MAX(id), TOTAL(LENGTH(summary)), TOTAL(LENGTH(loose_ends)) "
                              "FROM threads").fetchone()),
              tuple(c.execute("SELECT COUNT(*), TOTAL(score), TOTAL(LENGTH(title) + LENGTH(summary) + "
@@ -90,7 +93,9 @@ def _fingerprint(c, with_marks):
     c.executescript(notes.SCHEMA_SQL)
     parts.append(tuple(c.execute("SELECT COUNT(*), MAX(id) FROM notes").fetchone()))
     if with_marks:
-        parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated) FROM marks").fetchone()))
+        parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated), TOTAL(LENGTH(COALESCE(project, ''))) FROM marks").fetchone()))
+        parts.append(tuple(c.execute("SELECT COUNT(*), SUM(archived), MAX(updated) FROM projects").fetchone()))
+        parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated) FROM session_projects").fetchone()))
     return repr(parts)
 
 
@@ -115,7 +120,11 @@ def payload_json():
 
 
 def _invalidate():
-    """Nothing to drop: fingerprints notice changes. Kept as the one place to hook if that ever changes."""
+    """Drop cached report payload immediately after an explicit API mutation."""
+    with _cache_lock:
+        _cache.pop("key", None)
+        _cache.pop("data", None)
+        _cache.pop("json", None)
 
 
 # ---- web app & auth ----------------------------------------------------------------------------------------
@@ -248,7 +257,7 @@ def digest(quiet_days: int = Query(21, ge=0), limit: int = Query(5, le=50)):
 
 
 def _open(line):
-    return line["score"] > 0 and not line["mark"]
+    return line["score"] > 0 and not line["mark"] and not line.get("archived")
 
 
 @app.get("/api/lines", summary="Ideas followed across sessions")
@@ -414,7 +423,84 @@ def mark(anchor: str, state: Literal["done", "dismissed", "open"] = Body(..., em
 def rename(anchor: str, title: str = Body(..., embed=True)):
     line_ = _line(anchor)
     marks.set_title(con(), line_["anchor"], title)
+    _invalidate()
     return _line(line_["anchor"])
+
+
+@app.put("/api/lines/{anchor}/project", summary="Reassign an idea to another project; empty restores automatic project")
+def set_line_project(anchor: str, project: str = Body(..., embed=True)):
+    line_ = _line(anchor)
+    marks.set_project(con(), line_["anchor"], project)
+    _invalidate()
+    return _line(line_["anchor"])
+
+
+# ---- projects ----------------------------------------------------------------------------------------------
+
+@app.get("/api/projects", summary="List all discovered and manually created projects with archive status")
+def list_projects():
+    return payload()["projects"]
+
+
+@app.post("/api/projects", status_code=201, summary="Create a project (or update its note)")
+def create_project(name: str = Body(..., embed=True), note: str = Body("", embed=True)):
+    clean = name.strip().strip("/")
+    if not clean:
+        raise HTTPException(422, "项目名称不能为空")
+    c = con()
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,?,?,?)
+                 ON CONFLICT(name) DO UPDATE SET note=excluded.note, updated=excluded.updated""",
+              (clean, note.strip(), now, now))
+    c.commit()
+    _invalidate()
+    return next((p for p in payload()["projects"] if p["name"] == clean), {"name": clean, "archived": False, "note": note.strip()})
+
+
+@app.put("/api/projects/{name:path}/archive", summary="Archive or unarchive a project")
+def archive_project(name: str, archived: bool = Body(..., embed=True)):
+    clean = name.strip().strip("/")
+    if not clean:
+        raise HTTPException(422, "项目名称不能为空")
+    c = con()
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,?,'',?,?)
+                 ON CONFLICT(name) DO UPDATE SET archived=excluded.archived, updated=excluded.updated""",
+              (clean, int(archived), now, now))
+    c.commit()
+    _invalidate()
+    return next((p for p in payload()["projects"] if p["name"] == clean), {"name": clean, "archived": archived})
+
+
+@app.delete("/api/projects/{name:path}", summary="Delete a manually created project entry")
+def delete_project(name: str):
+    clean = name.strip().strip("/")
+    c = con()
+    if not c.execute("DELETE FROM projects WHERE name=?", (clean,)).rowcount:
+        raise HTTPException(404, "项目记录不存在")
+    c.commit()
+    _invalidate()
+    return {"deleted": clean}
+
+
+@app.put("/api/sessions/{session_id}/project", summary="Reassign a session to another project; empty restores automatic project")
+def set_session_project(session_id: str, project: str = Body(..., embed=True)):
+    c = con()
+    s = c.execute("SELECT id FROM sessions WHERE id >= ? AND id < ? LIMIT 2", db.prefix_range(session_id)).fetchall()
+    if len(s) != 1:
+        raise HTTPException(404 if not s else 409, "no such session" if not s else "ambiguous session prefix")
+    sid = s[0]["id"]
+    clean = project.strip().strip("/")
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    if not clean:
+        c.execute("DELETE FROM session_projects WHERE session_id=?", (sid,))
+    else:
+        c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,'',?,?)
+                     ON CONFLICT(name) DO NOTHING""", (clean, now, now))
+        c.execute("INSERT OR REPLACE INTO session_projects(session_id, project, updated) VALUES (?,?,?)", (sid, clean, now))
+    c.commit()
+    _invalidate()
+    return next(x for x in payload()["sessions"] if x["id"] == sid)
 
 
 # ---- corrections -------------------------------------------------------------------------------------------

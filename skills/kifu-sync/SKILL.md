@@ -9,16 +9,49 @@ description: Collect all local coding-agent sessions (Claude Code, Codex, Gemini
 
 > **自动采集会话 → 推送至 Kifu 脱敏并向量化 → Agent 自主提炼线索/未完成项/决策/承诺 → 跨会话聚类与归纳 → 自动呈现在 Kifu 网页端**
 
-## 前置环境变量
+## 配置连接信息（支持 Windows / macOS / Linux）
 
-运行脚本前需配置 Kifu 服务地址与访问密钥（管理密钥 `KIFU_AUTH_KEY` 或专用推送密钥 `KIFU_INGEST_KEY`）：
+脚本读取连接参数的优先级为：**命令行参数 (`--url` / `--key`) > 环境变量 (`KIFU_URL` / `KIFU_API_KEY`) > 本地持久化配置文件**。
+
+### 方式一：本地持久化配置（推荐，Windows / IDE Agent 免重启即生效）
+
+只需执行一次，配置会自动保存到 `%APPDATA%\kifu-sync\config.json`（Windows）或 `~/.config/kifu-sync/config.json`（macOS/Linux，权限 `600`），所有终端、PowerShell、CMD 以及 GUI 启动的 Agent（Antigravity IDE、VS Code、Cursor 等）都能立刻读取：
 
 ```bash
-export KIFU_URL="http://127.0.0.1:18765"   # 或局域网/Tailscale 地址
-export KIFU_API_KEY="你的访问密钥或推送密钥"
+# Linux / macOS 用 python3；Windows 用 python 或 py -3
+python scripts/kifu_push.py config --set-url "http://你的Kifu地址:18765" --set-key "你的访问密钥或 KIFU_INGEST_KEY"
+
+# 若 Windows 开启了 Clash/系统代理且访问局域网或 Tailscale 地址，建议加上 --set-no-proxy：
+python scripts/kifu_push.py config --set-no-proxy
+
+# 查看当前生效配置（不会回显明文密钥）
+python scripts/kifu_push.py config
 ```
 
-助手脚本位于本 Skill 目录的 `scripts/kifu_push.py`（仅使用 Python 标准库，零外部依赖）。
+### 方式二：按平台设置环境变量
+
+- **Linux / macOS（bash / zsh）**：
+  ```bash
+  export KIFU_URL="http://127.0.0.1:18765"
+  export KIFU_API_KEY="你的访问密钥或推送密钥"
+  ```
+- **Windows PowerShell（当前窗口）**：
+  ```powershell
+  $env:KIFU_URL = "http://你的Kifu地址:18765"
+  $env:KIFU_API_KEY = "你的访问密钥或推送密钥"
+  ```
+- **Windows PowerShell（用户级永久生效，需重开窗口/IDE）**：
+  ```powershell
+  [Environment]::SetEnvironmentVariable("KIFU_URL", "http://你的Kifu地址:18765", "User")
+  [Environment]::SetEnvironmentVariable("KIFU_API_KEY", "你的访问密钥或推送密钥", "User")
+  ```
+- **Windows CMD**：
+  ```cmd
+  setx KIFU_URL "http://你的Kifu地址:18765"
+  setx KIFU_API_KEY "你的访问密钥或推送密钥"
+  ```
+
+助手脚本位于本 Skill 目录的 `scripts/kifu_push.py`（仅使用 Python 标准库，零外部依赖；Windows 下如无 `python3` 命令请改用 `python` 或 `py -3`）。
 
 ## 工作流
 

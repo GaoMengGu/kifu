@@ -4,19 +4,43 @@ const LIVE = !DATA;
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
-const fmt = ts => ts ? new Date(ts).toLocaleDateString("zh-CN", {day: "numeric", month: "short"}) : "";
 const days = (a, b) => Math.max(0, Math.round((new Date(b) - new Date(a)) / 864e5));
 const MINOR = new Set(["question", "chore", "personal"]);
 const LABELS = {
   shipped: "已交付", started: "已开始", proposed: "已提出", parked: "暂缓", dropped: "已放弃", answered: "已回答",
   done: "已完成", dismissed: "已忽略", quiet: "已沉寂", open: "待继续",
   "go on": "继续确认", "answered later": "稍后回答", "switched topic": "切换话题", "session ended": "会话结束",
-  pull: "同步会话", scan: "扫描会话", embed: "向量化", analyze: "模型分析", link: "重新汇总", run: "运行分析",
+  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析",
   running: "运行中", failed: "失败", queued: "等待中",
+  linked: "已汇总", pending_link: "待汇总", pending_analyze: "待提炼", pending_embed: "待向量化",
+  no_threads: "已提炼·无线索", refused: "已拒答",
   "shipped or done": "已交付 / 完成", "dropped or dismissed": "已放弃 / 忽略",
   "parked or gone quiet": "暂缓 / 沉寂", "still open": "仍待继续",
 };
 const label = v => esc(LABELS[v] || v);
+
+// ---- Configured Timezone Formatters (e.g. Asia/Shanghai) ----
+let APP_TZ = "";
+function setTimezone(tz) {
+  APP_TZ = "";
+  if (!tz) return;
+  try {
+    new Intl.DateTimeFormat("zh-CN", {timeZone: tz}).format(new Date());
+    APP_TZ = tz;
+  } catch (e) {}
+}
+const tzOpts = opts => (APP_TZ ? {...opts, timeZone: APP_TZ} : opts);
+const fmt = ts => ts ? new Date(ts).toLocaleDateString("zh-CN", tzOpts({month: "short", day: "numeric"})) : "";
+const fmtTime = ts => ts ? new Date(ts).toLocaleTimeString("zh-CN", tzOpts({hour: "2-digit", minute: "2-digit", hour12: false})) : "";
+const fmtDay = ts => ts ? new Date(ts).toLocaleDateString("zh-CN", tzOpts({weekday: "short", month: "long", day: "numeric"})) : "";
+const fmtDateTime = ts => {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("zh-CN", tzOpts({
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  })).formatToParts(d).map(p => [p.type, p.value]));
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+};
 
 // ---- Theme Toggle ----
 const THEMES = ["auto", "light", "dark"];
@@ -39,7 +63,7 @@ function toast(msg, kind = "") {
   el.className = "toast" + (kind ? ` is-${kind}` : "");
   el.textContent = msg;
   $("#toast-stack").appendChild(el);
-  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .2s"; setTimeout(() => el.remove(), 220); }, 2800);
+  setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .2s"; setTimeout(() => el.remove(), 220); }, 2600);
 }
 
 // ---- Modal ----
@@ -58,7 +82,18 @@ function closeModal(val = null) {
 }
 $("#modal-close").addEventListener("click", () => closeModal(null));
 $("#modal-backdrop").addEventListener("click", e => { if (e.target === $("#modal-backdrop")) closeModal(null); });
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#modal-backdrop").hidden) closeModal(null); });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    if (!$("#modal-backdrop").hidden) { closeModal(null); return; }
+    if (drawerAnchor) { closeIdeaDrawer(); return; }
+  }
+  if (drawerAnchor && $("#modal-backdrop").hidden) {
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); }
+  }
+});
 
 function confirmDialog(title, message, confirmLabel = "确认") {
   return new Promise(resolve => {
@@ -147,23 +182,42 @@ if (LIVE) {
 }
 
 // ---- Main App State & Rendering ----
-let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), H = {};
+let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), ARCHIVED_PROJECTS = new Set(), PROJECTS_LIST = [], H = {};
 let view = "aji";
+let density = (() => { try { return localStorage.getItem("kifu-density") || "compact"; } catch (e) { return "compact"; } })();
+let drawerAnchor = null;
+let currentIdeaOrder = [];
 let appWired = false;
+let jobsWired = false;
 let followJob = () => {};
+let startJobKind = async () => {};
 const lineSpecs = {};
 let lineId = 0;
 
 function syncIndexes() {
   sessById = Object.fromEntries(DATA.sessions.map(s => [s.id, s]));
   lineById = Object.fromEntries(DATA.lines.map(l => [l.id, l]));
-  st = DATA.stats;
+  st = DATA.stats || {};
   H = DATA.habits || {};
+  setTimezone(st.timezone || H.timezone || "");
+  PROJECTS_LIST = DATA.projects || [];
   PROJECTS = new Set(st.areas || []);
+  ARCHIVED_PROJECTS = new Set(st.archived_areas || []);
 
   const areaSel = $("#area"), curArea = areaSel.value;
-  areaSel.innerHTML = '<option value="">全部项目</option>' + [...PROJECTS].map(a => `<option>${esc(a)}</option>`).join("");
-  if (PROJECTS.has(curArea)) areaSel.value = curArea;
+  const activeOpts = [...PROJECTS].map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+  const archivedOpts = ARCHIVED_PROJECTS.size
+    ? `<optgroup label="已归档项目">${[...ARCHIVED_PROJECTS].map(a => `<option value="${esc(a)}">${esc(a)}（已归档）</option>`).join("")}</optgroup>`
+    : "";
+  areaSel.innerHTML = '<option value="">全部项目</option>' + activeOpts + archivedOpts;
+  if (PROJECTS.has(curArea) || ARCHIVED_PROJECTS.has(curArea)) areaSel.value = curArea;
+
+  const archWrap = $("#archived-toggle-wrap");
+  if (archWrap) {
+    archWrap.hidden = !ARCHIVED_PROJECTS.size;
+    const archLbl = $("#archived-toggle-label");
+    if (archLbl) archLbl.textContent = ARCHIVED_PROJECTS.size ? `含归档 (${ARCHIVED_PROJECTS.size})` : "含归档";
+  }
 
   const toolSel = $("#tool"), curTool = toolSel.value;
   const tools = [...new Set([...(st.tools || []), ...DATA.sessions.map(s => s.tool).filter(Boolean)])].sort();
@@ -177,27 +231,45 @@ function syncIndexes() {
 }
 
 function renderStats() {
-  const open = DATA.lines.filter(l => l.score > 0 && !l.mark);
+  const open = DATA.lines.filter(l => l.score > 0 && !l.mark && !l.archived);
   const marked = DATA.lines.filter(l => l.mark).length;
   const loose = open.reduce((a, l) => a + l.loose.length, 0);
-  const cards = [
-    [st.sessions, "次会话", false],
-    [st.turns, "条提问", false],
-    [st.lines, "个追踪想法", false],
-    [open.length, "项待继续", true],
-    [loose, "项未完成", false],
-    ...(marked ? [[marked, "已标记", false]] : []),
+  const pipe = st.pipeline || null;
+  const sessTip = pipe
+    ? `已同步 ${pipe.sessions_total} · 已向量化 ${pipe.sessions_embedded} · 已提炼 ${pipe.sessions_analyzed} · 已汇总 ${pipe.sessions_linked}${pipe.latest_sync ? ` · 最近同步 ${fmtDateTime(pipe.latest_sync)}` : ""}`
+    : "";
+
+  const parts = [
+    `<span class="kpi-pill is-highlight"><b>${open.length}</b>待继续</span>`,
+    `<span class="kpi-pill"><b>${loose}</b>未完成</span>`,
+    `<span class="kpi-pill"><b>${st.lines || 0}</b>想法</span>`,
+    `<span class="kpi-pill" title="${esc(sessTip)}"><b>${st.sessions || 0}</b>会话</span>`,
+    `<span class="kpi-pill"><b>${st.turns || 0}</b>提问</span>`,
   ];
-  $("#stats").innerHTML = cards.map(([n, lbl, hi]) =>
-    `<div class="kpi-card${hi ? " is-highlight" : ""}"><div class="kpi-num">${n}</div><div class="kpi-label">${lbl}</div></div>`
-  ).join("");
+  if (pipe && pipe.sessions_pending_analyze > 0) {
+    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_analyze" title="点击查看待提炼的会话（可用「分析」或 Agent Skill 自主提炼）"><b>${pipe.sessions_pending_analyze}</b>待提炼</button>`);
+  } else if (pipe && pipe.sessions_pending_link > 0) {
+    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_link" title="点击查看待汇总的会话（可点击顶部「汇总」）"><b>${pipe.sessions_pending_link}</b>待汇总</button>`);
+  }
+  if (marked) parts.push(`<span class="kpi-pill"><b>${marked}</b>已标记</span>`);
+  $("#stats").innerHTML = parts.join("");
 }
 
-const projectOf = l => l.areas.find(a => PROJECTS.has(a)) || "（未归属项目）";
+function updateFilterBadge() {
+  const active = Boolean(
+    $("#area").value || $("#tool").value || (view === "sessions" && $("#stage")?.value) ||
+    $("#minor").checked || $("#marked").checked || $("#show-archived")?.checked || $("#sort").value !== "score"
+  );
+  const dot = $("#filter-badge");
+  if (dot) dot.hidden = !active;
+}
+
+const projectOf = l => l.areas.find(a => PROJECTS.has(a) || ARCHIVED_PROJECTS.has(a)) || l.project || "（未归属项目）";
 
 function visible(l) {
   const q = $("#q").value.trim().toLowerCase();
   const area = $("#area").value, tool = $("#tool").value;
+  if (!area && !$("#show-archived")?.checked && l.archived) return false;
   if (area && !l.areas.includes(area)) return false;
   if (tool && !(l.tools || []).includes(tool)) return false;
   if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) return false;
@@ -246,33 +318,28 @@ function activity(c) {
   return `<div class="activity">${head}${parts.join(" · ")}${c.note ? `<br>${esc(c.note)}` : ""}</div>`;
 }
 
-function card(l, open = false) {
+function ideaDetailHtml(l, openTrail = true) {
   const quiet = st.now ? days(l.last, st.now) : 0;
+  const toolsHtml = (l.tools || []).map(toolChip).join("");
   const trail = l.threads.map(t => {
     const s = sessById[t.session] || {};
     return `<li><span class="when">${fmt(t.first)}</span><div>
       <span class="stone s-${t.status}" title="${label(t.status)}"></span> ${esc(t.title)}
-      <span class="chip">${esc(s.project || "")}</span>
+      <span class="chip">${esc(s.project || t.project || "")}</span>
       ${s.tool ? toolChip(s.tool) : ""}
       ${t.quote ? `<div class="quote">“${esc(t.quote)}”</div>` : ""}
       <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${esc(s.title || "")} ${cmdChip(t.resume || resumeCmd(t.session))}
       ${LIVE && l.threads.length > 1 ? `<button class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
   }).join("");
   const firstQuote = l.threads[0]?.quote;
-  const markUI = !LIVE ? "" : l.mark
-    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}">撤销</button>`
-    : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}">完成</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}">忽略</button>`;
-  const editUI = !LIVE ? "" : `<button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button><button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
-  const toolsHtml = (l.tools || []).map(toolChip).join("");
-
-  return `<article class="card${l.mark ? " is-marked" : ""}" data-line="${l.id}" data-status="${esc(l.status)}">
-    <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span><span class="marks">${editUI}${markUI}</span></h3>
+  return `
     ${l.analyzed_title ? `<div class="renamed">已重命名 · 原分析名称：“${esc(l.analyzed_title)}”</div>` : ""}
+    ${l.analyzed_project ? `<div class="renamed">已调整项目 · 原归属：“${esc(l.analyzed_project)}”</div>` : ""}
     <div class="meta">
       <span class="chip">${label(l.status)}</span>
-      ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
+      ${l.areas.length ? `<span class="chip${l.archived ? " is-archived" : ""}">${l.areas.map(esc).join(", ")}${l.archived ? " · 已归档" : ""}</span>` : ""}
       ${toolsHtml}
-      <span>${fmt(l.first)}${l.first.slice(0, 10) !== l.last.slice(0, 10) ? " → " + fmt(l.last) : ""}</span>
+      <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
       <span>${l.n_sessions} 次会话</span>
       ${(l.journey || []).length ? `<span class="chip" title="跨工具流转">${esc(l.journey.map(j => j.tool).join(" → "))}</span>` : ""}
       ${effortChip(l.effort)}
@@ -287,104 +354,325 @@ function card(l, open = false) {
     ${l.next ? `<div class="next"><b>下一步：</b>${esc(l.next)}</div>` : ""}
     ${(l.promises || []).filter(p => p.open).length ? `<div class="promised"><b>助手曾承诺后续处理：</b><ul>${l.promises.filter(p => p.open).map(p => `<li title="${esc(p.quote)}">${esc(p.text)}</li>`).join("")}</ul></div>` : ""}
     ${(l.decisions || []).length ? `<details class="decisions"><summary>期间的 ${l.decisions.length} 项决策</summary><ul>${l.decisions.map(d => `<li><b>${esc(d.text)}</b>${d.because ? `；原因：${esc(d.because)}` : ""}<div class="quote">“${esc(d.quote)}” · ${fmt(d.ts)}</div></li>`).join("")}</ul></details>` : ""}
-    <details ${open ? "open" : ""}><summary>查看 ${l.threads.length} 条会话线索</summary>
+    <details ${openTrail ? "open" : ""}><summary>查看 ${l.threads.length} 条会话线索</summary>
       <ul class="trail">${trail}</ul></details>
+  `;
+}
+
+function markButtonsHtml(l) {
+  if (!LIVE) return "";
+  return l.mark
+    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}">撤销</button>`
+    : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}">完成</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}">忽略</button>`;
+}
+
+function card(l, forceFull = false) {
+  const isFull = forceFull || density === "full";
+  const quiet = st.now ? days(l.last, st.now) : 0;
+  const markUI = markButtonsHtml(l);
+  const toolsHtml = (l.tools || []).map(toolChip).join("");
+  const isSelected = drawerAnchor === l.anchor;
+
+  if (!isFull) {
+    const cls = ["card", "is-compact", isSelected ? "is-selected" : "", l.mark ? "is-marked" : ""].filter(Boolean).join(" ");
+    const settled = new Set((l.check && l.check.settled) || []);
+    const openLoose = l.loose.filter(x => !settled.has(x));
+    const shownLoose = (openLoose.length ? openLoose : l.loose).slice(0, 2);
+    const moreCount = Math.max(0, l.loose.length - shownLoose.length);
+    const bodyText = l.verdict || l.summary || "";
+    const extraTags = [
+      l.check?.likely_done ? `<span class="chip done-ish">可能已完成</span>` : "",
+      (l.promises || []).some(p => p.open) ? `<span class="chip">待履约</span>` : "",
+      (l.decisions || []).length ? `<span class="chip">${l.decisions.length} 决策</span>` : "",
+    ].filter(Boolean).join("");
+
+    return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-open-drawer="${esc(l.anchor)}" data-status="${esc(l.status)}">
+      <div class="card-head">
+        <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span class="clamp-2">${esc(l.title)}</span></h3>
+        <div class="card-actions">${markUI}<button type="button" class="btn btn-ghost btn-xs" data-open-drawer="${esc(l.anchor)}">详情</button></div>
+      </div>
+      <div class="card-body">
+        <div class="meta">
+          <span class="chip">${label(l.status)}</span>
+          ${l.areas.length ? `<span class="chip${l.archived ? " is-archived" : ""}">${l.areas.map(esc).join(", ")}${l.archived ? " · 归档" : ""}</span>` : ""}
+          ${toolsHtml}
+          <span>${fmt(l.last)} · 沉寂 ${quiet} 天</span>
+          ${effortChip(l.effort)}
+          ${l.score ? `<span class="score-badge">Aji ${l.score}</span>` : ""}
+          ${extraTags}
+        </div>
+        ${bodyText ? `<div class="summary clamp-2">${esc(bodyText)}</div>` : ""}
+        ${shownLoose.length ? `<ul class="loose">${shownLoose.map(x => `<li${settled.has(x) ? ' class="settled"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
+        ${moreCount ? `<div class="loose-more">+ 还有 ${moreCount} 项未完成</div>` : ""}
+        ${l.next ? `<div class="next clamp-1" title="${esc(l.next)}"><b>下一步：</b>${esc(l.next)}</div>` : ""}
+        <div class="card-foot">
+          <span>${l.n_sessions} 次会话 · ${l.threads.length} 条线索</span>
+          <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
+        </div>
+      </div>
+    </article>`;
+  }
+
+  // 单栏完整模式
+  const cls = ["card", l.mark ? "is-marked" : ""].filter(Boolean).join(" ");
+  const editBar = LIVE ? `<div class="card-edit-bar">
+    <button class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
+    <button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
+    <button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">与其他想法合并…</button>
+  </div>` : "";
+
+  return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-status="${esc(l.status)}">
+    <div class="card-head">
+      <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span></h3>
+      <div class="card-actions">${markUI}</div>
+    </div>
+    <div class="card-body">
+      ${ideaDetailHtml(l, forceFull)}
+      ${editBar}
+    </div>
   </article>`;
 }
 
+// ---- Right Slide-Over Detail Drawer ----
+function syncDrawerSelection() {
+  document.querySelectorAll(".card[data-anchor]").forEach(el =>
+    el.classList.toggle("is-selected", Boolean(drawerAnchor && el.dataset.anchor === drawerAnchor)));
+  const activeLine = drawerAnchor ? DATA.lines.find(x => x.anchor === drawerAnchor) : null;
+  document.querySelectorAll(".bar[data-line]").forEach(el =>
+    el.classList.toggle("sel", Boolean(activeLine && String(el.dataset.line) === String(activeLine.id))));
+}
+
+function openIdeaDrawer(anchor, orderedAnchors = null) {
+  const l = DATA.lines.find(x => x.anchor === anchor);
+  if (!l) { closeIdeaDrawer(); return; }
+  if (orderedAnchors) currentIdeaOrder = orderedAnchors;
+  drawerAnchor = l.anchor;
+
+  $("#drawer-stone").className = `stone s-${l.status}`;
+  $("#drawer-stone").title = LABELS[l.status] || l.status;
+  $("#drawer-title").textContent = l.title;
+
+  const actionsEl = $("#drawer-actions");
+  if (LIVE) {
+    actionsEl.innerHTML = `${markButtonsHtml(l)}
+      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
+    actionsEl.hidden = false;
+  } else {
+    actionsEl.hidden = true;
+  }
+
+  const bodyEl = $("#drawer-body");
+  bodyEl.innerHTML = ideaDetailHtml(l, true);
+  bodyEl.scrollTop = 0;
+
+  const idx = currentIdeaOrder.indexOf(l.anchor);
+  $("#drawer-prev").disabled = idx <= 0;
+  $("#drawer-next").disabled = idx < 0 || idx >= currentIdeaOrder.length - 1;
+
+  $("#drawer-backdrop").hidden = false;
+  $("#detail-drawer").hidden = false;
+  syncDrawerSelection();
+}
+
+function closeIdeaDrawer() {
+  drawerAnchor = null;
+  $("#drawer-backdrop").hidden = true;
+  $("#detail-drawer").hidden = true;
+  syncDrawerSelection();
+}
+
+function stepDrawer(delta) {
+  if (!drawerAnchor || !currentIdeaOrder.length) return;
+  const idx = currentIdeaOrder.indexOf(drawerAnchor);
+  const next = idx + delta;
+  if (next >= 0 && next < currentIdeaOrder.length) openIdeaDrawer(currentIdeaOrder[next]);
+}
+
 function renderAji() {
-  const open = sortLines(DATA.lines.filter(l => l.score > 0 && visible(l) && (!l.mark || $("#marked").checked)));
-  $("#view-aji").innerHTML = open.length
-    ? open.slice(0, 200).map(l => card(l)).join("")
-    : `<div class="empty">
-         <div>暂无匹配的待继续想法。</div>
-         ${LIVE ? `<div class="empty-actions">
-           <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步本机会话</button>
-           <button class="btn btn-accent-soft" onclick="document.getElementById('btn-agent-hub')?.click()">通过 Agent Skill 接入与提炼</button>
-         </div>` : ""}
-       </div>`;
+  const open = sortLines(DATA.lines.filter(l => l.score > 0 && visible(l) && (!l.mark || $("#marked").checked))).slice(0, 200);
+  currentIdeaOrder = open.map(l => l.anchor);
+  const gridCls = density === "full" ? "aji-grid is-full" : "aji-grid";
+  if (!open.length) {
+    $("#view-aji").innerHTML = `<div class="empty">
+      <div>暂无匹配的待继续想法。</div>
+      ${LIVE ? `<div class="empty-actions">
+        <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步</button>
+        <button class="btn btn-accent-soft" onclick="document.getElementById('btn-agent-hub')?.click()">通过 Agent Skill 接入与提炼</button>
+      </div>` : ""}
+    </div>`;
+    return;
+  }
+  $("#view-aji").innerHTML = `<div class="${gridCls}">${open.map(l => card(l, false)).join("")}</div>`;
+  syncDrawerSelection();
+}
+
+// Accurate visual width for CJK (~12.5px) vs ASCII (~6.8px) so timeline labels never overlap.
+function visualWidth(str) {
+  let w = 0;
+  for (const ch of str) w += ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+  return w;
+}
+function clipLabel(str, maxPx = 220) {
+  let out = "", w = 0;
+  for (const ch of str) {
+    const cw = ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+    if (w + cw > maxPx) return out + "…";
+    out += ch; w += cw;
+  }
+  return out;
 }
 
 function renderTimeline() {
   const shown = DATA.lines.filter(visible);
-  if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先同步会话或通过 Agent Skill 推送。</div>'; return; }
-  const t0 = new Date(DATA.sessions[0].started).getTime();
-  const t1 = new Date(st.now).getTime() + 864e5;
-  const pxPerDay = 14, W = Math.max(900, Math.ceil((t1 - t0) / 864e5) * pxPerDay + 260);
-  const x = ts => 110 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay;
-  let html = `<div class="tl-axis" style="width:${W}px">`;
-  const d = new Date(t0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  for (; d.getTime() < t1; d.setDate(d.getDate() + 7))
-    if (d.getTime() >= t0 - 7 * 864e5) html += `<div class="tl-tick" style="left:${Math.max(110, x(d))}px">${fmt(d)}</div>`;
-  html += `</div>`;
+  if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; return; }
+  if (!shown.length) { $("#tl").innerHTML = '<div class="empty">暂无匹配的记录。</div>'; $("#tl").style.width = ""; return; }
+
+  // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas (no empty dead space on left!).
+  const minTs = Math.min(...shown.map(l => new Date(l.first).getTime()));
+  const maxTs = Math.max(...shown.map(l => new Date(l.last).getTime()));
+  const spanDays = Math.max(1, (maxTs - minTs) / 864e5);
+  const padDays = Math.min(2, Math.max(0.5, spanDays * 0.05));
+  const t0 = minTs - padDays * 864e5;
+  const t1 = maxTs + padDays * 864e5;
+  const totalDays = Math.max(1, (t1 - t0) / 864e5);
+
+  const scrollEl = document.querySelector(".tl-scroll");
+  const availW = Math.max(520, (scrollEl?.clientWidth || 1100) - 142);
+  // Auto-scale pxPerDay: fit neatly inside viewport when short; expand comfortably when spanning months.
+  const pxPerDay = Math.max(14, Math.min(80, (availW - 240) / totalDays));
+  const trackW = Math.max(availW, Math.ceil(totalDays * pxPerDay) + 260);
+  const x = ts => 14 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay;
+
+  // Dynamic tick interval so axis dates stay crisp and never collide.
+  const tickDays = totalDays <= 14 ? 1 : totalDays <= 35 ? 3 : totalDays <= 120 ? 7 : 14;
+  let ticks = "";
+  const d = new Date(t0);
+  d.setHours(0, 0, 0, 0);
+  for (; d.getTime() <= t1; d.setDate(d.getDate() + tickDays)) {
+    const px = x(d);
+    if (px >= 4 && px <= trackW - 44) ticks += `<div class="tl-tick" style="left:${px}px">${fmt(d)}</div>`;
+  }
+  let html = `<div class="tl-axis-row"><div class="tl-axis-corner">项目 / 泳道</div><div class="tl-axis" style="width:${trackW}px">${ticks}</div></div>`;
+
   const byArea = {};
   for (const l of shown) (byArea[projectOf(l)] ||= []).push(l);
   const order = Object.keys(byArea).sort((a, b) => byArea[b].length - byArea[a].length);
+  const tlOrder = [];
+
   for (const area of order) {
     const rows = [];
     const items = byArea[area].sort((a, b) => a.first.localeCompare(b.first));
     let bars = "";
     for (const l of items) {
+      tlOrder.push(l.anchor);
       const x0 = x(l.first), x1 = Math.max(x0 + 10, x(l.last));
-      const labelEnd = x1 + 16 + Math.min(l.title.length, 48) * 6.2;
-      let r = rows.findIndex(end => end < x0 - 6);
+      const lbl = clipLabel(l.title, 220);
+      const labelEnd = x1 + 14 + visualWidth(lbl) + 18;
+      let r = rows.findIndex(end => end < x0 - 10);
       if (r < 0) { r = rows.length; rows.push(0); }
       rows[r] = labelEnd;
       const color = `var(--${l.status})`;
       const dots = [...new Set(l.threads.map(t => t.first.slice(0, 10)))]
-        .map(dd => `<span class="dot stone s-${l.status}" style="left:${x(dd + "T12:00") - x0}px"></span>`).join("");
-      bars += `<div class="bar" data-line="${l.id}" style="left:${x0}px;width:${x1 - x0}px;top:${32 + r * 24}px" title="${esc(l.title)}">
-        <span class="rail" style="background:${color}"></span>${dots}<span class="lbl">${esc(l.title.slice(0, 48))}</span></div>`;
+        .map(dd => `<span class="dot stone s-${l.status}" style="left:${Math.max(0, Math.min(x1 - x0, x(dd + "T12:00:00Z") - x0))}px"></span>`).join("");
+      bars += `<div class="bar" data-line="${l.id}" data-anchor="${esc(l.anchor)}" style="left:${x0}px;width:${x1 - x0}px;top:${7 + r * 22}px" title="${esc(l.title)} (${fmt(l.first)} → ${fmt(l.last)})">
+        <span class="rail" style="background:${color}"></span>${dots}<span class="lbl" data-line="${l.id}" data-anchor="${esc(l.anchor)}">${esc(lbl)}</span></div>`;
     }
-    html += `<div class="lane" style="width:${W}px;height:${44 + rows.length * 24}px"><span class="lane-name">${esc(area)}</span>${bars}</div>`;
+    const laneH = Math.max(32, 14 + rows.length * 22);
+    html += `<div class="lane"><div class="lane-name" title="${esc(area)}"><span>${esc(area)}</span><span class="lane-cnt">${items.length}</span></div><div class="lane-track" style="width:${trackW}px;height:${laneH}px">${bars}</div></div>`;
   }
-  $("#tl").innerHTML = shown.length ? html : `<div class="empty">暂无匹配的记录。</div>`;
-  $("#tl").style.width = W + "px";
+  currentIdeaOrder = tlOrder;
+  $("#tl").innerHTML = html;
+  $("#tl").style.width = (trackW + 138) + "px";
+  if (scrollEl && trackW > availW) scrollEl.scrollLeft = scrollEl.scrollWidth;
+  syncDrawerSelection();
+}
+
+function pipeBadge(p) {
+  if (!p) return "";
+  const stage = p.stage || "pending_analyze";
+  const tipParts = [
+    `同步：已入库`,
+    `向量化：${p.embedded}/${p.moves} 片段 (${p.embed_state === "done" ? "完成" : p.embed_state === "partial" ? "部分" : "待处理"})`,
+    `提炼：${p.analyze_state === "done" ? "已完成" : p.analyze_state === "refused" ? "已拒答" : p.analyze_state === "stale" ? "有新增轮次待重提炼" : "待提炼"}${p.analyzer ? ` (${p.analyzer})` : ""}`,
+    `汇总：${p.linked_threads}/${p.threads} 条线索已关联`,
+  ];
+  return `<span class="pipe-chip pipe-${esc(stage)}" title="${esc(tipParts.join(" · "))}">${label(stage)}</span>`;
 }
 
 function renderSessions() {
   const q = $("#q").value.trim().toLowerCase(), area = $("#area").value, tool = $("#tool").value;
+  const stage = $("#stage")?.value || "";
+  const showArchived = Boolean($("#show-archived")?.checked);
   const ideasBySession = {};
   for (const l of DATA.lines) {
     if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) continue;
     for (const t of l.threads) (ideasBySession[t.session] ||= []).push([l, t]);
   }
+
+  // Pipeline summary bar at top of sessions view
+  const pipe = st.pipeline || null;
+  let barHtml = "";
+  if (pipe) {
+    const btnCls = (target, warn = false) =>
+      `pipe-stat is-btn${stage === target ? " is-active" : (warn ? " is-warn" : "")}`;
+    barHtml = `<div class="pipeline-bar">
+      <div class="pipeline-metrics">
+        <button type="button" class="${btnCls("")}" data-set-stage="">已同步 <b>${pipe.sessions_total}</b></button>
+        <span class="pipe-stat" title="已全部完成外部向量化的会话数">已向量化 <b>${pipe.sessions_embedded}/${pipe.sessions_total}</b></span>
+        <span class="pipe-stat" title="已由服务端大模型或 Agent Skill 完成提炼的会话数">已提炼 <b>${pipe.sessions_analyzed}/${pipe.sessions_total}</b></span>
+        <button type="button" class="${btnCls("linked")}" data-set-stage="linked">已汇总 <b>${pipe.sessions_linked}</b></button>
+        ${pipe.sessions_pending_analyze ? `<button type="button" class="${btnCls("pending_analyze", true)}" data-set-stage="pending_analyze" title="点击筛选尚未提炼的会话">待提炼 <b>${pipe.sessions_pending_analyze}</b></button>` : ""}
+        ${pipe.sessions_pending_link ? `<button type="button" class="${btnCls("pending_link", true)}" data-set-stage="pending_link" title="已提炼但尚未聚类汇总的会话（可点击顶部「汇总」）">待汇总 <b>${pipe.sessions_pending_link}</b></button>` : ""}
+      </div>
+      <div class="pipeline-sync-time">${pipe.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
+    </div>`;
+  }
+
   const byDay = new Map();
   for (const s of [...DATA.sessions].reverse()) {
+    if (!area && !showArchived && ARCHIVED_PROJECTS.has(s.area)) continue;
     if (area && s.area !== area) continue;
     if (tool && s.tool !== tool) continue;
+    if (stage && (s.pipeline?.stage || "") !== stage) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();
     if (q && !q.split(/\s+/).every(w => hay.includes(w))) continue;
-    const day = new Date(s.started).toLocaleDateString("zh-CN", {weekday: "short", day: "numeric", month: "long"});
+    const day = fmtDay(s.started);
     if (!byDay.has(day)) byDay.set(day, []);
     byDay.get(day).push([s, ideas]);
   }
-  let html = "";
+  let html = barHtml;
+  let count = 0;
   for (const [day, items] of byDay) {
-    html += `<div class="day-group"><div class="day">${day}</div>`;
+    count += items.length;
+    html += `<div class="day-group"><div class="day">${day}${APP_TZ ? ` · ${esc(APP_TZ)}` : ""}</div>`;
     for (const [s, ideas] of items) {
+      const projTip = s.auto_project ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}` : (s.cwd || s.project);
       html += `<div class="srow">
-        <span class="t">${(s.started || "").slice(11, 16)}</span>
-        <span class="p" title="${esc(s.cwd || s.project)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}</span></span>
+        <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
+        <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}${ARCHIVED_PROJECTS.has(s.area) ? " · 归档" : ""}</span></span>
         <span class="ttl">
           <span>${esc(s.title || "（未命名）")}</span>
+          ${pipeBadge(s.pipeline)}
           <span class="chip">${s.turns} 条提问</span>
+          ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>` : ""}
           ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-inspect-session="${esc(s.id)}">查看轮次</button>` : ""}
           ${cmdChip(resumeCmd(s.id))}
         </span>
-        ${ideas.length ? `<span class="ideas">${ideas.map(([l, t]) => `<span class="chip" data-line="${l.id}"><span class="stone s-${t.status}"></span>${esc(t.title)}</span>`).join("")}</span>` : ""}
+        ${ideas.length ? `<span class="ideas">${ideas.map(([l, t]) => `<span class="chip" data-line="${l.id}" data-anchor="${esc(l.anchor)}"><span class="stone s-${t.status}"></span>${esc(t.title)}</span>`).join("")}</span>` : ""}
       </div>`;
     }
     html += `</div>`;
   }
-  $("#view-sessions").innerHTML = html || `<div class="empty">暂无匹配的会话。</div>`;
+  $("#view-sessions").innerHTML = count ? html : `${barHtml}<div class="empty">暂无匹配的会话。</div>`;
 }
 
 // ---- Habits Charts ----
 const MODES = [["drive", "简短确认", "--s1"], ["steer", "简短指令", "--s2"], ["ask", "提问", "--s3"], ["deep", "长提示", "--s4"]];
 const pct = (a, b) => b ? Math.round(100 * a / b) : 0;
-const wk = w => new Date(w + "T12:00").toLocaleDateString("zh-CN", {day: "numeric", month: "short"});
+const wk = w => fmt(w + "T12:00:00Z");
 const nice = m => { const s = [1, 2, 5, 10, 15, 20, 30, 60, 90, 120, 180, 240]; const step = s.find(x => m / x <= 5) || 60; return [step, Math.ceil(m / step) * step || step]; };
 const tipAttr = html => `data-tip="${esc(html)}" tabindex="0"`;
 const tile = (lbl, val, sub) => `<div class="tile"><div class="label">${esc(lbl)}</div><div class="value">${esc(val)}</div><div class="sub">${esc(sub)}</div></div>`;
@@ -499,62 +787,97 @@ function hbars(title, note, rows, total) {
   return chart(title, note, `<div class="plot">${svg}</div>`, table(["", "数量", "%"], rows.map(([l, v]) => [l, v, pct(v, total)])));
 }
 
+let habitsTab = "overview";
+
 function renderHabits() {
-  if (!H.n_prompts) { $("#view-habits").innerHTML = '<div class="empty">同步会话后即可查看使用习惯。</div>'; return; }
+  if (!H.n_prompts) { $("#view-habits").innerHTML = '<div class="empty">点击「同步」后即可查看使用习惯。</div>'; return; }
   Object.keys(lineSpecs).forEach(k => delete lineSpecs[k]);
   const S = H.summary, fw = H.focus.by_week, lw = H.latency.by_week;
   const qo = H.questions.outcomes, qTotal = S.questions_asked;
   const num = v => v == null ? "–" : Math.round(v * 10) / 10;
-  let html = `<div class="tiles">
-    ${tile("连续专注时长", `${num(S.focus_minutes.recent)} 分钟`, `最近 4 周中位数 · 最初 4 周为 ${num(S.focus_minutes.first)} 分钟`)}
-    ${tile("回复间隔", `${num(S.reply_minutes.recent)} 分钟`, `最近 4 周中位数 · 最初 4 周为 ${num(S.reply_minutes.first)} 分钟`)}
-    ${tile("简短确认占比", `${S.go_on_pct.recent}%`, `最近 4 周 · 最初 4 周为 ${S.go_on_pct.first}%`)}
-    ${tile("被落下的问题", `${S.questions_left_pct}%`, `${qTotal} 次以问题结尾的回复中，有 ${S.questions_left} 次被落下`)}
-    ${tile("采纳推荐", `${S.recommendation_taken_pct}%`, `${S.recommendation_taken} / ${S.recommendation_offered} · ${S.dialogs_dismissed_pct}% 对话被关闭`)}
-    ${S.queued_pct ? tile("助手工作期间补充提问", `${S.queued_pct.recent}%`, `最近 4 周占比 · 最初 4 周为 ${S.queued_pct.first}%`) : ""}
-  </div>`;
-  html += heatmap() + modeColumns();
-  html += `<div class="grid2">`;
-  html += lineChart("每周连续专注时长", "切换话题、暂停超过 45 分钟或会话结束前，在同一话题上的分钟数中位数。",
-    fw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1");
-  html += lineChart("每周回复间隔", "助手回复结束至下次提问的分钟数中位数；排除超过 45 分钟的间隔。",
-    lw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1");
-  html += `</div><div class="grid2">`;
-  const order = ["answered", "go on", "answered later", "switched topic", "session ended"];
-  html += hbars("助手提问之后", "你下一条消息的去向。", order.filter(k => qo[k]).map(k => [label(k), qo[k]]), qTotal);
-  const dist = H.focus.distribution;
-  html += hbars("专注时长分布", "同一话题至少两次提问的连续时长（分钟）。", dist.map(d => [d.bucket + " 分钟", d.n]), dist.reduce((a, d) => a + d.n, 0));
-  html += `</div>`;
   const left = H.questions.left_behind.slice(0, 20);
-  html += chart("被落下的问题", "最近以问题结尾、但下一次提问切换了话题或会话已结束的回复。",
-    `<ul class="left">${left.map(x => { const s = sessById[x.session] || {};
-      return `<li><span class="q">“${esc(x.question)}”</span><div class="n">${fmt(x.ts)} · ${esc(s.project || "")} · ${x.outcome === "session ended" ? "会话结束" : "下一条：" + esc(x.next)} · ${cmdChip(resumeCmd(x.session))}</div></li>`; }).join("")}</ul>`);
-  html += `<div class="grid2">`;
-  html += chart("最长专注片段", "在同一件事上停留最久的片段。",
-    `<ul class="left">${H.focus.longest.slice(0, 8).map(x => `<li>${Math.round(x.minutes / 6) / 10} 小时 · ${x.prompts} 条提问<div class="n">${fmt(x.start)} · ${esc((sessById[x.session] || {}).project || "")} · “${esc(x.prompt)}”</div></li>`).join("")}</ul>`);
-  html += chart("切换最频繁的日子", "30 分钟内在不同会话之间切换的次数。",
-    `<div class="tablewrap"><table class="data"><tr><th>日期</th><th>切换次数</th><th>会话</th><th>提问</th></tr>${H.juggling.busiest.map(d =>
-      `<tr><td>${fmt(d.day + "T12:00")}</td><td>${d.switches}</td><td>${d.sessions}</td><td>${d.prompts}</td></tr>`).join("")}</table></div>`);
-  html += `</div>`;
   const eff = st.effort;
-  if (eff && eff.by_outcome.some(b => b.minutes)) {
-    const total = eff.by_outcome.reduce((a, b) => a + b.minutes, 0);
-    html += `<div class="grid2">`;
-    html += chart("时间花在了哪里", "按想法最终状态统计活跃时长与输出 token。",
-      `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>时长</th><th>占比</th><th>输出 token</th></tr>${eff.by_outcome.map(b =>
-        `<tr><td>${label(b.outcome)}</td><td>${b.ideas}</td><td>${hours(b.minutes)}</td><td>${pct(b.minutes, total)}%</td><td>${tokens(b.tokens_out)}</td></tr>`).join("")}</table></div>`);
-    html += chart("投入较多但尚未完成", "耗时较多，却已放弃、忽略、暂缓或沉寂的想法。",
-      `<ul class="left">${eff.unfinished.slice(0, 8).map(x => `<li>${hours(x.minutes)}${x.tokens_out ? " · " + tokens(x.tokens_out) + " tokens" : ""} · “${esc(x.title)}”<div class="n">${label(x.outcome)} · 最近 ${fmt(x.last)}</div></li>`).join("")}</ul>`);
+  const moves = st.handoffs || [];
+
+  let html = `<div class="habits-bar">
+    <div class="habits-tabs" role="tablist">
+      <button type="button" data-htab="overview" aria-selected="${habitsTab === "overview"}">核心概览与图表</button>
+      <button type="button" data-htab="details" aria-selected="${habitsTab === "details"}">遗留问题与明细 (${left.length})</button>
+    </div>
+    <span class="habits-meta">共 ${H.n_prompts} 条提问 · 时区：${esc(H.timezone || APP_TZ || "本地")}</span>
+  </div>`;
+
+  // Top 6 compact KPI tiles always visible
+  html += `<div class="tiles">
+    ${tile("连续专注时长", `${num(S.focus_minutes.recent)} 分钟`, `近 4 周中位数 · 初期 ${num(S.focus_minutes.first)} 分钟`)}
+    ${tile("回复间隔", `${num(S.reply_minutes.recent)} 分钟`, `近 4 周中位数 · 初期 ${num(S.reply_minutes.first)} 分钟`)}
+    ${tile("简短确认占比", `${S.go_on_pct.recent}%`, `近 4 周 · 初期 ${S.go_on_pct.first}%`)}
+    ${tile("被落下的问题", `${S.questions_left_pct}%`, `${S.questions_left} / ${qTotal} 次助手提问`)}
+    ${tile("采纳推荐", `${S.recommendation_taken_pct}%`, `${S.recommendation_taken}/${S.recommendation_offered} · ${S.dialogs_dismissed_pct}% 关闭`)}
+    ${S.queued_pct ? tile("工作期间补充提问", `${S.queued_pct.recent}%`, `近 4 周 · 初期 ${S.queued_pct.first}%`) : ""}
+  </div>`;
+
+  if (habitsTab === "overview") {
+    // 2-column compact Bento charts (fits cleanly without sprawling across 5 screens)
+    html += `<div class="bento-2">${heatmap()}${modeColumns()}</div>`;
+    html += `<div class="bento-2">
+      ${lineChart("每周连续专注时长", "同一话题连续专注分钟数中位数（排除 >45 分钟停顿）。",
+        fw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1")}
+      ${lineChart("每周回复间隔", "助手回复结束到下次提问的分钟数中位数。",
+        lw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1")}
+    </div>`;
+
+    const order = ["answered", "go on", "answered later", "switched topic", "session ended"];
+    const dist = H.focus.distribution;
+    html += `<div class="bento-2">
+      ${hbars("助手提问之后", "你下一条消息的去向。", order.filter(k => qo[k]).map(k => [label(k), qo[k]]), qTotal)}
+      ${hbars("专注时长分布", "同一话题连续 2 次以上提问的时长分布（分钟）。", dist.map(d => [d.bucket + " 分钟", d.n]), dist.reduce((a, d) => a + d.n, 0))}
+    </div>`;
+
+    const effortCard = (eff && eff.by_outcome.some(b => b.minutes))
+      ? (() => {
+        const total = eff.by_outcome.reduce((a, b) => a + b.minutes, 0);
+        return chart("时间花在了哪里", "按想法最终状态统计活跃时长与输出 token。",
+          `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>时长</th><th>占比</th><th>输出 token</th></tr>${eff.by_outcome.map(b =>
+            `<tr><td>${label(b.outcome)}</td><td>${b.ideas}</td><td>${hours(b.minutes)}</td><td>${pct(b.minutes, total)}%</td><td>${tokens(b.tokens_out)}</td></tr>`).join("")}</table></div>`);
+      })()
+      : "";
+    const lifeCard = chart("想法生命周期", `${H.ideas.n} 个想法，其中 ${H.ideas.multi_session} 个跨会话持续演化。`,
+      `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>首末间隔（天）</th><th>当天完成</th></tr>${H.ideas.by_status.map(r =>
+        `<tr><td><span class="stone s-${r.status}"></span> ${label(r.status)}</td><td>${r.n}</td><td>${r.median_days}</td><td>${pct(r.same_day, r.n)}%</td></tr>`).join("")}</table></div>`);
+    html += `<div class="bento-2">${effortCard || lifeCard}${effortCard ? lifeCard : ""}</div>`;
+
+    if (moves.length) {
+      html += chart("跨工具延续的想法", "从一个 Agent 工具流转到另一个工具继续的想法。",
+        `<div class="tablewrap"><table class="data"><tr><th>来源 → 去向</th><th>想法</th><th>已交付</th><th>待继续</th><th>最近</th></tr>${moves.map(p =>
+          `<tr><td>${esc(p.from)} → ${esc(p.to)}</td><td>${p.ideas}</td><td>${p.shipped}</td><td>${p.open}</td><td>${p.examples.slice(0, 2).map(e => `${fmt(e.at)} “${esc(e.title)}”`).join("<br>")}</td></tr>`).join("")}</table></div>`);
+    }
+  } else {
+    // Tab 2: Detailed lists grouped cleanly in 2-column Bento
+    html += `<div class="bento-2">`;
+    html += chart("被落下的问题", "以问题结尾、但下一次提问切换了话题或会话已结束的回复。",
+      left.length
+        ? `<ul class="left">${left.map(x => { const s = sessById[x.session] || {};
+          return `<li><span class="q">“${esc(x.question)}”</span><div class="n">${fmt(x.ts)} · ${esc(s.project || "")} · ${x.outcome === "session ended" ? "会话结束" : "下一条：" + esc(x.next)} · ${cmdChip(resumeCmd(x.session))}</div></li>`; }).join("")}</ul>`
+        : '<div class="empty">暂无被落下的问题</div>');
+    html += chart("最长专注片段", "在同一件事上连续停留最久的片段。",
+      `<ul class="left">${H.focus.longest.slice(0, 10).map(x => `<li><b>${Math.round(x.minutes / 6) / 10} 小时</b> · ${x.prompts} 条提问<div class="n">${fmt(x.start)} · ${esc((sessById[x.session] || {}).project || "")} · “${esc(x.prompt)}”</div></li>`).join("")}</ul>`);
+    html += `</div><div class="bento-2">`;
+    html += chart("切换最频繁的日子", "30 分钟内在不同会话之间切换的次数。",
+      `<div class="tablewrap"><table class="data"><tr><th>日期</th><th>切换次数</th><th>会话</th><th>提问</th></tr>${H.juggling.busiest.map(d =>
+        `<tr><td>${fmt(d.day + "T12:00:00Z")}</td><td>${d.switches}</td><td>${d.sessions}</td><td>${d.prompts}</td></tr>`).join("")}</table></div>`);
+    html += (eff && eff.unfinished.length)
+      ? chart("投入较多但尚未完成", "耗时较多，却已放弃、忽略、暂缓或沉寂的想法。",
+        `<ul class="left">${eff.unfinished.slice(0, 10).map(x => `<li><b>${hours(x.minutes)}</b>${x.tokens_out ? " · " + tokens(x.tokens_out) + " tokens" : ""} · “${esc(x.title)}”<div class="n">${label(x.outcome)} · 最近 ${fmt(x.last)}</div></li>`).join("")}</ul>`)
+      : chart("投入较多但尚未完成", "耗时较多但未完成的想法。", '<div class="empty">暂无记录</div>');
     html += `</div>`;
   }
-  const moves = st.handoffs || [];
-  if (moves.length) html += chart("跨工具延续的想法", "从一个 Agent 工具流转到另一个工具继续的想法。",
-    `<div class="tablewrap"><table class="data"><tr><th>来源 → 去向</th><th>想法</th><th>已交付</th><th>待继续</th><th>最近</th></tr>${moves.map(p =>
-      `<tr><td>${esc(p.from)} → ${esc(p.to)}</td><td>${p.ideas}</td><td>${p.shipped}</td><td>${p.open}</td><td>${p.examples.slice(0, 2).map(e => `${fmt(e.at)} “${esc(e.title)}”`).join("<br>")}</td></tr>`).join("")}</table></div>`);
-  html += chart("想法持续了多久", `${H.ideas.n} 个想法，其中 ${H.ideas.multi_session} 个跨会话持续演化。`,
-    `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>首末间隔中位数（天）</th><th>一天内完成</th></tr>${H.ideas.by_status.map(r =>
-      `<tr><td><span class="stone s-${r.status}"></span> ${label(r.status)}</td><td>${r.n}</td><td>${r.median_days}</td><td>${pct(r.same_day, r.n)}%</td></tr>`).join("")}</table></div>`);
+
   $("#view-habits").innerHTML = html;
+  $("#view-habits").querySelectorAll("[data-htab]").forEach(btn => btn.onclick = () => {
+    habitsTab = btn.dataset.htab;
+    renderHabits();
+  });
   wireLines();
 }
 
@@ -566,7 +889,39 @@ function showTip(html, x, y) {
 }
 const hideTip = () => { $("#tip").hidden = true; };
 
-// ---- Agent Hub Modal ----
+// ---- Mobile Action Sheet (Magpie Style) ----
+function openMobileMenu() {
+  const analysisReady = HEALTH_INFO?.analysis_configured !== false;
+  const embedLabel = HEALTH_INFO?.embed_configured ? `向量服务：${HEALTH_INFO.embed_model}` : "向量服务未配置";
+  openModal({
+    title: "控制台操作",
+    bodyHtml: `
+      <div style="margin-bottom:12px;font-size:12.5px;color:var(--muted)">${esc(embedLabel)}</div>
+      <div class="sheet-actions">
+        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-pull">同步 — 拉取并扫描会话（不调模型）</button>` : ""}
+        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-link">汇总 — 重新向量聚类（免大模型 API）</button>` : ""}
+        ${LIVE ? `<button type="button" class="btn btn-primary" id="ms-run" ${analysisReady ? "" : "disabled"}>分析 — 全量增量分析与 Git 核实</button>` : ""}
+        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-projects">项目管理 — 新建、归档与项目归属</button>` : ""}
+        ${LIVE ? `<button type="button" class="btn btn-accent-soft" id="ms-hub">Agent 接入与 Skill 配置中心</button>` : ""}
+        ${LIVE && AUTH_REQUIRED ? `<button type="button" class="btn btn-danger" id="ms-logout">退出登录</button>` : ""}
+      </div>
+    `,
+    onOpen: () => {
+      $("#ms-pull")?.addEventListener("click", () => { closeModal(); startJobKind("pull"); });
+      $("#ms-link")?.addEventListener("click", () => { closeModal(); startJobKind("link"); });
+      $("#ms-run")?.addEventListener("click", () => { closeModal(); startJobKind("run"); });
+      $("#ms-projects")?.addEventListener("click", () => { closeModal(); openProjectsModal(); });
+      $("#ms-hub")?.addEventListener("click", () => { closeModal(); openAgentHub(); });
+      $("#ms-logout")?.addEventListener("click", async () => {
+        closeModal();
+        try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
+        showAuthGate();
+      });
+    },
+  });
+}
+
+// ---- Agent Hub Modal (with Windows / macOS-Linux Tabs) ----
 async function openAgentHub() {
   openModal({title: "Agent 接入与 Skill 自主提炼中心", bodyHtml: '<div class="empty">正在加载接入状态…</div>'});
   try {
@@ -574,9 +929,42 @@ async function openAgentHub() {
     const baseUrl = location.origin;
     const toolsHtml = info.tools.length
       ? info.tools.map(t => `<span class="chip chip-tool" data-tool="${esc(t.tool)}">${esc(t.tool)} · ${t.sessions} 次</span>`).join(" ")
-      : '<span style="color:var(--muted);font-size:12.5px">尚未收到会话</span>';
-    const envSnippet = `export KIFU_URL="${baseUrl}"\nexport KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
-    const skillCmd = `# 1. 一键增量扫描本机全部 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）\npython3 skills/kifu-sync/scripts/kifu_push.py collect --tool all\n\n# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 等 Agent 亲自提炼，免付费大模型 API）\npython3 skills/kifu-sync/scripts/kifu_push.py pull-pending --limit 5\n\n# 3. 将 Agent 提炼结果回传并自动聚类展示到网页端\npython3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
+      : '<span style="color:var(--muted);font-size:12px">尚未收到会话</span>';
+
+    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，VS Code / Cursor / Antigravity IDE 免重启即生效）
+python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
+
+# 备选 PowerShell 环境变量（当前窗口）：
+$env:KIFU_URL = "${baseUrl}"
+$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"
+# 备选 CMD 永久变量（需重开窗口）：setx KIFU_URL "${baseUrl}"`;
+
+    const winRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
+python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
+
+# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 亲自提炼，免服务端大模型 API）
+python skills\\kifu-sync\\scripts\\kifu_push.py pull-pending --limit 5
+
+# 3. 回传提炼结果并自动聚类展示到网页端
+python skills\\kifu-sync\\scripts\\kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
+
+    const unixSetup = `# 推荐：一次持久化配置（写入 ~/.config/kifu-sync/config.json，权限 600）
+python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>"
+
+# 备选 bash / zsh 环境变量：
+export KIFU_URL="${baseUrl}"
+export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
+
+    const unixRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
+python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
+
+# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 亲自提炼，免服务端大模型 API）
+python3 skills/kifu-sync/scripts/kifu_push.py pull-pending --limit 5
+
+# 3. 回传提炼结果并自动聚类展示到网页端
+python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
+
+    const isWin = /Windows/i.test(navigator.userAgent || "");
 
     openModal({
       title: "Agent 接入与 Skill 自主提炼中心",
@@ -584,39 +972,56 @@ async function openAgentHub() {
         <div class="hub-grid">
           <div class="hub-box">
             <h4>外部向量化服务（用户自部署）</h4>
-            <div style="font-size:13px;font-weight:600;margin-bottom:4px">${esc(info.embed_model || "未配置")}</div>
-            <div style="font-size:12px;color:var(--muted);margin-bottom:8px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "")}</div>
+            <div style="font-size:13px;font-weight:600;margin-bottom:3px">${esc(info.embed_model || "未配置")}</div>
+            <div style="font-size:11.5px;color:var(--muted);margin-bottom:7px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "")}</div>
             <button type="button" class="btn btn-ghost btn-xs" id="btn-test-embed">测试向量连通性</button>
             <span id="embed-test-res" style="font-size:12px;margin-left:6px;color:var(--muted)"></span>
           </div>
           <div class="hub-box">
             <h4>Agent 待提炼队列</h4>
-            <div style="font-size:22px;font-weight:700;color:var(--accent)">${info.pending_sessions} <span style="font-size:12.5px;font-weight:400;color:var(--muted)">条会话待提炼</span></div>
-            <div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:5px">${toolsHtml}</div>
+            <div style="font-size:20px;font-weight:700;color:var(--accent)">${info.pending_sessions} <span style="font-size:12px;font-weight:400;color:var(--muted)">条会话待提炼</span></div>
+            <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px">${toolsHtml}</div>
           </div>
         </div>
 
         <div class="hub-section">
-          <h3>方式一：安装通用 Agent Skill（推荐：Gemini / DSH / Claude Code / Codex）</h3>
-          <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到你的 Agent Skills 目录，并配置下方环境变量（点击代码块可复制）：</p>
-          <pre class="hub-code" data-copy>${esc(envSnippet)}</pre>
-          <pre class="hub-code" data-copy>${esc(skillCmd)}</pre>
+          <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
+          <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
+          <div class="os-tabs" role="tablist">
+            <button type="button" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
+            <button type="button" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
+          </div>
+          <div id="os-panel-win" ${isWin ? "" : "hidden"}>
+            <p>Windows 如无 <code>python</code> 命令可改用 <code>py -3</code>；开启 Clash / 系统代理访问局域网或 Tailscale 时建议加 <code>--set-no-proxy</code>。</p>
+            <pre class="hub-code" data-copy>${esc(winSetup)}</pre>
+            <pre class="hub-code" data-copy>${esc(winRun)}</pre>
+          </div>
+          <div id="os-panel-unix" ${isWin ? "hidden" : ""}>
+            <pre class="hub-code" data-copy>${esc(unixSetup)}</pre>
+            <pre class="hub-code" data-copy>${esc(unixRun)}</pre>
+          </div>
         </div>
 
         <div class="hub-section">
-          <h3>方式二：HTTP 推送与自主提炼接口</h3>
-          <p>支持任意 Agent 直接通过 <code>Authorization: Bearer &lt;KEY&gt;</code> 调用：</p>
-          <ul style="margin:4px 0;padding-left:18px;font-size:13px;color:var(--ink-soft)">
-            <li><code>POST /api/ingest/sessions</code> — 推送原始会话并触发脱敏与向量化</li>
-            <li><code>GET /api/ingest/pending</code> — 拉取待提炼的会话摘要与 Schema</li>
+          <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
+          <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
+          <ul style="margin:4px 0;padding-left:18px;font-size:12.5px;color:var(--ink-soft)">
+            <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
+            <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
             <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
-            <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动向量化与聚类上墙</li>
+            <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
           </ul>
         </div>
       `,
       footHtml: `<button type="button" class="btn btn-primary" id="m-hub-close">知道了</button>`,
       onOpen: () => {
         $("#m-hub-close").onclick = () => closeModal();
+        document.querySelectorAll(".os-tabs button").forEach(btn => btn.onclick = () => {
+          const os = btn.dataset.os;
+          document.querySelectorAll(".os-tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.os === os));
+          $("#os-panel-win").hidden = os !== "win";
+          $("#os-panel-unix").hidden = os !== "unix";
+        });
         $("#btn-test-embed").onclick = async () => {
           const btn = $("#btn-test-embed"), out = $("#embed-test-res");
           btn.disabled = true; out.textContent = "测试中…";
@@ -644,21 +1049,162 @@ async function inspectSession(sid) {
   try {
     const res = await apiFetch(`api/sessions/${encodeURIComponent(sid)}`);
     const s = res.session;
+    const cached = sessById[s.id];
     const turnsHtml = (res.turns || []).map(t => `
       <div class="turn-box">
-        <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">#${t.idx + 1} · ${(t.ts || "").replace("T", " ").slice(0, 16)}${t.n_tools ? ` · ${t.n_tools} 次工具调用` : ""}</div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">#${t.idx + 1} · ${esc(fmtDateTime(t.ts))}${t.n_tools ? ` · ${t.n_tools} 次工具调用` : ""}</div>
         <div class="turn-prompt">${esc(t.prompt)}</div>
         ${t.reply ? `<div class="turn-reply">${esc(t.reply.slice(0, 600))}${t.reply.length > 600 ? "…" : ""}</div>` : ""}
       </div>
     `).join("") || '<div class="empty">暂无轮次记录</div>';
     openModal({
       title: `${s.title || s.ai_title || "未命名会话"} (${s.tool || "claude"})`,
-      bodyHtml: `<div class="meta" style="margin-top:0"><span class="chip">${esc(s.project || "")}</span><span class="chip">${esc(s.host || "")}</span><span>${(s.started || "").replace("T", " ").slice(0, 16)}</span></div>${turnsHtml}`,
+      bodyHtml: `<div class="meta" style="margin-top:0">
+        <span class="chip">${esc(cached?.project || s.project || "")}</span>
+        <span class="chip">${esc(s.host || "")}</span>
+        ${cached?.pipeline ? pipeBadge(cached.pipeline) : ""}
+        <span>${esc(fmtDateTime(s.started))}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</span>
+      </div>${turnsHtml}`,
       footHtml: `<button type="button" class="btn btn-primary" onclick="document.getElementById('modal-close').click()">关闭</button>`,
     });
   } catch (ex) {
     openModal({title: "读取失败", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
   }
+}
+
+// ---- Project Management & Reassignment Modals ----
+function openProjectsModal() {
+  const active = PROJECTS_LIST.filter(p => !p.archived);
+  const archived = PROJECTS_LIST.filter(p => p.archived);
+  const rowHtml = p => `
+    <div class="proj-row${p.archived ? " is-archived" : ""}">
+      <div class="proj-info">
+        <div class="proj-name">
+          <span>${esc(p.name)}</span>
+          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
+          ${p.custom ? `<span class="chip">自定义</span>` : ""}
+        </div>
+        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
+      </div>
+      <div class="proj-ops">
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
+        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
+      </div>
+    </div>
+  `;
+
+  openModal({
+    title: "项目管理",
+    bodyHtml: `
+      <form id="proj-create-form" class="proj-form">
+        <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
+        <input id="proj-new-note" type="text" placeholder="备注（可选）">
+        <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
+      </form>
+      <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
+      <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div style="color:var(--muted);font-size:12.5px;padding:6px 0">暂无活跃项目</div>'}</div>
+      ${archived.length ? `
+        <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
+        <div class="proj-list">${archived.map(rowHtml).join("")}</div>
+      ` : ""}
+    `,
+    footHtml: `<button type="button" class="btn btn-ghost" id="m-proj-close">关闭</button>`,
+    onOpen: () => {
+      $("#m-proj-close").onclick = () => closeModal();
+      $("#proj-create-form").onsubmit = async e => {
+        e.preventDefault();
+        const name = $("#proj-new-name").value.trim();
+        const note = $("#proj-new-note").value.trim();
+        if (!name) return;
+        try {
+          await send("POST", "api/projects", {name, note});
+          await refreshReport();
+          toast(`项目「${name}」已创建`, "ok");
+          openProjectsModal();
+        } catch (ex) { toast("创建失败：" + ex.message, "error"); }
+      };
+      $("#modal-body").querySelectorAll("[data-proj-filter]").forEach(btn => btn.onclick = () => {
+        $("#area").value = btn.dataset.projFilter;
+        closeModal();
+        render();
+      });
+      $("#modal-body").querySelectorAll("[data-proj-archive]").forEach(btn => btn.onclick = async () => {
+        const name = btn.dataset.projArchive;
+        const arch = btn.dataset.nextArch === "1";
+        btn.disabled = true;
+        try {
+          await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
+          await refreshReport();
+          toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
+          openProjectsModal();
+        } catch (ex) {
+          btn.disabled = false;
+          toast("操作失败：" + ex.message, "error");
+        }
+      });
+      $("#modal-body").querySelectorAll("[data-proj-delete]").forEach(btn => btn.onclick = async () => {
+        const name = btn.dataset.projDelete;
+        btn.disabled = true;
+        try {
+          await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
+          await refreshReport();
+          toast(`已删除空项目「${name}」`, "ok");
+          openProjectsModal();
+        } catch (ex) {
+          btn.disabled = false;
+          toast("删除失败：" + ex.message, "error");
+        }
+      });
+    },
+  });
+}
+
+function openAssignProjectModal({kind, id, title, currentProject, autoProject}) {
+  const activeNames = PROJECTS_LIST.filter(p => !p.archived).map(p => p.name);
+  const chipsHtml = activeNames.map(name =>
+    `<button type="button" class="proj-quick-chip${name === currentProject ? " is-current" : ""}" data-pick-proj="${esc(name)}">${esc(name)}</button>`
+  ).join("");
+  openModal({
+    title: kind === "line" ? "调整想法所属项目" : "调整会话所属项目",
+    bodyHtml: `
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">对象：<b style="color:var(--ink)">${esc(title)}</b></div>
+      <div class="field">
+        <label for="assign-proj-input">选择现有项目，或直接输入新项目名称（保存时自动创建）</label>
+        <input id="assign-proj-input" class="modal-input" type="text" value="${esc(currentProject || "")}" placeholder="输入项目名称…">
+      </div>
+      ${chipsHtml ? `<div class="proj-quick-chips">${chipsHtml}</div>` : ""}
+      ${autoProject ? `<div style="font-size:12px;color:var(--muted)">原自动识别归属：<code>${esc(autoProject)}</code></div>` : ""}
+    `,
+    footHtml: `
+      ${autoProject ? `<button type="button" class="btn btn-ghost" id="m-proj-reset">恢复自动归属</button>` : ""}
+      <button type="button" class="btn btn-ghost" id="m-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="m-save">保存归属</button>
+    `,
+    onOpen: () => {
+      const inp = $("#assign-proj-input");
+      inp.focus(); inp.select();
+      $("#m-cancel").onclick = () => closeModal();
+      $("#modal-body").querySelectorAll("[data-pick-proj]").forEach(btn => btn.onclick = () => {
+        inp.value = btn.dataset.pickProj;
+        $("#modal-body").querySelectorAll("[data-pick-proj]").forEach(b => b.classList.toggle("is-current", b === btn));
+      });
+      const submit = async val => {
+        const url = kind === "line"
+          ? `api/lines/${encodeURIComponent(id)}/project`
+          : `api/sessions/${encodeURIComponent(id)}/project`;
+        try {
+          await send("PUT", url, {project: val});
+          closeModal();
+          await refreshReport();
+          toast(val ? `已归属至「${val}」` : "已恢复自动项目归属", "ok");
+        } catch (ex) { toast("保存失败：" + ex.message, "error"); }
+      };
+      $("#m-save").onclick = () => submit(inp.value.trim());
+      $("#m-proj-reset")?.addEventListener("click", () => submit(""));
+      inp.addEventListener("keydown", e => { if (e.key === "Enter") submit(inp.value.trim()); });
+    },
+  });
 }
 
 // ---- Rename & Merge Modals ----
@@ -681,7 +1227,9 @@ function openRenameModal(l) {
         try {
           const updated = await send("PUT", `api/lines/${encodeURIComponent(l.anchor)}/title`, {title: inp.value});
           Object.assign(l, {title: updated.title, analyzed_title: updated.analyzed_title});
-          closeModal(); render(); toast("名称已更新", "ok");
+          closeModal(); render();
+          if (drawerAnchor === l.anchor) openIdeaDrawer(l.anchor);
+          toast("名称已更新", "ok");
         } catch (ex) { toast("保存失败：" + ex.message, "error"); }
       };
       $("#m-save").onclick = save;
@@ -723,7 +1271,7 @@ function openMergeModal(l) {
               const res = await send("POST", `api/lines/${encodeURIComponent(l.anchor)}/merge`, {into: btn.dataset.into});
               closeModal();
               if (res.job) followJob(res.job.id);
-              toast("已提交合并，正在重新聚类…", "ok");
+              toast("已提交合并，正在重新汇总…", "ok");
             } catch (ex) { toast("合并失败：" + ex.message, "error"); }
           });
         } catch (ex) { box.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`; }
@@ -734,7 +1282,6 @@ function openMergeModal(l) {
 }
 
 // ---- Background Jobs ----
-let jobsWired = false;
 function initJobs() {
   $("#jobs").hidden = false;
   const banner = $("#job-banner"), status = $("#jobstatus"), logEl = $("#job-log-drawer");
@@ -750,7 +1297,7 @@ function initJobs() {
       dismissBtn.hidden = j.status === "running";
       logEl.textContent = (j.log || []).join("\n") || "（暂无日志）";
       status.textContent = j.status === "running"
-        ? `${label(j.kind)}进行中：${last || "正在启动…"}`
+        ? `${label(j.kind)}中：${last || "正在启动…"}`
         : `${label(j.kind)} · ${label(j.status)}${j.status === "failed" && last ? `：${last}` : ""}`;
       document.querySelectorAll("#jobs button[data-job]").forEach(b =>
         b.disabled = j.status === "running" || (b.dataset.job === "run" && !analysisReady));
@@ -766,20 +1313,23 @@ function initJobs() {
 
   const follow = id => { if (!polling) polling = setInterval(() => poll(id), 2000); poll(id); };
   followJob = follow;
+  startJobKind = async kind => {
+    try {
+      const j = await send("POST", "api/jobs", {kind});
+      follow(j.id);
+    } catch (ex) { toast(ex.message, "error"); }
+  };
 
   if (!jobsWired) {
     jobsWired = true;
     $("#btn-job-log").onclick = () => {
       logEl.hidden = !logEl.hidden;
-      $("#btn-job-log").textContent = logEl.hidden ? "查看日志" : "收起日志";
+      $("#btn-job-log").textContent = logEl.hidden ? "日志" : "收起";
     };
     dismissBtn.onclick = () => { banner.hidden = true; logEl.hidden = true; };
-    document.querySelectorAll("#jobs button[data-job]").forEach(b => b.addEventListener("click", async () => {
-      try {
-        const j = await send("POST", "api/jobs", {kind: b.dataset.job});
-        follow(j.id);
-      } catch (ex) { toast(ex.message, "error"); }
-    }));
+    document.querySelectorAll("#jobs button[data-job]").forEach(b =>
+      b.addEventListener("click", () => startJobKind(b.dataset.job)));
+    $("#btn-projects")?.addEventListener("click", openProjectsModal);
     $("#btn-agent-hub").addEventListener("click", openAgentHub);
   }
 
@@ -799,22 +1349,32 @@ function initJobs() {
     const runBtn = document.querySelector('[data-job="run"]');
     if (!analysisReady && runBtn) {
       runBtn.disabled = true;
-      runBtn.title = "未配置服务端分析 API 密钥；可使用「Agent 接入」由 Gemini / DSH 自主提炼";
+      runBtn.title = "未配置服务端分析 API 密钥；可使用「Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
     }
     if (h.job) follow(h.job.id);
     else apiFetch("api/jobs").then(jobs => { if (jobs[0]?.status === "failed") follow(jobs[0].id); }).catch(() => {});
   }).catch(() => {});
 }
 
-// ---- View Switching & Global Wiring ----
+// ---- View Switching & Density ----
 const renderers = {aji: renderAji, timeline: renderTimeline, sessions: renderSessions, habits: renderHabits};
-function render() { renderStats(); renderers[view](); }
+function applyDensity(d) {
+  density = d === "full" ? "full" : "compact";
+  try { localStorage.setItem("kifu-density", density); } catch (e) {}
+  document.querySelectorAll("#density-toggle button").forEach(b =>
+    b.setAttribute("aria-pressed", String(b.dataset.density === density)));
+}
+function render() { renderStats(); updateFilterBadge(); renderers[view](); }
 function show(v) {
   view = v;
-  document.querySelectorAll(".tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.view === v));
+  document.querySelectorAll(".tabs button, .mobile-nav button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.view === v)));
   for (const k of Object.keys(renderers)) $("#view-" + k).hidden = k !== v;
   $("#filters").hidden = v === "habits";
   $("#sort").hidden = v !== "aji";
+  const stageSel = $("#stage");
+  if (stageSel) stageSel.hidden = v !== "sessions";
+  const dt = $("#density-toggle");
+  if (dt) dt.hidden = v !== "aji";
   try { localStorage.setItem("kifu-view", v); } catch (e) {}
   render();
 }
@@ -822,8 +1382,22 @@ function show(v) {
 function wireEventsOnce() {
   if (appWired) return;
   appWired = true;
-  document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => show(b.dataset.view)));
-  ["#q", "#area", "#tool", "#sort", "#minor", "#marked"].forEach(s => $(s).addEventListener("input", render));
+  document.querySelectorAll(".tabs button, .mobile-nav button").forEach(b =>
+    b.addEventListener("click", () => { show(b.dataset.view); scrollTo({top: 0, behavior: "smooth"}); }));
+  ["#q", "#area", "#tool", "#stage", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
+  document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
+    applyDensity(b.dataset.density);
+    if (density === "full" && drawerAnchor) closeIdeaDrawer();
+    renderAji();
+  }));
+  $("#btn-filter-toggle")?.addEventListener("click", () => {
+    $("#filters-controls").classList.toggle("is-open");
+  });
+  $("#btn-mobile-menu")?.addEventListener("click", openMobileMenu);
+  $("#drawer-close")?.addEventListener("click", closeIdeaDrawer);
+  $("#drawer-backdrop")?.addEventListener("click", closeIdeaDrawer);
+  $("#drawer-prev")?.addEventListener("click", () => stepDrawer(-1));
+  $("#drawer-next")?.addEventListener("click", () => stepDrawer(1));
 
   document.addEventListener("pointermove", e => {
     const el = e.target.closest("[data-tip]");
@@ -843,8 +1417,51 @@ function wireEventsOnce() {
       toast("已复制到剪贴板", "ok");
       return;
     }
+    const jumpStage = e.target.closest("[data-jump-stage]");
+    if (jumpStage) {
+      if ($("#stage")) $("#stage").value = jumpStage.dataset.jumpStage;
+      show("sessions");
+      scrollTo({top: 0, behavior: "smooth"});
+      return;
+    }
+    const setStage = e.target.closest("[data-set-stage]");
+    if (setStage) {
+      const next = setStage.dataset.setStage;
+      if ($("#stage")) $("#stage").value = $("#stage").value === next ? "" : next;
+      renderSessions();
+      updateFilterBadge();
+      return;
+    }
     const inspectBtn = e.target.closest("[data-inspect-session]");
     if (inspectBtn) { inspectSession(inspectBtn.dataset.inspectSession); return; }
+
+    const assignSessBtn = e.target.closest("[data-assign-session-project]");
+    if (assignSessBtn) {
+      const s = sessById[assignSessBtn.dataset.assignSessionProject];
+      if (!s) return;
+      openAssignProjectModal({
+        kind: "session",
+        id: s.id,
+        title: s.title || s.id.slice(0, 12),
+        currentProject: s.project,
+        autoProject: s.auto_project,
+      });
+      return;
+    }
+
+    const assignLineBtn = e.target.closest("[data-assign-line-project]");
+    if (assignLineBtn) {
+      const l = DATA.lines.find(x => x.anchor === assignLineBtn.dataset.assignLineProject);
+      if (!l) return;
+      openAssignProjectModal({
+        kind: "line",
+        id: l.anchor,
+        title: l.title,
+        currentProject: l.project,
+        autoProject: l.analyzed_project,
+      });
+      return;
+    }
 
     const edit = e.target.closest("button[data-rename], button[data-merge], button[data-detach]");
     if (edit) {
@@ -872,7 +1489,7 @@ function wireEventsOnce() {
         const l = DATA.lines.find(x => x.anchor === updated.anchor);
         if (l) l.mark = updated.mark;
         render();
-        if ($("#detail").innerHTML && l) $("#detail").innerHTML = card(l, true);
+        if (drawerAnchor === updated.anchor && l) openIdeaDrawer(l.anchor);
         toast(mk.dataset.mark === "open" ? "已撤销标记" : `已标记为${label(mk.dataset.mark)}`, "ok");
       } catch (ex) {
         mk.disabled = false;
@@ -881,14 +1498,24 @@ function wireEventsOnce() {
       return;
     }
 
+    // Open Right Slide-Over Detail Drawer when clicking a compact card or its "详情" button
+    const drawerBtn = e.target.closest("button[data-open-drawer]");
+    if (drawerBtn) {
+      openIdeaDrawer(drawerBtn.dataset.openDrawer);
+      return;
+    }
+    const compactCard = e.target.closest(".card.is-compact[data-open-drawer]");
+    if (compactCard && !e.target.closest("button, a, summary, input, select")) {
+      openIdeaDrawer(compactCard.dataset.openDrawer);
+      return;
+    }
+
+    // Timeline bar / label text or session idea chip -> open Right Slide-Over Detail Drawer directly
     const hit = e.target.closest("[data-line]");
     if (!hit || e.target.closest(".card")) return;
     const l = lineById[hit.dataset.line];
     if (!l) return;
-    if (view === "sessions") show("timeline");
-    document.querySelectorAll(".bar").forEach(b => b.classList.toggle("sel", b.dataset.line == l.id));
-    $("#detail").innerHTML = card(l, true);
-    $("#detail").scrollIntoView({behavior: "smooth", block: "nearest"});
+    openIdeaDrawer(l.anchor);
   });
 }
 
@@ -896,17 +1523,22 @@ async function refreshReport() {
   DATA = await apiFetch("api/report");
   syncIndexes();
   render();
+  if (drawerAnchor) {
+    if (DATA.lines.some(x => x.anchor === drawerAnchor)) openIdeaDrawer(drawerAnchor);
+    else closeIdeaDrawer();
+  }
 }
 
 async function bootApp() {
   $("#app-shell").hidden = false;
   $("#btn-logout").hidden = !AUTH_REQUIRED;
   if (LIVE) {
-    $("#stats").innerHTML = '<div class="kpi-card"><div class="kpi-num">…</div><div class="kpi-label">正在加载数据</div></div>';
+    $("#stats").innerHTML = '<span class="kpi-pill">正在加载…</span>';
     DATA = await apiFetch("api/report");
   }
   syncIndexes();
   wireEventsOnce();
+  applyDensity(density);
   try { const v = localStorage.getItem("kifu-view"); if (v && renderers[v]) view = v; } catch (e) {}
   show(view);
   if (LIVE) initJobs();

@@ -402,3 +402,50 @@ def test_skill_collector_discovers_all_agents_and_scopes_ids(tmp_path):
     assert a_items[0][3]["cwd"] == "/home/ada/code/kifu"
     assert len(c_items) == 1 and c_items[0][3]["id"] == "macbook-pro-1775" and c_items[0][3]["tool"] == "cline"
     assert len(h_items) == 1 and h_items[0][3]["id"] == "macbook-pro-h_1" and h_items[0][3]["tool"] == "hermes"
+
+
+def test_skill_config_priority_and_sqlite_uri_with_spaces(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    import os
+    script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills", "kifu-sync", "scripts", "kifu_push.py")
+    spec = importlib.util.spec_from_file_location("kifu_push_cfg", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cfg_file = str(tmp_path / "my config" / "config.json")
+    for var in ("KIFU_URL", "KIFU_API_KEY", "KIFU_INGEST_KEY", "KIFU_AUTH_KEY", "KIFU_MANAGEMENT_KEY", "KIFU_AUTH_PASSWORD", "KIFU_NO_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Save persistent config via CLI subcommand.
+    mod.main(["--config", cfg_file, "config", "--set-url", "http://192.0.2.10:18765/", "--set-key", "cfg-key",
+              "--set-host", "win-pc", "--set-no-proxy"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["saved"] is True and out["url"] == "http://192.0.2.10:18765"
+    assert out["key_configured"] is True and out["key_source"] == "config" and out["no_proxy"] is True
+
+    # Priority: CLI > env > config file.
+    cfg = mod._load_config(cfg_file)
+    assert mod._env_url(None, cfg) == "http://192.0.2.10:18765"
+    assert mod._env_key(None, cfg) == "cfg-key"
+    monkeypatch.setenv("KIFU_URL", "http://192.0.2.20:18765")
+    monkeypatch.setenv("KIFU_API_KEY", "env-key")
+    assert mod._env_url(None, cfg) == "http://192.0.2.20:18765"
+    assert mod._env_key(None, cfg) == "env-key"
+    assert mod._env_url("http://192.0.2.30:18765", cfg) == "http://192.0.2.30:18765"
+    assert mod._env_key("cli-key", cfg) == "cli-key"
+
+    # Clear saved config.
+    mod.main(["--config", cfg_file, "config", "--clear"])
+    assert json.loads(capsys.readouterr().out)["cleared"] is True and not os.path.exists(cfg_file)
+
+    # Read-only SQLite URI works with spaces in path (critical for Windows paths).
+    spaced = tmp_path / "App Data" / "state.db"
+    spaced.parent.mkdir(parents=True)
+    con = sqlite3.connect(spaced)
+    con.execute("CREATE TABLE t(x INT)")
+    con.execute("INSERT INTO t VALUES (42)")
+    con.commit()
+    con.close()
+    ro = mod._ro_sqlite(str(spaced))
+    assert ro.execute("SELECT x FROM t").fetchone()[0] == 42
+    ro.close()
