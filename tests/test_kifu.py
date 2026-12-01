@@ -1286,3 +1286,19 @@ def test_report_pipeline_status_tracks_embed_analyze_and_link(store):
     if by_id[sids[1]]["pipeline"]["threads"] > 0:
         assert by_id[sids[1]]["pipeline"]["stage"] == "pending_link"
         assert data2["stats"]["pipeline"]["sessions_pending_link"] >= 1
+
+
+def test_http_error_summary_extracts_upstream_message():
+    import httpx
+    req = httpx.Request("POST", "http://gateway.local/v1/chat/completions")
+    r_json = httpx.Response(
+        403,
+        request=req,
+        json={"error": {"type": "permission_error", "message": "key may not use model X"}},
+    )
+    msg = analyze.http_error_summary(r_json)
+    assert "HTTP 403 Forbidden" in msg and "permission_error" in msg and "key may not use model X" in msg
+
+    r_text = httpx.Response(502, request=req, text="bad\n  gateway   upstream")
+    msg2 = analyze.http_error_summary(r_text)
+    assert "HTTP 502" in msg2 and "bad gateway upstream" in msg2

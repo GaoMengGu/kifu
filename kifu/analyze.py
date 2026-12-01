@@ -120,6 +120,35 @@ def chunks(blocks):
         yield cur
 
 
+def http_error_summary(r, limit=260):
+    """Build a concise single-line summary of an HTTP error response including upstream JSON/text body."""
+    detail = ""
+    try:
+        payload = r.json()
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                parts = [str(err[k]).strip() for k in ("type", "code", "message") if err.get(k)]
+                detail = ": ".join(parts)
+            elif err:
+                detail = str(err).strip()
+            else:
+                for key in ("detail", "message"):
+                    if payload.get(key):
+                        detail = str(payload[key]).strip()
+                        break
+    except Exception:
+        pass
+    if not detail:
+        detail = " ".join((r.text or "").split())
+    if len(detail) > limit:
+        detail = detail[:limit - 1] + "…"
+    status = f"HTTP {r.status_code}" + (f" {r.reason_phrase}" if r.reason_phrase else "")
+    url = str(getattr(r, "url", "") or "")
+    head = f"{status} ({url})" if url else status
+    return f"{head}: {detail}" if detail else head
+
+
 def call_openai(system, user, schema=THREAD_SCHEMA):
     cfg = config.get()
     headers = {}
@@ -146,7 +175,8 @@ def call_openai(system, user, schema=THREAD_SCHEMA):
                 body["max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"] = 18000
             time.sleep(3)
             continue
-        r.raise_for_status()
+        if r.is_error:
+            raise httpx.HTTPStatusError(http_error_summary(r), request=r.request, response=r)
         choice = r.json()["choices"][0]
         if choice.get("finish_reason") != "length":
             break
@@ -336,5 +366,6 @@ def analyze(con_factory, backend=None, workers=None, only=None, log=print):
                     log(f"  {done}/{len(ids)} {sid[:8]} {n} threads {note}")
             except Exception as e:  # keep going; a rerun picks up what failed
                 failed += 1
-                log(f"  {done}/{len(ids)} {futures[f][:8]} FAILED {str(e)[:200]}")
+                msg = " ".join(str(e).split())[:360]
+                log(f"  {done}/{len(ids)} {futures[f][:8]} FAILED {msg}")
     return failed
