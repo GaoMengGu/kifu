@@ -483,9 +483,12 @@ code {
 }
 .chip-tool { font-weight: 500; color: var(--ink-soft); border: 1px solid var(--line); background: var(--bg-subtle); }
 .chip-tool[data-tool="gemini"] { color: #2b6cb0; border-color: rgba(43, 108, 176, 0.25); background: rgba(43, 108, 176, 0.08); }
+.chip-tool[data-tool="antigravity"] { color: #0f766e; border-color: rgba(15, 118, 110, 0.28); background: rgba(15, 118, 110, 0.09); }
 .chip-tool[data-tool="dsh"] { color: #7b4bb7; border-color: rgba(123, 75, 183, 0.25); background: rgba(123, 75, 183, 0.08); }
 .chip-tool[data-tool="codex"] { color: #247855; border-color: rgba(36, 120, 85, 0.25); background: rgba(36, 120, 85, 0.08); }
 .chip-tool[data-tool="hermes"] { color: #b75d24; border-color: rgba(183, 93, 36, 0.25); background: rgba(183, 93, 36, 0.08); }
+.chip-tool[data-tool="cline"] { color: #4355b9; border-color: rgba(67, 85, 185, 0.25); background: rgba(67, 85, 185, 0.08); }
+.chip-tool[data-tool="opencode"] { color: #9a3412; border-color: rgba(154, 52, 18, 0.25); background: rgba(154, 52, 18, 0.08); }
 .chip.done-ish { color: var(--shipped); background: var(--ok-soft); font-weight: 500; }
 
 /* ---- Idea Cards ---- */

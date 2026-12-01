@@ -443,11 +443,20 @@ def _any_text(content):
     return ""
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
 def _parse_structured_session(kind, sid, path, data):
     """Parse a generic JSON session dict (shared by DSH JSON files and the generic inbox adapter)."""
     tool = (data.get("tool") or kind).strip().lower() or kind
     raw_id = str(data.get("id") or data.get("session_id") or sid)
-    full_id = raw_id if raw_id.startswith(f"{tool}-") else f"{tool}-{raw_id}"
+    # Claude Code local scans store bare UUIDs without a "claude-" prefix: keep the same ID shape
+    # so local scan and Skill push deduplicate automatically instead of creating duplicate sessions.
+    if tool == "claude":
+        bare = raw_id.removeprefix("claude-")
+        full_id = bare if _UUID_RE.match(bare) else (raw_id if raw_id.startswith("claude-") else f"claude-{raw_id}")
+    else:
+        full_id = raw_id if raw_id.startswith(f"{tool}-") else f"{tool}-{raw_id}"
     sp = SessionParse(full_id, path)
     sp.tool = tool
     sp.entrypoint = data.get("entrypoint") or tool
@@ -597,9 +606,130 @@ def generic_resume(session):
     return None
 
 
+# ---- Antigravity (CLI & IDE) --------------------------------------------------------------------------------
+
+_AGY_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AGY_META_BLOCKS = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONVERSATION_SUMMARY)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONVERSATION_SUMMARY)>",
+    re.S,
+)
+
+
+def _agy_unquote(val):
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, str):
+                    return parsed
+            except ValueError:
+                pass
+        return s
+    return val
+
+
+def _agy_clean_user(text):
+    if not text:
+        return ""
+    m = _AGY_USER_REQ.search(text)
+    if m:
+        return clean_prompt(m.group(1))
+    return clean_prompt(_AGY_META_BLOCKS.sub("", text))
+
+
+def _agy_project_dir(file_path, known_cwds=()):
+    """Infer a project working directory from a touched file path (ignoring .gemini internal dirs)."""
+    if not file_path:
+        return None
+    norm = file_path.replace("\\", "/")
+    if "/.gemini/" in norm or norm.startswith(("/tmp/", "/private/tmp/")):
+        return None
+    for kc in sorted((c.replace("\\", "/").rstrip("/") for c in known_cwds if c), key=len, reverse=True):
+        if norm == kc or norm.startswith(kc + "/"):
+            return kc
+    m = re.match(r"^((?:/(?:home|Users)|[A-Za-z]:/Users)/[^/]+/[^/]+/[^/]+)(?:/|$)", norm)
+    if m:
+        return m.group(1)
+    parent = os.path.dirname(norm)
+    return parent or None
+
+
+def antigravity_items(root):
+    out = {}
+    patterns = (
+        os.path.join(root, "*", ".system_generated", "logs", "transcript.jsonl"),
+        os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
+    )
+    for pat in patterns:
+        for path in glob.glob(pat):
+            # .../<conv-id>/.system_generated/logs/transcript.jsonl
+            conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+            if conv_id:
+                out.setdefault(conv_id, (_stat(path), path))
+    return out
+
+
+def antigravity_parse(sid, path, known_cwds=(), **_):
+    sp = _parse("antigravity", sid, path)
+    sp.entrypoint = "antigravity"
+    cur = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            ts = iso(r.get("created_at") or r.get("timestamp") or r.get("ts"))
+            if ts:
+                sp.started, sp.ended = sp.started or ts, ts
+            stype = r.get("type")
+            if stype == "USER_INPUT" and r.get("source") in (None, "USER_EXPLICIT"):
+                prompt = _agy_clean_user(r.get("content") or "")
+                if prompt:
+                    cur = new_turn(sp, ts or dt.datetime.now(dt.UTC).isoformat(),
+                                   f"antigravity-{sid}-{r.get('step_index', n)}", prompt)
+            elif stype == "PLANNER_RESPONSE":
+                _reply(cur, sp, r.get("content") or "", ts)
+                if r.get("model"):
+                    sp.models[r["model"]] += 1
+                inp_t, out_t, cache_t = int(r.get("input_tokens") or 0), int(r.get("output_tokens") or 0), int(r.get("cache_read_tokens") or 0)
+                if inp_t or out_t or cache_t:
+                    msg_id = f"agy-{sid}-{r.get('step_index', n)}"
+                    sp.usage[msg_id] = (cur["idx"] if cur is not None else None, inp_t, out_t, 0, cache_t)
+                for tc in r.get("tool_calls") or []:
+                    name = (tc.get("name") or "").lower()
+                    args = tc.get("args") or tc.get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    fp = _agy_unquote(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "")
+                    if fp:
+                        proj_dir = _agy_project_dir(fp, known_cwds=known_cwds)
+                        if proj_dir:
+                            sp.cwds[proj_dir] += 1
+                    if name in ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"):
+                        if fp and "/.gemini/" not in fp.replace("\\", "/"):
+                            _write(cur, sp, fp, ts)
+                    elif name in ("run_command", "bash", "shell", "exec"):
+                        cmd = _agy_unquote(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+                        _command(cur, sp, cmd, ts)
+    _title(sp)
+    return sp
+
+
+def antigravity_resume(session):
+    sid = session["id"].removeprefix("antigravity-")
+    return f"agy resume {sid}"
+
+
 ADAPTERS = {
     "codex": (codex_items, codex_parse, codex_resume),
     "gemini": (gemini_items, gemini_parse, gemini_resume),
+    "antigravity": (antigravity_items, antigravity_parse, antigravity_resume),
     "cline": (cline_items, cline_parse, cline_resume),
     "hermes": (hermes_items, hermes_parse, hermes_resume),
     "opencode": (opencode_items, opencode_parse, opencode_resume),

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Zero-dependency CLI helper for the kifu-sync Agent Skill.
 
-Collects local sessions from Gemini CLI, DSH, Claude Code, Codex, or generic JSON files,
+Incrementally collects local sessions across all 8 supported coding agents:
+  claude, codex, gemini, antigravity (CLI & IDE), dsh, cline, hermes, opencode
 pushes them to a Kifu server for redaction & vectorization, pulls pending digests for
 Agent-driven distillation, and submits distilled threads/notes/consolidations back.
 
@@ -12,12 +13,14 @@ Environment variables:
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime as dt
 import glob
 import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import urllib.error
@@ -27,12 +30,45 @@ from pathlib import Path
 
 DEFAULT_STATE = os.path.expanduser("~/.local/share/kifu-sync/state.json")
 
-DEFAULT_TOOL_PATHS = {
-    "gemini": "~/.gemini/tmp",
-    "dsh": "~/.dsh/sessions",
-    "claude": "~/.claude/projects",
-    "codex": "~/.codex/sessions",
-}
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_AGY_USER_REQ = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+_AGY_META_BLOCKS = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONVERSATION_SUMMARY)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|CONVERSATION_SUMMARY)>",
+    re.S,
+)
+_HERMES_AUTOMATED = {"cron", "kanban", "subagent"}
+_HERMES_INJECTED = (
+    "[IMPORTANT: You are running as a schedul", "[CONTEXT COMPACTION", "[IMPORTANT: Background process",
+    "[System note:", "You've reached the maximum number of too", "[Your active task list was preserved",
+    "### Task:\nSuggest 3-5 relevant follow-up",
+)
+
+
+def _default_tool_paths() -> dict[str, list[str]]:
+    appdata = os.environ.get("APPDATA", "")
+    cline_paths = [
+        "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev",
+        "~/.config/Code - Insiders/User/globalStorage/saoudrizwan.claude-dev",
+        "~/.config/Cursor/User/globalStorage/saoudrizwan.claude-dev",
+        "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev",
+        "~/Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev",
+    ]
+    if appdata:
+        cline_paths += [
+            os.path.join(appdata, "Code", "User", "globalStorage", "saoudrizwan.claude-dev"),
+            os.path.join(appdata, "Cursor", "User", "globalStorage", "saoudrizwan.claude-dev"),
+        ]
+    return {
+        "claude": ["~/.claude/projects"],
+        "codex": ["~/.codex/sessions"],
+        "gemini": ["~/.gemini/tmp"],
+        "antigravity": ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"],
+        "dsh": ["~/.dsh/sessions"],
+        "cline": cline_paths,
+        "hermes": ["~/.hermes/state.db"],
+        "opencode": ["~/.local/share/opencode/opencode.db"],
+    }
 
 
 def _env_url(arg: str | None) -> str:
@@ -46,6 +82,21 @@ def _env_key(arg: str | None) -> str:
         if val and val.strip():
             return val.strip()
     return ""
+
+
+def _host_slug(host: str) -> str:
+    return re.sub(r"[^a-z0-9_-]+", "-", (host or "agent").lower()).strip("-") or "agent"
+
+
+def _scoped_id(raw_id: str, host: str) -> str:
+    """Keep globally unique UUIDs bare; namespace short/sequential IDs with host to prevent multi-device collisions."""
+    sid = str(raw_id).strip()
+    if _UUID_RE.match(sid):
+        return sid
+    slug = _host_slug(host)
+    if sid.lower().startswith(slug + "-"):
+        return sid
+    return f"{slug}-{sid}"
 
 
 def _iso(value) -> str | None:
@@ -74,6 +125,20 @@ def _text_of(content) -> str:
     if isinstance(content, dict) and content.get("text"):
         return str(content["text"])
     return ""
+
+
+def _unquote(val):
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, str):
+                    return parsed
+            except ValueError:
+                pass
+        return s
+    return val
 
 
 def _http(base_url: str, api_key: str, method: str, path: str, body=None, timeout: int = 120):
@@ -110,26 +175,39 @@ def _save_state(path: str, state: dict) -> None:
         json.dump(state, fh, indent=2, ensure_ascii=False)
 
 
-# ---- Lightweight local collectors (stdlib only) -------------------------------------------------------------
+def _file_sig(path: str) -> tuple[list, float]:
+    st = os.stat(path)
+    return [st.st_size, round(st.st_mtime, 2)], st.st_mtime
 
-def _collect_gemini(root: str, host: str) -> list[tuple[str, dict]]:
+
+def _ro_sqlite(path: str):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+# ---- Collectors: each returns [(state_key, sig, mtime_epoch, session_dict)] --------------------------------
+
+def _collect_gemini(root: str, host: str) -> list[tuple[str, list, float, dict]]:
     out = []
     for path in glob.glob(os.path.join(root, "*", "chats", "session-*.json")):
         try:
+            sig, mtime = _file_sig(path)
             data = json.load(open(path, encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             continue
-        sid = data.get("sessionId") or Path(path).stem
-        turns = []
-        cur = None
-        cwd = None
+        sid = _scoped_id(data.get("sessionId") or Path(path).stem, host)
+        turns, cur, cwd = [], None, None
         for m in data.get("messages", []):
             ts = _iso(m.get("timestamp") or m.get("ts"))
             mtype = m.get("type") or m.get("role")
             text = _text_of(m.get("content") if m.get("content") is not None else m.get("parts"))
             if mtype == "user":
                 if not cwd:
-                    found = re.search(r"Current File Path:\s*(?:```\w*\s*)?(/(?:home|Users)/[^/\s]+/[^/\s]+/[^/\s]+)/", text)
+                    found = re.search(
+                        r"Current File Path:\s*(?:```\w*\s*)?((?:/(?:home|Users)|[A-Za-z]:[/\\]Users)[/\\][^/\s\\]+[/\\][^/\s\\]+[/\\][^/\s\\]+)",
+                        text,
+                    )
                     if found:
                         cwd = found.group(1)
                 prompt = text.split("\nCurrent File Path:", 1)[0].strip()
@@ -158,14 +236,97 @@ def _collect_gemini(root: str, host: str) -> list[tuple[str, dict]]:
                         if cmd:
                             cur["commands"].append(cmd)
         if turns:
-            out.append((path, {"id": sid, "tool": "gemini", "host": host, "cwd": cwd, "turns": turns}))
+            out.append((path, sig, mtime, {"id": sid, "tool": "gemini", "host": host, "cwd": cwd, "turns": turns}))
     return out
 
 
-def _collect_dsh(root: str, host: str) -> list[tuple[str, dict]]:
+def _agy_project_dir(file_path: str) -> str | None:
+    if not file_path:
+        return None
+    norm = file_path.replace("\\", "/")
+    if "/.gemini/" in norm or norm.startswith(("/tmp/", "/private/tmp/")):
+        return None
+    m = re.match(r"^((?:/(?:home|Users)|[A-Za-z]:/Users)/[^/]+/[^/]+/[^/]+)(?:/|$)", norm)
+    if m:
+        return m.group(1)
+    return os.path.dirname(norm) or None
+
+
+def _collect_antigravity(root: str, host: str) -> list[tuple[str, list, float, dict]]:
+    out = []
+    patterns = (
+        os.path.join(root, "*", ".system_generated", "logs", "transcript.jsonl"),
+        os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
+    )
+    seen = set()
+    for pat in patterns:
+        for path in glob.glob(pat):
+            conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+            if not conv_id or conv_id in seen:
+                continue
+            seen.add(conv_id)
+            try:
+                sig, mtime = _file_sig(path)
+            except OSError:
+                continue
+            turns, cur, cwds = [], None, collections.Counter()
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    ts = _iso(r.get("created_at") or r.get("timestamp") or r.get("ts"))
+                    stype = r.get("type")
+                    if stype == "USER_INPUT" and r.get("source") in (None, "USER_EXPLICIT"):
+                        raw_text = r.get("content") or ""
+                        m = _AGY_USER_REQ.search(raw_text)
+                        prompt = (m.group(1) if m else _AGY_META_BLOCKS.sub("", raw_text)).strip()
+                        if prompt:
+                            cur = {"ts": ts, "ended": ts, "prompt": prompt, "reply": "", "files": [], "commands": []}
+                            turns.append(cur)
+                    elif stype == "PLANNER_RESPONSE" and cur is not None:
+                        reply = (r.get("content") or "").strip()
+                        if reply:
+                            cur["reply"] = (cur["reply"] + "\n\n" + reply).strip()[-2400:]
+                        if ts:
+                            cur["ended"] = ts
+                        for tc in r.get("tool_calls") or []:
+                            name = (tc.get("name") or "").lower()
+                            args = tc.get("args") or tc.get("arguments") or {}
+                            if isinstance(args, str):
+                                try:
+                                    args = json.loads(args)
+                                except ValueError:
+                                    args = {}
+                            fp = _unquote(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "")
+                            if fp:
+                                pdir = _agy_project_dir(fp)
+                                if pdir:
+                                    cwds[pdir] += 1
+                            if name in ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"):
+                                if fp and "/.gemini/" not in fp.replace("\\", "/"):
+                                    cur["files"].append(fp)
+                            elif name in ("run_command", "bash", "shell", "exec"):
+                                cmd = _unquote(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+                                if cmd:
+                                    cur["commands"].append(cmd)
+            if turns:
+                cwd = cwds.most_common(1)[0][0] if cwds else None
+                out.append((path, sig, mtime, {
+                    "id": _scoped_id(conv_id, host), "tool": "antigravity", "host": host, "cwd": cwd, "turns": turns,
+                }))
+    return out
+
+
+def _collect_dsh(root: str, host: str) -> list[tuple[str, list, float, dict]]:
     out = []
     for pattern in ("*.jsonl", "*.json"):
         for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
+            try:
+                sig, mtime = _file_sig(path)
+            except OSError:
+                continue
             sid = Path(path).stem
             if path.endswith(".json"):
                 try:
@@ -173,9 +334,10 @@ def _collect_dsh(root: str, host: str) -> list[tuple[str, dict]]:
                 except (OSError, ValueError):
                     continue
                 if isinstance(data, dict):
-                    item = {**data, "id": data.get("id") or data.get("session_id") or sid,
+                    raw_id = data.get("id") or data.get("session_id") or sid
+                    item = {**data, "id": _scoped_id(raw_id, host),
                             "tool": data.get("tool") or "dsh", "host": data.get("host") or host}
-                    out.append((path, item))
+                    out.append((path, sig, mtime, item))
                 continue
             turns, cur, cwd, title = [], None, None, None
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -200,14 +362,20 @@ def _collect_dsh(root: str, host: str) -> list[tuple[str, dict]]:
                         if ts:
                             cur["ended"] = ts
             if turns:
-                out.append((path, {"id": sid, "tool": "dsh", "host": host, "cwd": cwd, "title": title, "turns": turns}))
+                out.append((path, sig, mtime, {
+                    "id": _scoped_id(sid, host), "tool": "dsh", "host": host, "cwd": cwd, "title": title, "turns": turns,
+                }))
     return out
 
 
-def _collect_claude(root: str, host: str) -> list[tuple[str, dict]]:
+def _collect_claude(root: str, host: str) -> list[tuple[str, list, float, dict]]:
     out = []
     for path in glob.glob(os.path.join(root, "*", "*.jsonl")):
-        sid = Path(path).stem
+        try:
+            sig, mtime = _file_sig(path)
+        except OSError:
+            continue
+        sid = _scoped_id(Path(path).stem, host)
         turns, cur, cwd, title = [], None, None, None
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -250,7 +418,7 @@ def _collect_claude(root: str, host: str) -> list[tuple[str, dict]]:
                             elif blk.get("name") == "Bash" and inp.get("command"):
                                 cur["commands"].append(inp["command"])
         if turns:
-            out.append((path, {"id": sid, "tool": "claude", "host": host, "cwd": cwd, "title": title, "turns": turns}))
+            out.append((path, sig, mtime, {"id": sid, "tool": "claude", "host": host, "cwd": cwd, "title": title, "turns": turns}))
     return out
 
 
@@ -265,7 +433,7 @@ def _codex_lines(path: str):
             yield from fh
 
 
-def _collect_codex(root: str, host: str) -> list[tuple[str, dict]]:
+def _collect_codex(root: str, host: str) -> list[tuple[str, list, float, dict]]:
     seen = {}
     for suffix in (".jsonl", ".jsonl.zst", ".jsonl.zstd"):
         for path in glob.glob(os.path.join(root, "**", "rollout-*" + suffix), recursive=True):
@@ -274,6 +442,10 @@ def _collect_codex(root: str, host: str) -> list[tuple[str, dict]]:
                 seen.setdefault(m.group(1), path)
     out = []
     for sid, path in seen.items():
+        try:
+            sig, mtime = _file_sig(path)
+        except OSError:
+            continue
         turns, cur, cwd, automated = [], None, None, False
         for line in _codex_lines(path):
             try:
@@ -308,15 +480,184 @@ def _collect_codex(root: str, host: str) -> list[tuple[str, dict]]:
                 if ts:
                     cur["ended"] = ts
         if turns and not automated:
-            out.append((path, {"id": sid, "tool": "codex", "host": host, "cwd": cwd, "turns": turns}))
+            out.append((path, sig, mtime, {"id": sid, "tool": "codex", "host": host, "cwd": cwd, "turns": turns}))
+    return out
+
+
+def _collect_cline(root: str, host: str) -> list[tuple[str, list, float, dict]]:
+    history_path = os.path.join(root, "state", "taskHistory.json")
+    try:
+        history = {str(t.get("id")): t for t in json.load(open(history_path, encoding="utf-8", errors="replace"))}
+    except (OSError, ValueError):
+        history = {}
+    out = []
+    for path in glob.glob(os.path.join(root, "tasks", "*", "ui_messages.json")):
+        try:
+            sig, mtime = _file_sig(path)
+            msgs = json.load(open(path, encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        tid = os.path.basename(os.path.dirname(path))
+        cwd = (history.get(tid) or {}).get("cwdOnTaskInitialization")
+        turns, cur = [], None
+        for m in msgs:
+            ts = _iso(m.get("ts"))
+            say = m.get("say")
+            if m.get("type") == "say" and say in ("task", "user_feedback"):
+                prompt = (m.get("text") or "").strip()
+                if prompt:
+                    cur = {"ts": ts, "ended": ts, "prompt": prompt, "reply": "", "files": [], "commands": []}
+                    turns.append(cur)
+            elif say == "text" and cur is not None:
+                txt = (m.get("text") or "").strip()
+                if txt:
+                    cur["reply"] = (cur["reply"] + "\n\n" + txt).strip()[-2400:]
+                if ts:
+                    cur["ended"] = ts
+            elif say == "command" and cur is not None and m.get("text"):
+                cur["commands"].append(m["text"])
+            elif say == "tool" and cur is not None:
+                try:
+                    tool = json.loads(m.get("text") or "{}")
+                except ValueError:
+                    continue
+                if tool.get("tool") in ("newFileCreated", "editedExistingFile") and tool.get("path"):
+                    cur["files"].append(tool["path"])
+        if turns:
+            out.append((path, sig, mtime, {"id": _scoped_id(tid, host), "tool": "cline", "host": host, "cwd": cwd, "turns": turns}))
+    return out
+
+
+def _collect_hermes(db_path: str, host: str) -> list[tuple[str, list, float, dict]]:
+    if not os.path.isfile(db_path):
+        return []
+    out = []
+    try:
+        con = _ro_sqlite(db_path)
+    except sqlite3.Error:
+        return []
+    try:
+        msg_cols = {r[1] for r in con.execute("PRAGMA table_info(messages)")}
+        has_display = "display_kind" in msg_cols
+        sess_cols = {r[1] for r in con.execute("PRAGMA table_info(sessions)")}
+        rows = con.execute("""SELECT s.id, COUNT(m.id) n, MAX(m.timestamp) last FROM sessions s
+                              LEFT JOIN messages m ON m.session_id=s.id GROUP BY s.id""").fetchall()
+        for row in rows:
+            sid = row["id"]
+            s = con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+            if not s or (s["source"] in _HERMES_AUTOMATED):
+                continue
+            cwd = s["cwd"] if "cwd" in sess_cols else None
+            title = s["title"] if "title" in sess_cols else None
+            turns, cur = [], None
+            for m in con.execute("SELECT * FROM messages WHERE session_id=? ORDER BY timestamp, id", (sid,)):
+                ts = _iso(m["timestamp"])
+                if m["role"] == "user":
+                    if has_display and m["display_kind"]:
+                        continue
+                    text = m["content"] or ""
+                    if text.lstrip().startswith(_HERMES_INJECTED):
+                        continue
+                    prompt = text.strip()
+                    if prompt:
+                        cur = {"ts": ts, "ended": ts, "prompt": prompt, "reply": "", "files": [], "commands": []}
+                        turns.append(cur)
+                elif m["role"] == "assistant" and cur is not None:
+                    reply = (m["content"] or "").strip()
+                    if reply:
+                        cur["reply"] = (cur["reply"] + "\n\n" + reply).strip()[-2400:]
+                    if ts:
+                        cur["ended"] = ts
+                    try:
+                        calls = json.loads(m["tool_calls"] or "[]")
+                    except ValueError:
+                        calls = []
+                    for call in calls:
+                        fn = call.get("function") or {}
+                        try:
+                            args = json.loads(fn.get("arguments") or "{}")
+                        except ValueError:
+                            args = {}
+                        if fn.get("name") in ("write_file", "patch"):
+                            fp = args.get("path") or args.get("file_path")
+                            if fp:
+                                cur["files"].append(fp)
+                        elif fn.get("name") == "terminal" and args.get("command"):
+                            cur["commands"].append(args["command"])
+            if turns:
+                last_ts = float(row["last"] or 0)
+                mtime = last_ts / 1000 if last_ts > 1e11 else last_ts
+                out.append((f"{db_path}#{sid}", [int(row["n"]), round(last_ts, 2)], mtime, {
+                    "id": _scoped_id(sid, host), "tool": "hermes", "host": host, "cwd": cwd, "title": title, "turns": turns,
+                }))
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+    return out
+
+
+def _collect_opencode(db_path: str, host: str) -> list[tuple[str, list, float, dict]]:
+    if not os.path.isfile(db_path):
+        return []
+    out = []
+    try:
+        con = _ro_sqlite(db_path)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = con.execute("""SELECT s.id, COUNT(m.id) n, MAX(m.time_created) last FROM session s
+                              LEFT JOIN message m ON m.session_id=s.id GROUP BY s.id""").fetchall()
+        for row in rows:
+            sid = row["id"]
+            s = con.execute("SELECT * FROM session WHERE id=?", (sid,)).fetchone()
+            if not s or s["parent_id"]:
+                continue
+            turns, cur = [], None
+            for m in con.execute("SELECT * FROM message WHERE session_id=? ORDER BY time_created, id", (sid,)):
+                data = json.loads(m["data"] or "{}")
+                ts = _iso(m["time_created"])
+                parts = [json.loads(p["data"] or "{}") for p in
+                         con.execute("SELECT data FROM part WHERE message_id=? ORDER BY rowid", (m["id"],))]
+                if data.get("role") == "user":
+                    prompt = "\n".join(p.get("text", "") for p in parts if p.get("type") == "text" and not p.get("synthetic")).strip()
+                    if prompt:
+                        cur = {"ts": ts, "ended": ts, "prompt": prompt, "reply": "", "files": [], "commands": []}
+                        turns.append(cur)
+                elif data.get("role") == "assistant" and cur is not None:
+                    for p in parts:
+                        if p.get("type") == "text" and p.get("text"):
+                            cur["reply"] = (cur["reply"] + "\n\n" + p["text"].strip()).strip()[-2400:]
+                            if ts:
+                                cur["ended"] = ts
+                        elif p.get("type") == "tool":
+                            args = (p.get("state") or {}).get("input") or {}
+                            if p.get("tool") == "bash" and args.get("command"):
+                                cur["commands"].append(args["command"])
+                            elif p.get("tool") in ("write", "edit") and args.get("filePath"):
+                                cur["files"].append(args["filePath"])
+            if turns:
+                last_ts = float(row["last"] or 0)
+                mtime = last_ts / 1000 if last_ts > 1e11 else last_ts
+                out.append((f"{db_path}#{sid}", [int(row["n"]), round(last_ts, 2)], mtime, {
+                    "id": _scoped_id(sid, host), "tool": "opencode", "host": host, "cwd": s["directory"], "title": s["title"], "turns": turns,
+                }))
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
     return out
 
 
 COLLECTORS = {
-    "gemini": _collect_gemini,
-    "dsh": _collect_dsh,
     "claude": _collect_claude,
     "codex": _collect_codex,
+    "gemini": _collect_gemini,
+    "antigravity": _collect_antigravity,
+    "dsh": _collect_dsh,
+    "cline": _collect_cline,
+    "hermes": _collect_hermes,
+    "opencode": _collect_opencode,
 }
 
 
@@ -336,34 +677,38 @@ def cmd_collect(args):
     url, key = _env_url(args.url), _env_key(args.key)
     host = args.host or socket.gethostname()
     state = {} if args.force else _load_state(args.state)
+    defaults = _default_tool_paths()
     tools = list(COLLECTORS) if args.tool == "all" else [args.tool]
     cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=args.since_days)).timestamp() if args.since_days else 0
 
     candidates = []
+    seen_keys = set()
     for tool in tools:
-        root = os.path.expanduser(args.path if (args.path and args.tool != "all") else DEFAULT_TOOL_PATHS[tool])
-        if not os.path.exists(root):
-            continue
-        for path, session in COLLECTORS[tool](root, host):
-            try:
-                st = os.stat(path)
-            except OSError:
+        roots = [args.path] if (args.path and args.tool != "all") else defaults[tool]
+        for raw_root in roots:
+            root = os.path.expanduser(raw_root)
+            if not os.path.exists(root):
                 continue
-            if cutoff and st.st_mtime < cutoff:
-                continue
-            sig = [st.st_size, round(st.st_mtime, 2)]
-            if state.get(path) == sig:
-                continue
-            candidates.append((path, sig, session))
+            for state_key, sig, mtime, session in COLLECTORS[tool](root, host):
+                if state_key in seen_keys:
+                    continue
+                seen_keys.add(state_key)
+                if cutoff and mtime and mtime < cutoff:
+                    continue
+                if state.get(state_key) == sig:
+                    continue
+                candidates.append((state_key, sig, session))
 
     if not candidates:
         print(json.dumps({"collected": 0, "message": "No new or changed sessions found"}, ensure_ascii=False))
         return
 
     if args.dry_run:
+        by_tool = collections.Counter(s["tool"] for _, _, s in candidates)
         print(json.dumps({
             "dry_run": True,
             "would_push": len(candidates),
+            "by_tool": dict(by_tool),
             "sessions": [{"tool": s["tool"], "id": s["id"], "turns": len(s.get("turns") or [])} for _, _, s in candidates],
         }, indent=2, ensure_ascii=False))
         return
@@ -377,8 +722,8 @@ def cmd_collect(args):
             "sessions": [s for _, _, s in chunk],
         })
         pushed.append(res)
-        for path, sig, _ in chunk:
-            state[path] = sig
+        for state_key, sig, _ in chunk:
+            state[state_key] = sig
         _save_state(args.state, state)
 
     print(json.dumps({"batches": len(pushed), "total_pushed": len(candidates), "results": pushed},
@@ -454,9 +799,9 @@ def main(argv=None):
 
     c = sub.add_parser("collect", help="Incrementally collect local agent sessions and push to Kifu")
     c.add_argument("--tool", choices=["all", *COLLECTORS], default="all")
-    c.add_argument("--path", help="Override default session directory for a single --tool")
+    c.add_argument("--path", help="Override default session directory/db for a single --tool")
     c.add_argument("--host", help="Machine label (default: hostname)")
-    c.add_argument("--since-days", type=int, default=0, help="Only collect files modified in the last N days")
+    c.add_argument("--since-days", type=int, default=0, help="Only collect items modified in the last N days")
     c.add_argument("--batch", type=int, default=10, help="Sessions per HTTP request")
     c.add_argument("--state", default=DEFAULT_STATE, help="Incremental sync state file")
     c.add_argument("--force", action="store_true", help="Ignore sync state and push all matched sessions")
@@ -475,7 +820,7 @@ def main(argv=None):
 
     pa = sub.add_parser("push-analysis", help="Push Agent-distilled threads and notes")
     pa.add_argument("file", help="JSON file path or '-' for stdin")
-    pa.add_argument("--analyzer", default="agent:skill", help="Analyzer tag, e.g. agent:gemini or agent:dsh")
+    pa.add_argument("--analyzer", default="agent:skill", help="Analyzer tag, e.g. agent:gemini, agent:antigravity or agent:dsh")
     pa.add_argument("--no-embed", action="store_true")
     pa.add_argument("--no-link", action="store_true")
 

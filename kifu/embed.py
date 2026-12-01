@@ -63,13 +63,26 @@ def move_text(prompts, reply_tail):
     return f"{prompts[:2000]}\n---\n{reply_tail[-900:]}"
 
 
-def build_moves(con):
+def build_moves(con, session_ids=None):
     con.executescript(SCHEMA)
-    con.execute("DELETE FROM moves")
-    sessions = [r["id"] for r in con.execute("SELECT id FROM sessions WHERE automated=0 ORDER BY started")]
+    if session_ids is None:
+        con.execute("DELETE FROM moves")
+        sessions = [r["id"] for r in con.execute("SELECT id FROM sessions WHERE automated=0 ORDER BY started")]
+        ev_rows = con.execute("SELECT session_id, turn_idx, kind FROM evidence "
+                              "WHERE turn_idx IS NOT NULL AND kind IN ('write','commit')")
+    else:
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return 0
+        placeholders = ",".join("?" * len(ids))
+        con.execute(f"DELETE FROM moves WHERE session_id IN ({placeholders})", ids)
+        sessions = [r["id"] for r in con.execute(
+            f"SELECT id FROM sessions WHERE automated=0 AND id IN ({placeholders}) ORDER BY started", ids)]
+        ev_rows = con.execute(
+            f"SELECT session_id, turn_idx, kind FROM evidence "
+            f"WHERE turn_idx IS NOT NULL AND kind IN ('write','commit') AND session_id IN ({placeholders})", ids)
     evidence = {}
-    for e in con.execute("SELECT session_id, turn_idx, kind FROM evidence "
-                         "WHERE turn_idx IS NOT NULL AND kind IN ('write','commit')"):
+    for e in ev_rows:
         evidence.setdefault((e["session_id"], e["turn_idx"]), []).append(e["kind"])
     n = 0
     for sid in sessions:

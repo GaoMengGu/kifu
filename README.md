@@ -4,7 +4,7 @@
 
 > 本项目基于上游开源项目 **[gweber/kifu](https://github.com/gweber/kifu)**（`v0.4.1`）进行深度中文重构与架构扩展。非常感谢原作者 **Taro ([gweber](https://github.com/gweber))** 提出将围棋「**棋谱（Kifu）**」与「**余味 / 潜力（Aji）**」概念引入 AI 编程会话复盘的绝佳创意与扎实基础。
 
-Kifu 能够汇聚来自 **Claude Code、Codex CLI、Gemini CLI、DSH、Cline、Hermes Agent、OpenCode** 以及任意自定义 Agent 的历史会话，自动脱敏、向量化并提炼其中尚未完成的想法——那些深夜提出的设计、答应要做却中途切走的事项、只完成了一半的清单——并跨会话、跨工具持续追踪，直到它们交付、放弃或沉寂，同时直观呈现你的工作节奏与使用习惯。
+Kifu 能够汇聚来自 **Claude Code、Codex CLI、Gemini CLI、Antigravity（反重力 CLI / IDE）、DSH、Cline、Hermes Agent、OpenCode** 以及任意自定义 Agent 的历史会话，自动脱敏、向量化并提炼其中尚未完成的想法——那些深夜提出的设计、答应要做却中途切走的事项、只完成了一半的清单——并跨会话、跨工具持续追踪，直到它们交付、放弃或沉寂，同时直观呈现你的工作节奏与使用习惯。
 
 ![待继续的想法（Aji）](docs/aji.png)
 
@@ -29,7 +29,7 @@ Kifu 能够汇聚来自 **Claude Code、Codex CLI、Gemini CLI、DSH、Cline、H
 4. **多 Agent 原生接入与通用 Skill（不强依赖大模型 API）**
    - 新增完整的 HTTP 接入与自主提炼管线（`/api/ingest/*`）及零依赖通用 Agent Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)**。
    - 不仅支持服务端大模型 API 分析，更支持 **Gemini CLI、DSH、Claude Code、Codex、Antigravity** 等 Agent **自身作为采集器与提炼引擎**：自动收集本机或当前对话提交向量化、拉取待提炼摘要、由 Agent 亲自提炼想法/未完成项/决策/承诺并回传，免服务端大模型 API 费用即可自动聚类并汇总展示到网页端。
-   - 增强 Codex `.jsonl.zst` / `.jsonl.zstd` 及新版事件解析、Gemini CLI 解析，新增 `dsh`（JSON/JSONL）与 `generic` 适配器，以及 `kifu link --no-llm` 免模型聚类模式。
+   - 新增 **Antigravity（反重力 CLI / IDE）** 与 `dsh`（JSON/JSONL）、`generic` 原生适配器，增强 Codex `.jsonl.zst` / `.jsonl.zstd` 及新版事件、Gemini CLI 解析，支持 `kifu link --no-llm` 免模型聚类，并完成多设备去重（Claude UUID 对齐、非 UUID 主机防撞、Windows 路径兼容、并发增量 `moves` 更新）。
 
 ---
 
@@ -124,8 +124,9 @@ export KIFU_API_KEY="你的 KIFU_AUTH_KEY 或 KIFU_INGEST_KEY"
 # 1. 检查连通性与待提炼数量
 python3 skills/kifu-sync/scripts/kifu_push.py status
 
-# 2. 增量采集本机多款 Agent 会话，自动脱敏并提交至 Kifu 向量化
+# 2. 增量采集本机全部 8 款 Agent 会话（claude / codex / gemini / antigravity / dsh / cline / hermes / opencode）并提交向量化
 python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
+python3 skills/kifu-sync/scripts/kifu_push.py collect --tool antigravity
 python3 skills/kifu-sync/scripts/kifu_push.py collect --tool gemini
 python3 skills/kifu-sync/scripts/kifu_push.py collect --tool dsh --path ~/.dsh/sessions
 

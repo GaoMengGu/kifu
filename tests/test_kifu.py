@@ -461,6 +461,30 @@ def test_embeddings_probe_endpoint(client):
     assert res.json()["ok"] is True and res.json()["dimensions"] > 0
 
 
+def test_multidevice_claude_uuid_dedup_and_windows_project_paths(client, store):
+    _, con = store
+    assert extract.project_name(r"C:\Users\Ada\code\tidepool\web", roots=["~/code"]) == "tidepool/web"
+    assert extract.project_name(r"C:\Users\Ada", roots=["~/code"]) == "~"
+
+    existing_sid = one(con, "SELECT id FROM sessions WHERE automated=0 AND COALESCE(tool, 'claude')='claude' LIMIT 1")
+    before_count = one(con, "SELECT COUNT(*) FROM sessions")
+    # Pushing the same Claude UUID via Skill ingest must update/deduplicate instead of creating `claude-<uuid>`.
+    res = client.post("/api/ingest/sessions", json={
+        "tool": "claude",
+        "host": "laptop",
+        "sessions": [{
+            "id": existing_sid,
+            "cwd": r"C:\Users\Ada\code\tidepool",
+            "title": "Updated via skill",
+            "turns": [{"ts": "2026-03-12T08:00:00Z", "prompt": "check dedup", "reply": "ok"}],
+        }],
+    })
+    assert res.status_code == 200
+    assert res.json()["session_ids"] == [existing_sid]
+    assert one(con, "SELECT COUNT(*) FROM sessions") == before_count
+    assert one(con, "SELECT project FROM sessions WHERE id=?", existing_sid) == "tidepool"
+
+
 def test_missing_analysis_key_does_not_start_paid_jobs(client, store, monkeypatch):
     cfg, _ = store
     cfg.backend, cfg.openai_api_key_env = "openai", "KIFU_TEST_ANALYSIS_KEY"

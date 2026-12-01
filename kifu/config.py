@@ -67,6 +67,7 @@ DEFAULT_PATHS = {
     "claude": "~/.claude/projects",
     "codex": "~/.codex/sessions",
     "gemini": "~/.gemini/tmp",
+    "antigravity": "~/.gemini/antigravity-cli/brain",
     "cline": "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev",
     "hermes": "~/.hermes/state.db",
     "opencode": "~/.local/share/opencode/opencode.db",
