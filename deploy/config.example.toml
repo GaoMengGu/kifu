@@ -1,0 +1,51 @@
+# 复制本文件为 deploy/config.toml 后按需修改（deploy/config.toml 已被 .gitignore 忽略）
+
+user = "YourName"
+language = "简体中文"
+timezone = "Asia/Shanghai"
+data_dir = "/data"
+project_roots = ["~/projects", "~/code"]
+confirmations = ["继续", "好的", "可以", "都做", "执行", "开始"]
+writing_note = "主要使用简体中文；保留本人原话，不把助手的建议当作本人已确认的待办"
+
+# 可选：挂载本机日志目录进行归档扫描（如完全使用 Agent Skill 远程推送，可省略 [[sources]]）
+# [[sources]]
+# host = "local"
+# kind = "claude"
+# path = "/sources/claude"
+#
+# [[sources]]
+# host = "local"
+# kind = "codex"
+# path = "/sources/codex"
+#
+# [[sources]]
+# host = "local"
+# kind = "gemini"
+# path = "/sources/gemini"
+#
+# [[sources]]
+# host = "local"
+# kind = "dsh"
+# path = "/sources/dsh"
+
+# 向量模型由用户自行部署（支持任意兼容 OpenAI /v1/embeddings 的服务，如自建 Ollama、vLLM、OneAPI、SiliconFlow、OpenAI 等）
+# 也可直接通过环境变量 KIFU_EMBED_URL / KIFU_EMBED_MODEL / KIFU_EMBED_API_KEY 覆盖
+[embeddings]
+url = "http://your-embedding-host:11434/v1/embeddings"
+model = "bge-m3"
+api_key_env = "KIFU_EMBED_API_KEY"
+
+# 服务端分析模型配置：
+# - 若配置了大模型 API，保持 backend = "openai"
+# - 若完全由 Gemini / DSH / Claude Code 等 Agent Skill 自主提炼并提交，可设为 backend = "agent"
+[analysis]
+backend = "openai"
+workers = 1
+openai_api_key_env = "KIFU_OPENAI_API_KEY"
+
+[server]
+host = "0.0.0.0"
+port = 8765
+# 如需从局域网、Tailscale 或反向代理域名访问，将对应 IP / 域名加入此处：
+allowed_hosts = []

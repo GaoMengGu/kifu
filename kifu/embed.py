@@ -7,6 +7,7 @@ follow-up when no analyzed thread covers a turn.
 """
 import hashlib
 import re
+import time
 
 import httpx
 import numpy as np
@@ -114,25 +115,61 @@ embedder = None
 
 
 def embed_texts(texts, batch=32):
-    """Vectors from any OpenAI-compatible /v1/embeddings endpoint (vLLM, Ollama, LiteLLM, OpenAI)."""
+    """Vectors from any user-deployed OpenAI-compatible /v1/embeddings endpoint (Ollama, vLLM, Magpie, LiteLLM, OpenAI)."""
+    if not texts:
+        return np.zeros((0, 0), dtype=np.float32)
     cfg = config.get()
     if embedder is None and cfg.demo:
         from . import demo  # the demo store embeds with its hashing function, in whichever process opens it
         demo.install()
     if embedder is not None:
         return np.asarray(embedder(texts), dtype=np.float32)
+    if not cfg.embed_configured():
+        raise RuntimeError(
+            "未配置外部向量化服务：请在 config.toml 的 [embeddings] 段或环境变量 "
+            "KIFU_EMBED_URL / KIFU_EMBED_MODEL / KIFU_EMBED_API_KEY 中设置自行部署的向量接口。"
+        )
     out = []
-    headers = {"Authorization": f"Bearer {cfg.embed_api_key}"} if cfg.embed_api_key else {}
+    api_key = cfg.embed_api_key_value()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     with httpx.Client(timeout=120, headers=headers) as client:
         for i in range(0, len(texts), batch):
-            try:
-                r = client.post(cfg.embed_url, json={"model": cfg.embed_model, "input": texts[i:i + batch]})
-                r.raise_for_status()
-            except httpx.HTTPError as exc:
-                raise RuntimeError(f"embeddings endpoint {cfg.embed_url} failed ({exc}); set [embeddings] url "
-                                   f"and model in {config.default_path()}") from exc
-            out.extend(d["embedding"] for d in sorted(r.json()["data"], key=lambda d: d["index"]))
+            chunk = texts[i:i + batch]
+            last_exc = None
+            for attempt in range(2):
+                try:
+                    r = client.post(cfg.embed_url, json={"model": cfg.embed_model, "input": chunk})
+                    if attempt == 0 and r.status_code in {429, 500, 502, 503, 504}:
+                        time.sleep(2)
+                        continue
+                    r.raise_for_status()
+                    data = r.json().get("data")
+                    if not isinstance(data, list) or len(data) != len(chunk):
+                        raise ValueError("embeddings response missing data items")
+                    out.extend(d["embedding"] for d in sorted(data, key=lambda d: d["index"]))
+                    last_exc = None
+                    break
+                except (httpx.HTTPError, ValueError, KeyError) as exc:
+                    last_exc = exc
+                    if attempt == 0 and isinstance(exc, httpx.TransportError):
+                        time.sleep(2)
+                        continue
+                    break
+            if last_exc is not None:
+                raise RuntimeError(
+                    f"外部向量化接口 {cfg.embed_url} (model={cfg.embed_model}) 调用失败：{last_exc}；"
+                    f"请检查自行部署的向量服务地址、模型名与密钥（{config.default_path()} 或 KIFU_EMBED_* 环境变量）。"
+                ) from last_exc
     return np.asarray(out, dtype=np.float32)
+
+
+def probe():
+    """Verify the configured user-deployed embeddings endpoint with a tiny test input."""
+    t0 = time.time()
+    vecs = embed_texts(["kifu embedding health check"])
+    dims = int(vecs.shape[1]) if vecs.ndim == 2 and vecs.shape[0] else 0
+    return {"ok": dims > 0, "dimensions": dims, "latency_ms": round((time.time() - t0) * 1000),
+            "model": config.get().embed_model}
 
 
 def embed_moves(con, log=print):
@@ -146,3 +183,4 @@ def embed_moves(con, log=print):
         con.executemany("INSERT OR REPLACE INTO vectors VALUES (?,?)",
                         [(r["text_hash"], v.tobytes()) for r, v in zip(chunk, vecs)])
         con.commit()
+    return len(missing)

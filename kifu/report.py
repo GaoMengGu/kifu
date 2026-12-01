@@ -9,6 +9,7 @@ from .extract import area_of, is_project
 from .link import thread_key
 
 TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "report.html")
+WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
 
 
 def collect(con, habits_data=None):
@@ -291,11 +292,32 @@ def _activity(check):
                                   "missing_files")}
 
 
+def render_html(data_json: str | None = None) -> str:
+    """Assemble the web UI HTML. Inlines kifu/web/ assets so static exports stay single-file."""
+    index_path = os.path.join(WEB_DIR, "index.html")
+    if os.path.isfile(index_path):
+        with open(index_path, encoding="utf-8") as fh:
+            html = fh.read()
+        css_path = os.path.join(WEB_DIR, "styles.css")
+        js_path = os.path.join(WEB_DIR, "app.js")
+        if os.path.isfile(css_path):
+            with open(css_path, encoding="utf-8") as fh:
+                html = html.replace("/*__KIFU_CSS__*/", fh.read())
+        if os.path.isfile(js_path):
+            with open(js_path, encoding="utf-8") as fh:
+                html = html.replace("/*__KIFU_JS__*/", fh.read())
+    else:
+        with open(TEMPLATE_PATH, encoding="utf-8") as fh:
+            html = fh.read()
+    if data_json is not None:
+        html = html.replace("/*__KIFU_DATA__*/null", data_json)
+    return html
+
+
 def render(con, out_path):
     data = json.dumps(collect(con), ensure_ascii=False).replace("</", "<\\/")
-    with open(TEMPLATE_PATH) as fh:
-        html = fh.read().replace("/*__KIFU_DATA__*/null", data)
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    with open(out_path, "w") as fh:
+    html = render_html(data)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(html)
     return out_path

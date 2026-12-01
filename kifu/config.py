@@ -70,6 +70,8 @@ DEFAULT_PATHS = {
     "cline": "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev",
     "hermes": "~/.hermes/state.db",
     "opencode": "~/.local/share/opencode/opencode.db",
+    "dsh": "~/.dsh/sessions",
+    "generic": "~/.local/share/kifu/inbox",
 }
 
 
@@ -89,6 +91,7 @@ class Source:
 @dataclass
 class Config:
     user: str = "the user"
+    language: str = "English"
     timezone: str = ""
     data_dir: str = _path("~/.local/share/kifu")
     project_roots: list[str] = field(default_factory=lambda: ["~/code", "~/src", "~/projects"])
@@ -104,7 +107,8 @@ class Config:
     sources: list[Source] = field(default_factory=list)
     embed_url: str = "http://localhost:11434/v1/embeddings"
     embed_model: str = "bge-m3"
-    embed_api_key: str = ""              # literal key for the embeddings endpoint (e.g. a LiteLLM virtual key)
+    embed_api_key: str = ""              # literal key for the embeddings endpoint (e.g. a LiteLLM / Magpie key)
+    embed_api_key_env: str = ""          # env var name holding the embeddings API key
     backend: str = "claude"
     model: str = "sonnet"
     effort: str = "medium"
@@ -135,6 +139,27 @@ class Config:
             return ZoneInfo(self.timezone)
         return None          # system local time
 
+    def embed_api_key_value(self) -> str:
+        if self.embed_api_key:
+            return self.embed_api_key
+        if self.embed_api_key_env:
+            return os.environ.get(self.embed_api_key_env, "")
+        return ""
+
+    def embed_configured(self) -> bool:
+        return bool(self.demo or (self.embed_url.strip() and self.embed_model.strip()))
+
+    def analysis_configured(self) -> bool:
+        if self.backend == "fixture":
+            return True
+        if self.backend in ("agent", "none"):
+            return False
+        if self.backend == "openai":
+            if self.openai_api_key_env and not os.environ.get(self.openai_api_key_env):
+                return False
+            return bool(self.openai_url.strip() and self.openai_model.strip())
+        return True
+
     def source_list(self) -> list[Source]:
         return self.sources or [Source(host=socket.gethostname(), path="~/.claude/projects")]
 
@@ -155,6 +180,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
     dv = raw.get("dejavu", {})
     cfg = Config(
         user=raw.get("user", Config.user),
+        language=raw.get("language", Config.language),
         timezone=raw.get("timezone", ""),
         data_dir=_path(raw.get("data_dir", Config.data_dir)),
         project_roots=list(raw["project_roots"]) if "project_roots" in raw else Config().project_roots,
@@ -174,6 +200,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
         embed_url=emb.get("url", Config.embed_url),
         embed_model=emb.get("model", Config.embed_model),
         embed_api_key=emb.get("api_key", Config.embed_api_key),
+        embed_api_key_env=emb.get("api_key_env", Config.embed_api_key_env),
         backend=ana.get("backend", Config.backend),
         model=ana.get("model", Config.model),
         effort=ana.get("effort", Config.effort),

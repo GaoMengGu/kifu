@@ -20,8 +20,9 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 
-from .extract import SessionParse, classify_bash, clean_prompt, new_turn, touch
+from .extract import SessionParse, _text_of, classify_bash, clean_prompt, new_turn, touch
 
 
 def iso(value):
@@ -91,17 +92,31 @@ _CODEX_REQUEST = "## My request for Codex:"
 
 def codex_items(root):
     out = {}
-    for path in glob.glob(os.path.join(root, "**", "rollout-*.jsonl"), recursive=True):
-        m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", path)
-        if m:
-            out[m.group(1)] = (_stat(path), path)
+    for suffix in (".jsonl", ".jsonl.zst", ".jsonl.zstd"):
+        for path in glob.glob(os.path.join(root, "**", "rollout-*" + suffix), recursive=True):
+            m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zstd?)?$", path)
+            if m:
+                out.setdefault(m.group(1), (_stat(path), path))
     return out
+
+
+def codex_lines(path):
+    if path.endswith((".zst", ".zstd")):
+        with subprocess.Popen(["zstd", "-dc", "--", path], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace") as proc:
+            yield from proc.stdout
+            error = proc.stderr.read()
+            if proc.wait():
+                raise ValueError(f"Cannot decompress {path}: {error.strip()}")
+    else:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            yield from stream
 
 
 def codex_parse(sid, path, **_):
     sp = _parse("codex", sid, path)
     cur = None
-    for line in open(path, errors="replace"):
+    for line in codex_lines(path):
         try:
             r = json.loads(line)
         except ValueError:
@@ -110,11 +125,18 @@ def codex_parse(sid, path, **_):
         if ts:
             sp.started, sp.ended = sp.started or ts, ts
         kind, ptype = r.get("type"), p.get("type")
+        if kind == "event_msg" and ptype == "item_completed":
+            item = p.get("item") or {}
+            if item.get("type") in {"UserMessage", "AgentMessage"}:
+                ptype = "user_message" if item["type"] == "UserMessage" else "agent_message"
+                p = {"message": _text_of(item.get("content") or [])}
         if kind == "session_meta":
             if p.get("cwd"):
                 sp.cwds[p["cwd"]] += 1
             sp.entrypoint = sp.entrypoint or f"codex:{p.get('originator', '')}"
             sp.branch = (p.get("git") or {}).get("branch") or sp.branch
+            if isinstance(p.get("source"), dict) and "subagent" in p["source"]:
+                sp.automated = True
         elif kind == "turn_context" and p.get("cwd"):
             sp.cwds[p["cwd"]] += 1
         elif kind == "event_msg" and ptype == "user_message":
@@ -123,6 +145,8 @@ def codex_parse(sid, path, **_):
                 text = text.split(_CODEX_REQUEST, 1)[1]
             prompt = clean_prompt(text)
             if prompt:
+                if cur is not None and cur["ts"] == ts and cur["prompt"] == prompt:
+                    continue  # some rollouts contain both representations of the same user message
                 cur = new_turn(sp, ts, f"codex-{sid}-{len(sp.turns)}", prompt)
         elif kind == "event_msg" and ptype == "agent_message":
             _reply(cur, sp, p.get("message"), ts)
@@ -186,25 +210,35 @@ def gemini_parse(sid, path, known_cwds=(), **_):
     cwd = sp.cwds.most_common(1)[0][0] if sp.cwds else None
     cur = None
     for m in data.get("messages", []):
-        ts = m.get("timestamp")
+        ts = m.get("timestamp") or m.get("ts")
         if ts:
+            ts = iso(ts)
             sp.started, sp.ended = sp.started or ts, ts
-        if m.get("type") == "user":
-            text = _gemini_text(m.get("content")).split("\nCurrent File Path:", 1)[0]   # IDE mode appends the open file
+        mtype = m.get("type") or m.get("role")
+        raw_content = m.get("content") if m.get("content") is not None else m.get("parts")
+        if mtype == "user":
+            text = _gemini_text(raw_content).split("\nCurrent File Path:", 1)[0]   # IDE mode appends the open file
             prompt = clean_prompt(text)
             if not prompt:
                 continue
             if cur is not None and cur["prompt"] == prompt and not cur["texts"]:
                 continue                                                         # a retried request
-            cur = new_turn(sp, ts, m.get("id"), prompt)
-        elif m.get("type") == "gemini":
-            _reply(cur, sp, _gemini_text(m.get("content")), ts)
-            for call in m.get("toolCalls") or []:
-                args = call.get("args") or {}
-                if call.get("name") in ("write_file", "replace", "edit"):
-                    _write(cur, sp, args.get("file_path") or args.get("path"), call.get("timestamp") or ts, cwd)
-                elif call.get("name") == "run_shell_command":
-                    _command(cur, sp, args.get("command"), call.get("timestamp") or ts)
+            cur = new_turn(sp, ts, m.get("id") or f"gemini-{sid}-{len(sp.turns)}", prompt)
+        elif mtype in ("gemini", "model", "assistant"):
+            _reply(cur, sp, _gemini_text(raw_content), ts)
+            for call in m.get("toolCalls") or m.get("tool_calls") or []:
+                args = call.get("args") or call.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                if call.get("name") in ("write_file", "replace", "edit", "write_to_file", "replace_file_content"):
+                    _write(cur, sp, args.get("file_path") or args.get("path") or args.get("TargetFile"),
+                           iso(call.get("timestamp")) or ts, cwd)
+                elif call.get("name") in ("run_shell_command", "run_command", "bash", "shell"):
+                    _command(cur, sp, args.get("command") or args.get("CommandLine"),
+                             iso(call.get("timestamp")) or ts)
     _title(sp)
     return sp
 
@@ -391,12 +425,186 @@ def opencode_resume(session):
     return f"cd {session['cwd']} && opencode --session {session['id'].removeprefix('opencode-')}" if session.get("cwd") else None
 
 
+# ---- DSH & Generic Agent Exchange Format --------------------------------------------------------------------
+
+def _any_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+        return "\n".join(parts)
+    if isinstance(content, dict) and content.get("text"):
+        return str(content["text"])
+    return ""
+
+
+def _parse_structured_session(kind, sid, path, data):
+    """Parse a generic JSON session dict (shared by DSH JSON files and the generic inbox adapter)."""
+    tool = (data.get("tool") or kind).strip().lower() or kind
+    raw_id = str(data.get("id") or data.get("session_id") or sid)
+    full_id = raw_id if raw_id.startswith(f"{tool}-") else f"{tool}-{raw_id}"
+    sp = SessionParse(full_id, path)
+    sp.tool = tool
+    sp.entrypoint = data.get("entrypoint") or tool
+    sp.title = data.get("title") or None
+    sp.branch = data.get("branch") or None
+    if data.get("automated") is not None:
+        sp.automated = bool(data["automated"])
+    cwd = data.get("cwd")
+    if cwd:
+        sp.cwds[cwd] += 1
+    if data.get("started"):
+        sp.started = iso(data["started"])
+    if data.get("ended"):
+        sp.ended = iso(data["ended"])
+    cur = None
+    if isinstance(data.get("turns"), list):
+        for n, t in enumerate(data["turns"]):
+            ts = iso(t.get("ts") or t.get("timestamp") or sp.started or dt.datetime.now(dt.UTC).isoformat())
+            ended = iso(t.get("ended")) or ts
+            sp.started, sp.ended = sp.started or ts, ended
+            prompt = clean_prompt(t.get("prompt") or "")
+            if not prompt:
+                continue
+            cur = new_turn(sp, ts, t.get("uuid") or f"{full_id}-{n}", prompt, queued=bool(t.get("queued")))
+            cur["ended"] = ended
+            _reply(cur, sp, t.get("reply") or "", ended)
+            for fp in t.get("files") or []:
+                _write(cur, sp, fp, ended, cwd)
+            for cmd in t.get("commands") or []:
+                _command(cur, sp, cmd, ended)
+            for msg in t.get("commits") or []:
+                sp.add_evidence("commit", str(msg)[:200], ended)
+    else:
+        for n, m in enumerate(data.get("messages") or data.get("events") or []):
+            ts = iso(m.get("timestamp") or m.get("ts") or m.get("created_at") or sp.started)
+            if ts:
+                sp.started, sp.ended = sp.started or ts, ts
+            role = (m.get("role") or m.get("type") or "").lower()
+            if role in ("user", "human"):
+                prompt = clean_prompt(_any_text(m.get("content") or m.get("text") or m.get("prompt")))
+                if prompt:
+                    cur = new_turn(sp, ts or dt.datetime.now(dt.UTC).isoformat(),
+                                   m.get("id") or f"{full_id}-{n}", prompt, queued=bool(m.get("queued")))
+            elif role in ("assistant", "model", "agent", "dsh"):
+                _reply(cur, sp, _any_text(m.get("content") or m.get("text") or m.get("reply")), ts)
+                for call in m.get("tool_calls") or m.get("toolCalls") or []:
+                    fn = call.get("function") or call
+                    name = (fn.get("name") or "").lower()
+                    args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    if any(k in name for k in ("write", "edit", "patch", "replace")):
+                        _write(cur, sp, args.get("file_path") or args.get("path") or args.get("filePath"), ts, cwd)
+                    elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
+                        _command(cur, sp, args.get("command") or args.get("cmd"), ts)
+    for ev in data.get("evidence") or []:
+        ev_kind = ev.get("kind")
+        if ev_kind:
+            idx = ev.get("turn_idx")
+            sp.evidence.append((idx, iso(ev.get("ts")) or sp.ended, ev_kind, str(ev.get("value") or ""),
+                                ev.get("source") or tool))
+    _title(sp)
+    return sp
+
+
+def dsh_items(root):
+    out = {}
+    for pattern in ("*.jsonl", "*.json"):
+        for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
+            sid = os.path.splitext(os.path.basename(path))[0]
+            if sid:
+                out.setdefault(sid, (_stat(path), path))
+    return out
+
+
+def dsh_parse(sid, path, **_):
+    if path.endswith(".json"):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return _parse_structured_session("dsh", sid, path, json.load(fh))
+    sp = _parse("dsh", sid, path)
+    sp.entrypoint = "dsh"
+    cur = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            ts = iso(r.get("timestamp") or r.get("ts") or r.get("created_at"))
+            if ts:
+                sp.started, sp.ended = sp.started or ts, ts
+            if r.get("cwd"):
+                sp.cwds[r["cwd"]] += 1
+            if r.get("branch"):
+                sp.branch = r["branch"]
+            if r.get("title") and not sp.title:
+                sp.title = r["title"]
+            role = (r.get("role") or r.get("type") or "").lower()
+            cwd = sp.cwds.most_common(1)[0][0] if sp.cwds else None
+            if role in ("user", "human", "user_message"):
+                prompt = clean_prompt(_any_text(r.get("content") or r.get("text") or r.get("message")))
+                if prompt:
+                    cur = new_turn(sp, ts or dt.datetime.now(dt.UTC).isoformat(),
+                                   r.get("id") or f"dsh-{sid}-{n}", prompt)
+            elif role in ("assistant", "model", "agent", "agent_message"):
+                _reply(cur, sp, _any_text(r.get("content") or r.get("text") or r.get("message")), ts)
+                for call in r.get("tool_calls") or r.get("toolCalls") or []:
+                    fn = call.get("function") or call
+                    name = (fn.get("name") or "").lower()
+                    args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    if any(k in name for k in ("write", "edit", "patch", "replace")):
+                        _write(cur, sp, args.get("file_path") or args.get("path"), ts, cwd)
+                    elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
+                        _command(cur, sp, args.get("command") or args.get("cmd"), ts)
+    _title(sp)
+    return sp
+
+
+def dsh_resume(session):
+    sid = session["id"].removeprefix("dsh-")
+    return f"cd {session['cwd']} && dsh --resume {sid}" if session.get("cwd") else f"dsh --resume {sid}"
+
+
+def generic_items(root):
+    out = {}
+    for path in glob.glob(os.path.join(root, "**", "*.json"), recursive=True):
+        sid = os.path.splitext(os.path.basename(path))[0]
+        if sid:
+            out.setdefault(sid, (_stat(path), path))
+    return out
+
+
+def generic_parse(sid, path, **_):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return _parse_structured_session("custom", sid, path, json.load(fh))
+
+
+def generic_resume(session):
+    return None
+
+
 ADAPTERS = {
     "codex": (codex_items, codex_parse, codex_resume),
     "gemini": (gemini_items, gemini_parse, gemini_resume),
     "cline": (cline_items, cline_parse, cline_resume),
     "hermes": (hermes_items, hermes_parse, hermes_resume),
     "opencode": (opencode_items, opencode_parse, opencode_resume),
+    "dsh": (dsh_items, dsh_parse, dsh_resume),
+    "generic": (generic_items, generic_parse, generic_resume),
 }
 
 

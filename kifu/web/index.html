@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kifu · 棋谱想法回顾</title>
+<style>
+/*__KIFU_CSS__*/
+</style>
+</head>
+<body>
+
+<!-- CLIProxyAPI / Magpie 风格访问密钥登录门户 -->
+<div id="auth-gate" class="auth-gate" hidden>
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 36 36" width="36" height="36">
+          <circle cx="13" cy="14" r="9.5" fill="currentColor" opacity="0.92"/>
+          <circle cx="23" cy="22" r="9.5" fill="var(--panel)" stroke="currentColor" stroke-width="2"/>
+          <circle cx="23" cy="22" r="3.2" fill="var(--accent)"/>
+        </svg>
+      </div>
+      <div>
+        <div class="auth-title">Kifu</div>
+        <div class="auth-subtitle">棋谱 · 编程会话想法与工作流控制台</div>
+      </div>
+    </div>
+
+    <form id="auth-form" class="auth-form" autocomplete="on">
+      <div class="field">
+        <label for="auth-key">访问密钥（Management Key）</label>
+        <div class="input-wrap">
+          <input id="auth-key" name="key" type="password" placeholder="输入 KIFU_AUTH_KEY 访问密钥…" autocomplete="current-password" required>
+          <button type="button" id="auth-toggle-vis" class="icon-btn" title="显示/隐藏密钥" aria-label="显示或隐藏密钥">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="auth-remember" checked>
+        <span>在此浏览器记住登录状态（30 天 HttpOnly 会话）</span>
+      </label>
+
+      <div id="auth-error" class="auth-error" role="alert" hidden></div>
+
+      <button type="submit" id="auth-submit" class="btn btn-primary btn-block">验证并进入控制台</button>
+    </form>
+
+    <div class="auth-foot">
+      <span>密钥配置于环境变量 <code>KIFU_AUTH_KEY</code>（兼容旧版 <code>KIFU_AUTH_PASSWORD</code>）</span>
+      <span>支持 Agent Skill 通过 <code>Authorization: Bearer</code> 接入</span>
+    </div>
+  </div>
+</div>
+
+<!-- 主应用外壳 -->
+<div id="app-shell" class="app-shell" hidden>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark brand-mark-sm" aria-hidden="true">
+          <svg viewBox="0 0 36 36" width="28" height="28">
+            <circle cx="13" cy="14" r="9.5" fill="currentColor" opacity="0.92"/>
+            <circle cx="23" cy="22" r="9.5" fill="var(--panel)" stroke="currentColor" stroke-width="2"/>
+            <circle cx="23" cy="22" r="3.2" fill="var(--accent)"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>kifu</h1>
+          <span class="tagline">记录会话，找回值得继续的想法</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="embed-pill" class="status-pill" hidden title="外部向量化服务状态"></span>
+        <div class="action-group" id="jobs" hidden>
+          <button class="btn btn-ghost" data-job="pull" title="同步本机归档日志并扫描入库，不调用模型">同步会话</button>
+          <button class="btn btn-ghost" data-job="link" title="仅使用向量化重新聚类并汇总想法（无需服务端大模型 API）">重新汇总</button>
+          <button class="btn btn-primary" data-job="run" title="同步、向量化并调用服务端大模型分析与核实">运行分析</button>
+          <button class="btn btn-accent-soft" id="btn-agent-hub" type="button" title="查看 Gemini / DSH / Skill 接入与自主提炼方式">Agent 接入</button>
+        </div>
+        <button class="icon-btn" id="btn-theme" type="button" title="切换浅色/深色主题" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-logout" type="button" hidden title="清除登录会话">退出</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="wrap">
+    <!-- 后台任务横幅与可展开日志抽屉 -->
+    <div id="job-banner" class="job-banner" hidden>
+      <div class="job-banner-row">
+        <span class="job-dot" id="job-dot"></span>
+        <span id="jobstatus" class="job-status-text"></span>
+        <div class="job-banner-actions">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-job-log">查看日志</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-job-dismiss" hidden>关闭</button>
+        </div>
+      </div>
+      <pre id="job-log-drawer" class="job-log" hidden></pre>
+    </div>
+
+    <!-- KPI 概览条 -->
+    <section class="kpi-strip" id="stats" aria-label="总体统计"></section>
+
+    <!-- 视图导航 -->
+    <nav class="tabs" role="tablist" aria-label="主导航">
+      <button role="tab" data-view="aji" aria-selected="true">待继续的想法</button>
+      <button role="tab" data-view="timeline" aria-selected="false">时间线</button>
+      <button role="tab" data-view="sessions" aria-selected="false">会话记录</button>
+      <button role="tab" data-view="habits" aria-selected="false">使用习惯</button>
+    </nav>
+
+    <!-- 筛选工具栏 -->
+    <div class="filters-bar" id="filters">
+      <div class="filters-row">
+        <div class="search-box">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
+          </svg>
+          <input type="search" aria-label="搜索想法" id="q" placeholder="搜索想法、原话、未完成事项、项目…">
+        </div>
+        <select id="area" aria-label="按项目筛选"><option value="">全部项目</option></select>
+        <select id="tool" aria-label="按工具筛选" hidden><option value="">全部工具</option></select>
+        <select id="sort" aria-label="排序方式">
+          <option value="score">按潜力分排序</option>
+          <option value="recent">按最近活跃排序</option>
+          <option value="quiet">按沉寂天数排序</option>
+          <option value="effort">按投入时长排序</option>
+        </select>
+      </div>
+      <div class="filters-row filters-secondary">
+        <div class="toggle-group">
+          <label class="toggle-chip"><input type="checkbox" id="minor"><span>显示问题、杂务与个人话题</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="marked"><span>显示已完成与已忽略</span></label>
+        </div>
+        <div class="legend-pills" aria-label="状态图例">
+          <span class="chip"><span class="stone s-shipped"></span>已交付</span>
+          <span class="chip"><span class="stone s-started"></span>已开始</span>
+          <span class="chip"><span class="stone s-proposed"></span>已提出</span>
+          <span class="chip"><span class="stone s-parked"></span>暂缓</span>
+          <span class="chip"><span class="stone s-dropped"></span>已放弃</span>
+        </div>
+      </div>
+    </div>
+
+    <div id="tip" hidden></div>
+
+    <main>
+      <section id="view-aji"></section>
+      <section id="view-timeline" hidden>
+        <div class="tl-scroll"><div class="tl" id="tl"></div></div>
+        <div id="detail"></div>
+      </section>
+      <section id="view-sessions" hidden></section>
+      <section id="view-habits" class="viz" hidden></section>
+    </main>
+  </div>
+</div>
+
+<!-- 通用模态框 -->
+<div id="modal-backdrop" class="modal-backdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-head">
+      <h2 id="modal-title"></h2>
+      <button type="button" class="icon-btn" id="modal-close" aria-label="关闭弹窗">✕</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot" id="modal-foot"></div>
+  </div>
+</div>
+
+<!-- Toast 容器 -->
+<div id="toast-stack" class="toast-stack" aria-live="polite"></div>
+
+<script>
+/*__KIFU_JS__*/
+</script>
+</body>
+</html>

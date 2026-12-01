@@ -13,7 +13,9 @@ import subprocess
 
 from . import config
 
-RSYNC_INCLUDES = {"claude": ["*.jsonl"], "codex": ["*.jsonl"], "gemini": ["*.json"], "cline": ["*.json"]}
+RSYNC_INCLUDES = {"claude": ["*.jsonl"], "codex": ["*.jsonl", "*.jsonl.zst", "*.jsonl.zstd"],
+                  "gemini": ["*.json"], "cline": ["*.json"],
+                  "dsh": ["*.jsonl", "*.json"], "generic": ["*.json"]}
 SQLITE_KINDS = {"hermes", "opencode"}
 
 

@@ -1,0 +1,152 @@
+---
+name: kifu-sync
+description: Collect coding-agent sessions (Gemini CLI, DSH, Claude Code, Codex, or current conversation), push them to Kifu for vectorization, distill ideas/loose-ends/decisions/promises using the Agent itself (no paid LLM API required), and publish consolidated ideas to the Kifu web dashboard.
+---
+
+# Kifu Agent Sync & Distillation Skill
+
+使用本 Skill，任何具备工具调用能力的 AI Agent（**Gemini CLI**、**DSH**、**Claude Code**、**Codex**、**Antigravity** 等）都可以直接作为 Kifu 的「会话采集器 + 智能提炼引擎」，无需 SSH/rsync，也无需在 Kifu 服务端配置付费大模型 API，即可完成：
+
+> **自动采集会话 → 推送至 Kifu 脱敏并向量化 → Agent 自主提炼线索/未完成项/决策/承诺 → 跨会话聚类与归纳 → 自动呈现在 Kifu 网页端**
+
+## 前置环境变量
+
+运行脚本前需配置 Kifu 服务地址与访问密钥（管理密钥 `KIFU_AUTH_KEY` 或专用推送密钥 `KIFU_INGEST_KEY`）：
+
+```bash
+export KIFU_URL="http://127.0.0.1:18765"   # 或局域网/Tailscale 地址
+export KIFU_API_KEY="你的访问密钥或推送密钥"
+```
+
+助手脚本位于本 Skill 目录的 `scripts/kifu_push.py`（仅使用 Python 标准库，零外部依赖）。
+
+## 工作流
+
+### 1. 检查连通性与待处理状态
+
+```bash
+python3 scripts/kifu_push.py status
+```
+
+确认认证通过、外部向量化服务可用，并查看当前 `pending_sessions`（待提炼会话数）。
+
+### 2. 收集会话并提交向量化
+
+- **方式 A：自动扫描本机各类 Agent 历史日志（增量）**
+
+```bash
+# 扫描本机全部已支持的 Agent（gemini / dsh / claude / codex）
+python3 scripts/kifu_push.py collect --tool all
+
+# 或仅采集指定 Agent（例如 Gemini CLI 或 DSH）
+python3 scripts/kifu_push.py collect --tool gemini
+python3 scripts/kifu_push.py collect --tool dsh --path ~/.dsh/sessions
+```
+
+- **方式 B：直接提交当前对话（适用于没有本地日志文件的 Agent，如网页/自定义 Agent）**
+
+将当前对话整理为标准会话 JSON（或直接包含提炼好的 `threads`），通过 `push-bundle` 一步提交：
+
+```bash
+python3 scripts/kifu_push.py push-bundle - <<'EOF'
+{
+  "tool": "dsh",
+  "host": "my-laptop",
+  "sessions": [
+    {
+      "id": "session-20261201-01",
+      "cwd": "/path/to/project",
+      "title": "重构认证与向量配置",
+      "turns": [
+        {
+          "ts": "2026-12-01T10:00:00Z",
+          "prompt": "把认证改成密钥登录页，移除本地 Ollama",
+          "reply": "已完成 auth.py 与登录页重构，剩余测试待补全。",
+          "files": ["/path/to/project/kifu/auth.py"]
+        }
+      ],
+      "threads": [
+        {
+          "title": "密钥登录认证重构",
+          "kind": "feature",
+          "status": "started",
+          "summary": "将网页 Basic Auth 改造为访问密钥登录页与 HttpOnly Cookie。",
+          "first_move": 1,
+          "last_move": 1,
+          "quote": "把认证改成密钥登录页，移除本地 Ollama",
+          "loose_ends": ["补充端到端登录测试"],
+          "next_step": "在 tests/test_kifu.py 中增加登录与 Cookie 校验测试",
+          "keywords": ["auth", "login", "cookie"]
+        }
+      ]
+    }
+  ]
+}
+EOF
+```
+
+### 3. Agent 自主提炼待分析会话（替代服务端大模型 API）
+
+1. 拉取待提炼会话摘要（每次建议 `limit=5`）：
+
+```bash
+python3 scripts/kifu_push.py pull-pending --limit 5
+```
+
+2. 阅读返回的每条会话 `digest`（其中 `[M1]`, `[M2]` 为 move 编号），按 `references/schema.md` 中的规范，**由你（当前 Agent）亲自提炼**：
+   - `threads`：该会话中每一个独立的想法/功能/调研/修复/决策线索。
+     - 同一目标的连续轮次合并为一条 thread，不要每个 move 拆一条。
+     - `status` 必须基于真实产出证据（writes/commits）：`shipped` / `started` / `proposed` / `parked` / `dropped` / `answered`。
+     - `loose_ends`：具体、可执行的未完成事项（包含已接受但未做的建议、列表漏项、延后事项）。
+     - `quote`：保留用户原话（原语言，不超过 200 字）。
+     - 标题、摘要、未完成项、下一步使用返回的 `language` 字段指定语言（如简体中文）。
+   - `decisions`（可选）：架构/方案选择及其原因（`text`、`because`、`quote`）。
+   - `promises`（可选）：助手自己延后/跳过未做的事项（`text`、`because`、`quote`）。
+
+3. 提交提炼结果（服务端会自动完成线程向量化与聚类更新，直接展示到网页端）：
+
+```bash
+python3 scripts/kifu_push.py push-analysis - --analyzer agent:gemini <<'EOF'
+{
+  "analyses": [
+    {
+      "session_id": "...",
+      "threads": [...],
+      "decisions": [...],
+      "promises": [...]
+    }
+  ]
+}
+EOF
+```
+
+### 4. 跨会话聚类归纳（可选，进一步提升多会话合并质量）
+
+如果存在跨多个会话的候选想法簇，可以拉取后由 Agent 亲自判断 `same_idea` 并汇总：
+
+```bash
+python3 scripts/kifu_push.py pull-links --limit 10
+# 归纳后提交：
+python3 scripts/kifu_push.py push-links - <<'EOF'
+{
+  "consolidations": [
+    {
+      "input_hash": "...",
+      "same_idea": true,
+      "title": "...",
+      "summary": "...",
+      "status": "started",
+      "loose_ends": ["..."],
+      "next_step": "...",
+      "verdict": "..."
+    }
+  ]
+}
+EOF
+```
+
+## 注意事项
+
+- 提交前切勿包含真实密码或 API Key（Kifu 服务端也会自动执行 `redact` 脱敏）。
+- 优先使用增量 `collect`，重复执行是幂等的，不会产生重复会话。
+- 详细字段定义见 `references/schema.md`。
