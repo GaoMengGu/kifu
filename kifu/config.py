@@ -228,6 +228,9 @@ def load(path: str | os.PathLike | None = None) -> Config:
     cfg.effort = env.get("KIFU_CLAUDE_EFFORT", cfg.effort)
     cfg.openai_url = env.get("KIFU_LLM_URL", cfg.openai_url)
     cfg.openai_model = env.get("KIFU_LLM_MODEL", cfg.openai_model)
+    if env.get("KIFU_ALLOWED_HOSTS"):
+        extra = [h.strip() for h in env["KIFU_ALLOWED_HOSTS"].split(",") if h.strip()]
+        cfg.allowed_hosts = list(dict.fromkeys([*cfg.allowed_hosts, *extra]))
     return cfg
 
 

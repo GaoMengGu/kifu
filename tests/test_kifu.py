@@ -589,8 +589,10 @@ def test_dns_rebinding_and_cross_site_writes_are_refused(client, store):
     assert client.post("/api/jobs", json={"kind": "pull"}, headers={"origin": "https://evil.example"}).status_code == 403
     assert client.put(f"/api/lines/{anchor}/mark", json={"state": "open"},
                       headers={"origin": "http://127.0.0.1:8765"}).status_code == 200
-    cfg.allowed_hosts = ["kifu.example.org"]
+    cfg.allowed_hosts = ["kifu.example.org", "https://proxy.example.org:9390/"]
     assert client.get("/api/stats", headers={"host": "kifu.example.org"}).status_code == 200
+    assert client.put(f"/api/lines/{anchor}/mark", json={"state": "open"},
+                      headers={"host": "127.0.0.1:8765", "origin": "https://proxy.example.org:9390"}).status_code == 200
 
 
 def test_a_mark_follows_its_idea_when_reanalysis_moves_the_anchor(store):

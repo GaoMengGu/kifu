@@ -51,7 +51,7 @@ async def only_this_machine(request: Request, call_next):
     The SPA shell at `/` and auth bootstrap endpoints are public so the browser renders a clean
     management-key login screen (CLIProxyAPI / Magpie style) instead of a native Basic Auth popup.
     """
-    allowed = LOOPBACK | set(config.get().allowed_hosts)
+    allowed = LOOPBACK | {_hostname(h.strip()) for h in config.get().allowed_hosts if h and h.strip()}
     if _hostname(request.headers.get("host", "")) not in allowed:
         return JSONResponse({"detail": "host not allowed"}, status_code=421)
     origin = request.headers.get("origin")
