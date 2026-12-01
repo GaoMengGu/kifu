@@ -38,7 +38,7 @@ files that session had written. Decide which loose ends the commit messages show
 
 Count a loose end as settled only when a commit message clearly does that thing. Related work, refactors or
 "wip" do not settle anything. When unsure, leave it open.
-note: one sentence for {user} about what happened after the session, in English.
+note: one sentence for {user} about what happened after the session, in {language}.
 Return JSON only."""
 
 
@@ -125,7 +125,7 @@ def judge(con, line, commits, backend):
     loose = json.loads(line["loose_ends"] or "[]")
     if not loose or not commits:
         return [], ""
-    key = hashlib.sha1(json.dumps([loose, [c["sha"] for c in commits], backend]).encode()).hexdigest()[:16]
+    key = hashlib.sha1(json.dumps([loose, [c["sha"] for c in commits], backend, config.get().language]).encode()).hexdigest()[:16]
     hit = con.execute("SELECT settled, note FROM judged WHERE input_hash=?", (key,)).fetchone()
     if hit:
         return json.loads(hit["settled"]), hit["note"]

@@ -1,0 +1,9 @@
+.git
+.venv
+.env
+compose.override.yml
+deploy/config.toml
+data
+tests
+node_modules
+**/__pycache__

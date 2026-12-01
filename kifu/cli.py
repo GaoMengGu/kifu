@@ -41,7 +41,16 @@ def cmd_analyze(args, con):
 
 
 def cmd_link(args, con):
-    link.build_lines(con, backend=args.backend, workers=args.workers)
+    backend = "agent" if getattr(args, "no_llm", False) else args.backend
+    link.build_lines(con, backend=backend, workers=args.workers)
+
+
+def cmd_probe_embed(args, con):
+    try:
+        res = embed.probe()
+    except Exception as exc:
+        sys.exit(f"embeddings probe failed: {exc}")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_verify(args, con):
@@ -81,6 +90,9 @@ def cmd_run(args, con):
     extract.scan_archive(con)
     cmd_embed(args, con)
     failed = analyze.analyze(lambda: db.connect(args.db), backend=args.backend, workers=args.workers)
+    if failed:
+        cmd_link(args, con)
+        sys.exit(f"{failed} sessions failed to analyze; successful results are published, rerun to retry failures")
     from . import notes
     failed += notes.take(lambda: db.connect(args.db), backend=args.backend, workers=args.workers)
     link.build_lines(con, backend=args.backend, workers=args.workers)
@@ -291,10 +303,14 @@ def main(argv=None):
                         ("notes", "decisions and the assistant's promises, from turns that mention them"),
                         ("run", "pull, scan, embed, analyze, notes, link and verify: only new work costs model time")):
         s = sub.add_parser(name, help=help_)
-        s.add_argument("--backend", choices=sorted(analyze.BACKENDS))
+        choices = sorted(set(analyze.BACKENDS) | ({"agent", "none"} if name == "link" else set()))
+        s.add_argument("--backend", choices=choices)
         s.add_argument("--workers", type=int)
         if name == "analyze":
             s.add_argument("--session", help="only sessions whose id starts with this")
+        if name == "link":
+            s.add_argument("--no-llm", action="store_true", help="cluster with embeddings only (no server LLM call)")
+    sub.add_parser("probe-embed", help="test connectivity to the configured external embeddings endpoint")
 
     s = sub.add_parser("ideas", help="open ideas, most aji first")
     s.add_argument("q", nargs="?", help="words that must all appear")
@@ -358,14 +374,14 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.config:
         os.environ["KIFU_CONFIG"] = args.config
-    if args.cmd in ("demo", "config", "install", "mcp", "drain"):
+    if args.cmd in ("demo", "config", "install", "mcp", "drain", "probe-embed"):
         con = None
     else:
         args.db = args.db or config.get().db_path
         con = db.connect(args.db)
     {"pull": cmd_pull, "scan": cmd_scan, "embed": cmd_embed, "analyze": cmd_analyze, "link": cmd_link,
      "verify": cmd_verify, "run": cmd_run, "ideas": cmd_ideas, "sessions": cmd_sessions, "show": cmd_show, "threads": cmd_threads,
-     "serve": cmd_serve, "report": cmd_report, "demo": cmd_demo, "config": cmd_config,
+     "serve": cmd_serve, "report": cmd_report, "demo": cmd_demo, "config": cmd_config, "probe-embed": cmd_probe_embed,
      "redact": cmd_redact, "mcp": cmd_mcp, "brief": cmd_brief, "resume": cmd_resume, "drain": cmd_drain,
      "install": cmd_install, "reclassify": cmd_reclassify, "memory-check": cmd_memory_check, "blame": cmd_blame, "rules": cmd_rules, "notes": cmd_notes,
      "decisions": cmd_decisions, "promises": cmd_decisions}[args.cmd](args, con)

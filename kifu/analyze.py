@@ -6,6 +6,7 @@ Backends:
   fixture  a Python function set by tests and `kifu demo`; no model involved
 """
 import concurrent.futures as cf
+import contextlib
 import hashlib
 import json
 import os
@@ -77,7 +78,7 @@ List the threads of the session: each distinct idea, feature, project, investiga
   list where only some were done, and "later" items. Be specific ("add the retry to the upload client",
   not "more work").
 - quote: {user}'s own words that best capture the idea, verbatim, max 200 characters, original language.
-- title, summary, loose_ends, next_step: English. Titles name the idea, max 8 words.
+- title, summary, loose_ends, next_step: {language}. Titles name the idea briefly.
 - first_move / last_move: move numbers from the digest.
 Return JSON only."""
 
@@ -85,9 +86,11 @@ Return JSON only."""
 def system_prompt(template=SYSTEM):
     cfg = config.get()
     note = f", {cfg.writing_note}" if cfg.writing_note else ", sometimes in another language, sometimes dictated"
-    text = template.format(user=cfg.user, user_cap=cfg.user[:1].upper() + cfg.user[1:], writing_note=note)
+    text = template.format(user=cfg.user, user_cap=cfg.user[:1].upper() + cfg.user[1:],
+                           writing_note=note, language=cfg.language)
     # Summaries are read by the person they describe: a name does not tell anyone's pronouns.
-    return text + f"\n\nRefer to {cfg.user} by name or as they/them; never assume pronouns."
+    return text + (f"\n\nWrite all human-readable output in {cfg.language}; preserve original quotes, JSON keys "
+                   f"and enum values. Refer to {cfg.user} by name or as they/them; never assume pronouns.")
 
 
 def digest_moves(con, session_id):
@@ -120,16 +123,64 @@ def chunks(blocks):
 def call_openai(system, user, schema=THREAD_SCHEMA):
     cfg = config.get()
     headers = {}
-    if cfg.openai_api_key_env and os.environ.get(cfg.openai_api_key_env):
-        headers["Authorization"] = f"Bearer {os.environ[cfg.openai_api_key_env]}"
+    if cfg.openai_api_key_env:
+        key = os.environ.get(cfg.openai_api_key_env)
+        if not key:
+            raise RuntimeError(f"请先设置分析模型密钥：{cfg.openai_api_key_env}")
+        headers["Authorization"] = f"Bearer {key}"
+    # Some gateways drop response_format; the model must also see the required fields in its prompt.
+    system += "\n\nReturn one JSON object matching this schema, with every required field:\n" + json.dumps(schema, ensure_ascii=False)
     body = {"model": cfg.openai_model, "temperature": 0.2, "max_tokens": 6000,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "result", "schema": schema}},
             # Qwen-style servers: skip hidden reasoning, the schema does the structuring.
             "chat_template_kwargs": {"enable_thinking": False}}
-    r = httpx.post(cfg.openai_url, json=body, headers=headers, timeout=1800)
-    r.raise_for_status()
-    return json.loads(r.json()["choices"][0]["message"]["content"])
+    if cfg.openai_model.rsplit("/", 1)[-1].lower().startswith(("gpt-", "o1", "o3", "o4")):
+        body["max_completion_tokens"] = body.pop("max_tokens")
+        body.pop("temperature")
+        body.pop("chat_template_kwargs")
+    for attempt in range(2):
+        r = httpx.post(cfg.openai_url, json=body, headers=headers, timeout=1800)
+        if attempt == 0 and r.status_code in {429, 500, 502, 503, 504}:
+            if "reasoning" in r.text.lower() and "max_tokens" in r.text.lower():
+                body["max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"] = 18000
+            time.sleep(3)
+            continue
+        r.raise_for_status()
+        choice = r.json()["choices"][0]
+        if choice.get("finish_reason") != "length":
+            break
+        if attempt == 0:
+            # Reasoning tokens share the output budget, even when little visible JSON was produced.
+            body["max_completion_tokens" if "max_completion_tokens" in body else "max_tokens"] = 18000
+            continue
+        raise ValueError("Model output was truncated after retrying with 18000 tokens; use smaller session chunks")
+    try:
+        result = json.loads(choice["message"]["content"])
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError("Model did not return a complete JSON object") from exc
+    _validate_output(result, schema)
+    return result
+
+
+def _validate_output(value, schema, path="result"):
+    """Validate the types, required fields and enums used by Kifu's model response schemas."""
+    types = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool, "number": (int, float)}
+    kind = schema.get("type")
+    if kind in types and (not isinstance(value, types[kind]) or kind in {"integer", "number"} and isinstance(value, bool)):
+        raise ValueError(f"Model output {path}: expected {kind}")
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"Model output {path}: value outside the allowed enum")
+    if kind == "object":
+        missing = set(schema.get("required", [])) - value.keys()
+        if missing:
+            raise ValueError(f"Model output {path}: missing fields {', '.join(sorted(missing))}")
+        for key, spec in schema.get("properties", {}).items():
+            if key in value:
+                _validate_output(value[key], spec, f"{path}.{key}")
+    elif kind == "array":
+        for n, item in enumerate(value):
+            _validate_output(item, schema.get("items", {}), f"{path}[{n}]")
 
 
 def call_claude(system, user, schema=THREAD_SCHEMA):
@@ -185,56 +236,60 @@ BACKENDS = {"claude": call_claude, "openai": call_openai, "fixture": call_fixtur
 
 def cache_key(session_digest, backend):
     """Re-read a session only when its turns change, the prompt changes, or the backend changes."""
-    return hashlib.sha1(f"{session_digest}|{PROMPT_VERSION}|{backend}".encode()).hexdigest()[:16]
+    return hashlib.sha1(f"{session_digest}|{PROMPT_VERSION}|{backend}|{config.get().language}".encode()).hexdigest()[:16]
 
 
 def analyze_session(con_factory, session_id, backend):
-    con = con_factory()
-    s = con.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
-    key = cache_key(s["digest_hash"], backend)
-    if con.execute("SELECT 1 FROM analyzed WHERE session_id=? AND digest_hash=?", (session_id, key)).fetchone():
-        return session_id, 0, "cached"
-    moves, blocks = digest_moves(con, session_id)
-    if not moves:
-        con.execute("INSERT OR REPLACE INTO analyzed VALUES (?,?,?,?)", (session_id, key, backend, 0))
-        con.commit()
-        return session_id, 0, "empty"
-    call = BACKENDS[backend]
-    system = system_prompt()
-    results, offset, earlier = [], 0, []
-    t0 = time.time()
-    for part in chunks(blocks):
-        context = ""
-        if earlier:
-            context = ("Threads already found in earlier parts of this session (continue them if they come back, "
-                       "reuse the exact title):\n" + "\n".join(f"- {t}" for t in earlier) + "\n\n")
-        user = (f"Session: {s['title'] or s['ai_title'] or ''} | project {s['project']} | "
-                f"{s['started'][:10]} .. {s['ended'][:10]}\n\n{context}" + "\n\n".join(part))
-        try:
-            out = call(system, user)
-        except Refused:
-            con.execute("INSERT OR REPLACE INTO analyzed VALUES (?,?,?,?)", (session_id, key, f"{backend}:refused", 0))
+    with contextlib.closing(con_factory()) as con, con:
+        s = con.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+        key = cache_key(s["digest_hash"], backend)
+        agent_key = f"agent:{s['digest_hash']}"
+        if con.execute(
+            "SELECT 1 FROM analyzed WHERE session_id=? AND (digest_hash=? OR (backend LIKE 'agent:%' AND digest_hash=?))",
+            (session_id, key, agent_key),
+        ).fetchone():
+            return session_id, 0, "cached"
+        moves, blocks = digest_moves(con, session_id)
+        if not moves:
+            con.execute("INSERT OR REPLACE INTO analyzed VALUES (?,?,?,?)", (session_id, key, backend, 0))
             con.commit()
-            return session_id, 0, "refused by the model (recorded, not retried)"
-        for t in out.get("threads", []):
-            t["_offset"] = offset
-            results.append(t)
-            earlier.append(t["title"])
-        offset += len(part)
-    con.execute("DELETE FROM threads WHERE session_id=?", (session_id,))
-    merged = merge_same_title(results)
-    con.execute("INSERT OR REPLACE INTO analyzed VALUES (?,?,?,?)", (session_id, key, backend, len(merged)))
-    for t in merged:
-        first = max(1, min(len(moves), t["first_move"])) - 1
-        last = max(1, min(len(moves), t["last_move"])) - 1
-        con.execute("""INSERT INTO threads(session_id, title, summary, kind, status, first_turn, last_turn, first_ts,
-                       last_ts, quote, next_step, keywords, backend, digest_hash, loose_ends)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (session_id, t["title"], t["summary"], t["kind"], t["status"], moves[first]["first_idx"],
-                     moves[last]["last_idx"], moves[first]["ts_first"], moves[last]["ts_last"], t["quote"],
-                     t["next_step"], json.dumps(t["keywords"]), backend, key, json.dumps(t["loose_ends"])))
-    con.commit()
-    return session_id, len(merged), f"{time.time() - t0:.0f}s"
+            return session_id, 0, "empty"
+        call = BACKENDS[backend]
+        system = system_prompt()
+        results, offset, earlier = [], 0, []
+        t0 = time.time()
+        for part in chunks(blocks):
+            context = ""
+            if earlier:
+                context = ("Threads already found in earlier parts of this session (continue them if they come back, "
+                           "reuse the exact title):\n" + "\n".join(f"- {t}" for t in earlier) + "\n\n")
+            user = (f"Session: {s['title'] or s['ai_title'] or ''} | project {s['project']} | "
+                    f"{s['started'][:10]} .. {s['ended'][:10]}\n\n{context}" + "\n\n".join(part))
+            try:
+                out = call(system, user)
+            except Refused:
+                con.execute("INSERT OR REPLACE INTO analyzed VALUES (?,?,?,?)", (session_id, key, f"{backend}:refused", 0))
+                con.commit()
+                return session_id, 0, "refused by the model (recorded, not retried)"
+            for t in out.get("threads", []):
+                t["_offset"] = offset
+                results.append(t)
+                earlier.append(t["title"])
+            offset += len(part)
+        con.execute("DELETE FROM threads WHERE session_id=?", (session_id,))
+        merged = merge_same_title(results)
+        con.execute("INSERT OR REPLACE INTO analyzed VALUES (?,?,?,?)", (session_id, key, backend, len(merged)))
+        for t in merged:
+            first = max(1, min(len(moves), t["first_move"])) - 1
+            last = max(1, min(len(moves), t["last_move"])) - 1
+            con.execute("""INSERT INTO threads(session_id, title, summary, kind, status, first_turn, last_turn, first_ts,
+                           last_ts, quote, next_step, keywords, backend, digest_hash, loose_ends)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (session_id, t["title"], t["summary"], t["kind"], t["status"], moves[first]["first_idx"],
+                         moves[last]["last_idx"], moves[first]["ts_first"], moves[last]["ts_last"], t["quote"],
+                         t["next_step"], json.dumps(t["keywords"]), backend, key, json.dumps(t["loose_ends"])))
+        con.commit()
+        return session_id, len(merged), f"{time.time() - t0:.0f}s"
 
 
 def merge_same_title(threads):

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import urllib.request
 
-from . import config, db
+from . import auth, config, db
 from .extract import area_of, project_name
 
 TOP = 3
@@ -83,6 +83,9 @@ def _post(path, body, timeout):
     url = f"http://127.0.0.1:{config.get().server_port}{path}"
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"content-type": "application/json"})
+    key = auth.management_key()
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read() or b"{}")
 
@@ -112,11 +115,9 @@ def session_end(payload):
              "reason": payload.get("reason"), "at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds")}
     with open(queue_path(), "a") as fh:
         fh.write(json.dumps(entry) + "\n")
-    url = f"http://127.0.0.1:{cfg.server_port}/api/queue"
     try:
-        req = urllib.request.Request(url, data=b"{}", method="POST", headers={"content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=0.5):
-            return None                 # the service drains the queue
+        _post("/api/queue", {}, 0.5)
+        return None                     # the service drains the queue
     except OSError:
         pass
     log = open(os.path.join(cfg.data_dir, "drain.log"), "a")

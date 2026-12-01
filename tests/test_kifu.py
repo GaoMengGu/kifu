@@ -128,6 +128,148 @@ def test_prompts_name_the_configured_user(store):
     assert "Ada" in analyze.system_prompt(link.LINE_SYSTEM)
 
 
+def test_output_language_and_chinese_notes(store):
+    from kifu import notes
+    cfg, _ = store
+    old_key = analyze.cache_key("same-session", "fixture")
+    cfg.language = "简体中文"
+    assert analyze.cache_key("same-session", "fixture") != old_key
+    for template in (analyze.SYSTEM, link.LINE_SYSTEM, notes.SYSTEM, verify.JUDGE_SYSTEM):
+        prompt = analyze.system_prompt(template)
+        assert "简体中文" in prompt and "JSON keys" in prompt
+    assert notes.DECISION.search("这里决定采用 SQLite，因为维护简单。")
+    assert notes.PROMISE.search("这次先跳过，下次补上导出功能。")
+
+
+@pytest.mark.parametrize("model", ["gpt-6.1-sol", "openai/o3", "qwen3"])
+def test_openai_backend_uses_compatible_parameters(store, monkeypatch, model):
+    import httpx
+    cfg, _ = store
+    cfg.openai_model = model
+    sent = []
+
+    def post(url, **kwargs):
+        sent.append(kwargs["json"])
+        return httpx.Response(200, request=httpx.Request("POST", url),
+                              json={"choices": [{"message": {"content": '{"session_gist": "test", "threads": []}'}}]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    assert analyze.call_openai("system", "user") == {"session_gist": "test", "threads": []}
+    body, = sent
+    assert json.dumps(analyze.THREAD_SCHEMA, ensure_ascii=False) in body["messages"][0]["content"]
+    if model == "qwen3":
+        assert body["max_tokens"] == 6000 and "chat_template_kwargs" in body
+    else:
+        assert body["max_completion_tokens"] == 6000
+        assert not {"max_tokens", "temperature", "chat_template_kwargs"} & body.keys()
+
+
+@pytest.mark.parametrize("content, finish_reason, error", [
+    ('[]', 'stop', 'object'),
+    ('{"session_gist":"test","threads":[{"title":"incomplete"}]}', 'stop', 'missing'),
+    ('{"session_gist":"test","threads":[]}', 'length', 'truncated'),
+    ('{"session_gist":"test","threads":[{"title":', 'stop', 'JSON'),
+])
+def test_openai_rejects_bad_model_output_before_writing(store, monkeypatch, content, finish_reason, error):
+    import httpx
+
+    def post(url, **kwargs):
+        return httpx.Response(200, request=httpx.Request("POST", url), json={"choices": [{
+            "finish_reason": finish_reason, "message": {"content": content}}]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    with pytest.raises(ValueError, match=error):
+        analyze.call_openai("system", "user")
+
+
+def test_failed_analysis_rolls_back_and_releases_database_lock(store, monkeypatch):
+    cfg, con = store
+    sid = one(con, "SELECT session_id FROM threads LIMIT 1")
+    before = [tuple(r) for r in con.execute("SELECT * FROM threads WHERE session_id=?", (sid,))]
+    con.execute("DELETE FROM analyzed WHERE session_id=?", (sid,))
+    con.commit()
+    broken = {"title": "incomplete", "summary": "missing keywords", "kind": "feature", "status": "proposed",
+              "first_move": 1, "last_move": 1, "quote": "test", "next_step": "test", "loose_ends": []}
+    monkeypatch.setitem(analyze.BACKENDS, "fixture", lambda *args: {"threads": [broken]})
+    with pytest.raises(KeyError) as failure:
+        analyze.analyze_session(lambda: db.connect(cfg.db_path), sid, "fixture")
+    assert failure.value.args == ("keywords",)
+    probe = sqlite3.connect(cfg.db_path, timeout=0.05)
+    try:
+        probe.execute("UPDATE sessions SET title=title WHERE id=?", (sid,))
+        probe.commit()
+    finally:
+        probe.close()
+    assert [tuple(r) for r in con.execute("SELECT * FROM threads WHERE session_id=?", (sid,))] == before
+    assert not con.execute("SELECT 1 FROM analyzed WHERE session_id=?", (sid,)).fetchone()
+
+
+def test_run_publishes_successes_before_reporting_failed_sessions(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from kifu import cli, notes, sources
+    _, con = store
+    monkeypatch.setattr(sources, "pull", lambda: [])
+    monkeypatch.setattr(extract, "scan_archive", lambda con: None)
+    monkeypatch.setattr(cli, "cmd_embed", lambda *args: None)
+    monkeypatch.setattr(analyze, "analyze", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(notes, "take", lambda *args, **kwargs: pytest.fail("must not proceed after failed analysis"))
+    published = []
+    monkeypatch.setattr(link, "build_lines", lambda *args, **kwargs: published.append(True))
+    with pytest.raises(SystemExit, match="sessions failed"):
+        cli.cmd_run(SimpleNamespace(db=None, backend="fixture", workers=1), con)
+    assert published == [True], "successful threads must reach the report even when another session fails"
+
+
+@pytest.mark.parametrize("first_failure", ["truncated", "502", "reasoning_502"])
+def test_openai_retries_transient_failure_with_a_bounded_budget(store, monkeypatch, first_failure):
+    import httpx
+
+    sent = []
+    pauses = []
+
+    def post(url, **kwargs):
+        sent.append(dict(kwargs["json"]))
+        request = httpx.Request("POST", url)
+        if len(sent) == 1:
+            if first_failure == "502":
+                return httpx.Response(502, request=request)
+            if first_failure == "reasoning_502":
+                return httpx.Response(502, request=request, json={"error": {"message":
+                    "empty reply: whole output spent on reasoning; raise max_tokens"}})
+            return httpx.Response(200, request=request, json={"choices": [{
+                "finish_reason": "length", "message": {"content": "{broken"}}]})
+        return httpx.Response(200, request=request, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": '{"session_gist":"test","threads":[]}'}}]})
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(analyze.time, "sleep", pauses.append)
+    assert analyze.call_openai("system", "user")["threads"] == []
+    assert len(sent) == 2
+    if first_failure in {"truncated", "reasoning_502"}:
+        assert sent[1]["max_tokens"] > sent[0]["max_tokens"]
+    else:
+        assert sent[1]["max_tokens"] == sent[0]["max_tokens"]
+        assert pauses
+
+
+@pytest.mark.parametrize("status", [401, 429, 502])
+def test_openai_retry_limit_and_auth_failures(store, monkeypatch, status):
+    import httpx
+
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(True)
+        return httpx.Response(status, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(analyze.time, "sleep", lambda _: None)
+    with pytest.raises(httpx.HTTPStatusError):
+        analyze.call_openai("system", "user")
+    assert len(calls) == (1 if status == 401 else 2)
+
+
 # ---- link --------------------------------------------------------------------------------------------------
 
 def test_an_idea_is_followed_across_sessions(store):
@@ -182,6 +324,180 @@ def client(store, monkeypatch):
     c = TestClient(api.app, base_url="http://127.0.0.1:8765")
     c.started = started
     return c
+
+
+def test_password_protects_reads_writes_and_keeps_origin_checks(client, monkeypatch):
+    from kifu import auth
+    auth.reset_rate_limits()
+    monkeypatch.setenv("KIFU_AUTH_PASSWORD", "local-test-password")
+    monkeypatch.setenv("KIFU_AUTH_USER", "kifu")
+    # The SPA shell and auth bootstrap stay public so the browser renders the key login screen (no Basic popup).
+    assert client.get("/").status_code == 200
+    assert client.get("/api/auth/status").json() == {"auth_required": True, "authenticated": False, "mode": "key"}
+    response = client.get("/api/report")
+    assert response.status_code == 401 and "www-authenticate" not in response.headers
+    assert client.get("/api/report", headers={"authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/api/report", auth=("kifu", "wrong")).status_code == 401
+    assert client.get("/api/report", headers={"authorization": "Basic broken"}).status_code == 401
+
+    # Bearer, X-Management-Key, login cookie, and legacy Basic all work.
+    assert client.get("/api/report", headers={"authorization": "Bearer local-test-password"}).status_code == 200
+    assert client.get("/api/report", headers={"x-management-key": "local-test-password"}).status_code == 200
+    assert client.get("/api/report", auth=("kifu", "local-test-password")).status_code == 200
+
+    # Login sets HttpOnly signed session cookie; logout clears it.
+    assert client.post("/api/auth/login", json={"key": "wrong"}).status_code == 401
+    login = client.post("/api/auth/login", json={"key": "local-test-password", "remember": True})
+    assert login.status_code == 200 and auth.SESSION_COOKIE in login.cookies
+    assert client.get("/api/auth/status").json()["authenticated"] is True
+    assert client.get("/api/report").status_code == 200
+    assert client.post("/api/jobs", json={"kind": "pull"},
+                       headers={"origin": "https://evil.example"}).status_code == 403
+    assert not client.started
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/report").status_code == 401
+
+
+def test_separate_ingest_key_only_authorizes_ingest_routes(client, monkeypatch):
+    from kifu import auth
+    auth.reset_rate_limits()
+    monkeypatch.setenv("KIFU_AUTH_KEY", "admin-secret-key")
+    monkeypatch.setenv("KIFU_INGEST_KEY", "agent-push-only-key")
+    assert client.get("/api/report", headers={"authorization": "Bearer agent-push-only-key"}).status_code == 401
+    assert client.get("/api/ingest/status", headers={"authorization": "Bearer agent-push-only-key"}).status_code == 200
+    assert client.get("/api/ingest/status", headers={"authorization": "Bearer admin-secret-key"}).status_code == 200
+
+
+def test_agent_ingest_distill_and_bundle_work_without_server_llm(client, store):
+    cfg, con = store
+    cfg.backend = "agent"
+    # 1. Push a DSH session with a secret that must be redacted before storage.
+    push = client.post("/api/ingest/sessions", json={
+        "tool": "dsh",
+        "host": "macbook",
+        "sessions": [{
+            "id": "dsh-sess-001",
+            "cwd": "/home/ada/code/tidepool",
+            "title": "DSH 重构讨论",
+            "turns": [{
+                "ts": "2026-03-10T10:00:00Z",
+                "ended": "2026-03-10T10:15:00Z",
+                "prompt": "帮我设计一个 DSH 推送插件，测试密钥 OPENWEATHER_API_KEY=4b7e9c2d8f1a6e3b",
+                "reply": "已规划好通过 HTTP Skill 接口提交会话与提炼结果，测试部分稍后补齐。",
+                "files": ["/home/ada/code/tidepool/dsh_plugin.py"],
+            }],
+        }],
+    })
+    assert push.status_code == 200
+    body = push.json()
+    assert body["ingested"] == 1 and body["session_ids"] == ["dsh-sess-001"]
+    assert body["embed_error"] is None
+    assert one(con, "SELECT COUNT(*) FROM turns WHERE prompt LIKE '%4b7e9c2d8f1a6e3b%'") == 0
+
+    # 2. Pull pending session digest for external Agent distillation.
+    pending = client.get("/api/ingest/pending", params={"tool": "dsh"}).json()
+    assert pending["total_pending"] >= 1
+    assert any(s["session_id"] == "dsh-sess-001" for s in pending["sessions"])
+
+    # 3. Submit Agent-distilled threads + decisions + promises -> embeds threads & rebuilds lines without LLM API.
+    ana = client.post("/api/ingest/analysis", json={
+        "analyzer": "agent:dsh",
+        "analyses": [{
+            "session_id": "dsh-sess-001",
+            "threads": [{
+                "title": "DSH 会话推送插件",
+                "kind": "feature",
+                "status": "started",
+                "summary": "通过 Skill 将 DSH 会话直接推送到 Kifu 并由 Agent 自主提炼。",
+                "first_move": 1,
+                "last_move": 1,
+                "quote": "帮我设计一个 DSH 推送插件",
+                "loose_ends": ["补齐推送插件的集成测试"],
+                "next_step": "编写 kifu_push.py 测试",
+                "keywords": ["dsh", "skill", "ingest"],
+            }],
+            "decisions": [{"text": "使用零依赖 Python 脚本推送", "because": "可在任意 Agent 沙箱中直接运行", "quote": "通过 HTTP Skill 接口"}],
+            "promises": [{"text": "补充测试代码", "because": "当前先完成接口", "quote": "测试部分稍后补齐"}],
+        }],
+    })
+    assert ana.status_code == 200
+    assert ana.json()["linked"] is True and ana.json()["threads_embedded"] == 1
+
+    # Verify it appears on the web API immediately and is no longer pending.
+    lines_res = client.get("/api/lines", params={"q": "DSH", "tool": "dsh"}).json()
+    assert lines_res["total"] == 1 and lines_res["items"][0]["title"] == "DSH 会话推送插件"
+    assert client.get("/api/ingest/pending", params={"session_id": "dsh-sess-001"}).json()["total_pending"] == 0
+    # Server LLM analyze also treats agent-analyzed sessions as cached.
+    sid, n, status = analyze.analyze_session(lambda: db.connect(cfg.db_path), "dsh-sess-001", "fixture")
+    assert status == "cached"
+
+    # 4. One-shot bundle push from Gemini CLI.
+    bundle = client.post("/api/ingest/bundle", json={
+        "tool": "gemini",
+        "host": "workstation",
+        "sessions": [{
+            "id": "gem-002",
+            "project": "kifu-skill",
+            "title": "Gemini 自主提炼体验",
+            "turns": [{"ts": "2026-03-11T12:00:00Z", "prompt": "自动整理今天的思路", "reply": "已整理完成"}],
+            "threads": [{
+                "title": "Gemini 自动整理思路",
+                "kind": "idea",
+                "status": "proposed",
+                "summary": "让 Gemini CLI 在会话结束后自动调用 kifu-sync。",
+                "loose_ends": ["配置 Gemini 结束钩子"],
+                "keywords": ["gemini", "skill"],
+            }],
+        }],
+    })
+    assert bundle.status_code == 200
+    assert bundle.json()["sessions"]["ingested"] == 1 and bundle.json()["analysis"]["linked"] is True
+    assert client.get("/api/lines", params={"tool": "gemini", "q": "Gemini"}).json()["total"] == 1
+
+
+def test_embeddings_probe_endpoint(client):
+    res = client.post("/api/embeddings/test")
+    assert res.status_code == 200
+    assert res.json()["ok"] is True and res.json()["dimensions"] > 0
+
+
+def test_missing_analysis_key_does_not_start_paid_jobs(client, store, monkeypatch):
+    cfg, _ = store
+    cfg.backend, cfg.openai_api_key_env = "openai", "KIFU_TEST_ANALYSIS_KEY"
+    monkeypatch.delenv("KIFU_TEST_ANALYSIS_KEY", raising=False)
+    assert client.get("/api/health").json()["analysis_configured"] is False
+    response = client.post("/api/jobs", json={"kind": "run"})
+    assert response.status_code == 503 and not client.started
+    with pytest.raises(RuntimeError, match="KIFU_TEST_ANALYSIS_KEY"):
+        analyze.call_openai("system", "user")
+    assert client.post("/api/jobs", json={"kind": "pull"}).status_code == 202
+
+
+@pytest.mark.parametrize("exit_codes, expected", [([1], ["pull"]), ([0, 1], ["pull", "scan"])])
+def test_web_sync_stops_and_reports_a_failed_stage(monkeypatch, exit_codes, expected):
+    from types import SimpleNamespace
+
+    from kifu import api
+    called = []
+
+    def popen(cmd, **kwargs):
+        called.append(cmd[-1])
+        code = exit_codes[len(called) - 1]
+        return SimpleNamespace(stdout=iter(["stage output\n"]), wait=lambda: code)
+
+    monkeypatch.setattr(api.subprocess, "Popen", popen)
+    job = {"kind": "pull", "log": []}
+    api._run_job(job)
+    assert called == expected
+    assert job["status"] == "failed" and job["exit_code"] == 1
+
+
+def test_chinese_digest_preserves_structured_statuses(client, store):
+    cfg, _ = store
+    cfg.language = "简体中文"
+    result = client.get("/api/digest?quiet_days=0").json()
+    assert "想法已沉寂" in result["text"]
+    assert result["items"] and result["items"][0]["status"] in link.OPEN
 
 
 def test_api_reads(client):

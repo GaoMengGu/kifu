@@ -1,203 +1,190 @@
-# kifu
+# Kifu（棋谱）· 编程会话想法与工作流回顾
 
-**Find the ideas you left behind in your Claude Code sessions.**
+**找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。**
 
-kifu reads every Claude Code session on your machines, finds the ideas in them — the feature you
-asked about at midnight, the offer you said yes to and never came back for, the list where only two
-of four items got done — and follows each one across sessions and machines until it shipped, was
-dropped, or went quiet. It also shows how you work: when you drive with "go on", when you are deep in
-something, how long you stay on one thing, and how often a question from the assistant goes unanswered.
+> 本项目基于上游开源项目 **[gweber/kifu](https://github.com/gweber/kifu)**（`v0.4.1`）进行深度中文重构与架构扩展。非常感谢原作者 **Taro ([gweber](https://github.com/gweber))** 提出将围棋「**棋谱（Kifu）**」与「**余味 / 潜力（Aji）**」概念引入 AI 编程会话复盘的绝佳创意与扎实基础。
 
-![Open ideas, most potential first](docs/aji.png)
+Kifu 能够汇聚来自 **Claude Code、Codex CLI、Gemini CLI、DSH、Cline、Hermes Agent、OpenCode** 以及任意自定义 Agent 的历史会话，自动脱敏、向量化并提炼其中尚未完成的想法——那些深夜提出的设计、答应要做却中途切走的事项、只完成了一半的清单——并跨会话、跨工具持续追踪，直到它们交付、放弃或沉寂，同时直观呈现你的工作节奏与使用习惯。
 
-*Kifu* is the record of a game of Go. *Aji* — literally "taste" — is the potential left on the board:
-stones that are not dead yet and can still come alive. kifu keeps the record and ranks the aji.
+![待继续的想法（Aji）](docs/aji.png)
 
-## Why
+*「棋谱（Kifu）」是一盘围棋的完整记录；「余味（Aji）」是棋盘上尚未死透、随时可能重新盘活的潜能。Kifu 留存你的开发棋谱，并为每份余味排序。*
 
-Working with Claude Code, ideas arrive faster than they get finished. A question turns into a design,
-the design into three follow-ups, and then something breaks and the session moves on. The next idea
-starts in a new session, sometimes on another machine. Nothing is lost — it is all in
-`~/.claude/projects` — but nobody reads 2.7 GB of JSONL to find out what was left open.
+---
 
-On the machines this was built for, three months came to 297 sessions and 7,900 prompts on two
-computers. kifu found 1,228 ideas in them; 506 were still open, with 1,489 concrete loose ends. One in
-eight questions the assistant asked was never answered — the next prompt went somewhere else. And
-Claude Code deletes session files after `cleanupPeriodDays` (30 by default): the oldest sessions were
-already gone.
+## 本版本重构亮点
 
-## What you get
+相比上游 `0.4.1`，本仓库（[GaoMengGu/kifu](https://github.com/GaoMengGu/kifu)）重点完成了以下四项架构与体验重构：
 
-**A web app** (`kifu serve`)
+1. **向量模型解耦，由用户自行部署**
+   - 移除容器内嵌的本地 `ollama` 服务与强依赖，轻量化部署。
+   - 支持任意兼容 OpenAI `/v1/embeddings` 的外部向量服务（自建 Ollama、vLLM、OneAPI/网关、SiliconFlow、OpenAI 等），支持环境变量 `KIFU_EMBED_URL` / `KIFU_EMBED_MODEL` / `KIFU_EMBED_API_KEY` 配置，并提供瞬态重试与 `kifu probe-embed` / 网页一键连通性测试。
+2. **CLIProxyAPI / Magpie 风格访问密钥门户认证**
+   - 彻底告别浏览器原生 HTTP Basic 弹窗，改为美观的**访问密钥登录页**。
+   - 登录后签发 HMAC-SHA256 签名 `HttpOnly` 会话 Cookie（支持 30 天记住登录与登录防爆破限流）；API 同时支持 `Authorization: Bearer <key>`、`X-Management-Key`、`X-API-Key` 鉴权。
+   - 支持可选的独立推送密钥 `KIFU_INGEST_KEY`（仅授权 `/api/ingest/*`，方便远程 Agent / Skill 安全推送而不暴露管理权限）。
+3. **全新美化与模块化的 Web UI**
+   - 前端重构拆分为 `kifu/web/`（`index.html`、`styles.css`、`app.js`），同时保持 `kifu report` 静态单文件离线导出完全可用。
+   - 「和纸玄石」视觉体系，支持 **浅色 / 深色 / 跟随系统** 一键切换；新增动态任务横幅与可展开实时日志抽屉、多维度排序（潜力分 / 最近活跃 / 沉寂天数 / 投入时长）、模态框重命名与实时搜索合并、Toast 轻提示、会话轮次预览以及**「Agent 接入中心」**弹窗。
+4. **多 Agent 原生接入与通用 Skill（不强依赖大模型 API）**
+   - 新增完整的 HTTP 接入与自主提炼管线（`/api/ingest/*`）及零依赖通用 Agent Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)**。
+   - 不仅支持服务端大模型 API 分析，更支持 **Gemini CLI、DSH、Claude Code、Codex、Antigravity** 等 Agent **自身作为采集器与提炼引擎**：自动收集本机或当前对话提交向量化、拉取待提炼摘要、由 Agent 亲自提炼想法/未完成项/决策/承诺并回传，免服务端大模型 API 费用即可自动聚类并汇总展示到网页端。
+   - 增强 Codex `.jsonl.zst` / `.jsonl.zstd` 及新版事件解析、Gemini CLI 解析，新增 `dsh`（JSON/JSONL）与 `generic` 适配器，以及 `kifu link --no-llm` 免模型聚类模式。
 
-- **Aji:** open ideas, ranked by how much is left and how long they have been quiet. Each shows the
-  verdict, the loose ends, your own words from the session that started it, and the command to resume
-  that session — on the machine it ran on. Mark ideas done or dismissed; the marks survive re-analysis.
-- **Timeline:** every idea as a line from its first to its last session, one lane per project.
-- **Sessions:** day by day, which ideas lived in which session.
-- **Habits:** when you work, how you prompt week by week, focus stretches, time to answer, juggling
-  between sessions, questions left behind, how long ideas live.
+---
+
+## 核心功能
+
+### Web 控制台（`kifu serve`）
+- **待继续的想法（Aji）**：按潜力分、最近活跃、沉寂天数或投入时长排序；展示 AI 判词、未完成清单、你的原始原话、Git 后续提交核实状态、跨工具流转旅程、活跃时长与 Token 消耗；支持标记完成/忽略、重命名、合并、拆分线索（所有人工校正均在重建后保留，且标记数量足够后会自动校准评分权重）。
+- **时间线（Timeline）**：按项目泳道直观展示每个想法从提出到最近活跃的生命轨迹。
+- **会话记录（Sessions）**：按日归档各工具与各主机上的会话，支持按工具/项目/关键词检索、一键复制续聊命令，并可直接点击**「查看轮次」**浏览完整问答记录。
+- **使用习惯（Habits）**：活跃时段热力图、每周提问模式分布、连续专注时长、回复间隔、多会话切换频率、被落下的助手提问、时间投入去向与跨工具流转统计。
 
 | | |
 |---|---|
-| ![Timeline](docs/timeline.png) | ![Sessions](docs/sessions.png) |
+| ![时间线](docs/timeline.png) | ![会话记录](docs/sessions.png) |
 
-![Habits](docs/habits.png)
+![使用习惯](docs/habits.png)
 
-**Inside Claude Code** (`kifu install claude`)
+### 深度集成与研发工具
+- **Claude Code 原生集成（`kifu install claude`）**：会话启动自动提示当前项目未完成想法、**Déjà vu** 相似旧想法提醒、会话结束自动入队增量分析，以及内置 stdio **MCP Server**（`kifu_ideas`、`kifu_idea`、`kifu_brief`、`kifu_decisions`、`kifu_why`、`kifu_mark`）。
+- **意图溯源（`kifu blame file:line`）**：类似 `git blame`，但直接追溯写出这行代码的 AI 会话、你的原始提示词和所属想法。
+- **决策与承诺（`kifu decisions` / `kifu promises`）**：提取架构选型背后的原因，以及助手曾说「稍后再做」却遗忘的承诺。
+- **规则沉淀与记忆体检（`kifu rules` / `kifu memory-check`）**：将反复纠正助手的偏好归纳为可写入 `CLAUDE.md` 的规则，并检查已失效的路径与孤立记忆文件。
+- **Hermes Agent 插件**：详见 [hermes-plugin/](hermes-plugin/)。
 
-- **When a session starts,** the project's open ideas appear — to you, and to Claude as context:
-  ```
-  kifu: 2 open ideas in tidepool
-    • Weekend low-tide push alerts (proposed, since 2026-08-03) — next: Daily job that checks the next 7 days
-    • Offline mode for tidepool (started, since 2026-07-07) — next: Banner when cached predictions are older than a week
-  ```
-- **An MCP server** with `kifu_ideas`, `kifu_idea`, `kifu_brief`, `kifu_decisions`, `kifu_why` and `kifu_mark`, so
-  Claude can answer "what did I leave open here?", "why was this decided?" or "why does this code exist?" mid-session.
-- **`kifu resume <idea>`** starts a *new* session from a brief of the idea — what it was in your own words, the
-  loose ends still open, what git shows happened since, the files it touched — on the machine it ran on.
-  A fresh brief instead of a weeks-old context.
-- **When a session ends,** it is queued and analyzed two quiet minutes later. No manual runs.
-- **`/kifu`** as a slash command when installed as a plugin: `/plugin marketplace add gweber/kifu`, then
-  `/plugin install kifu@kifu`.
+---
 
-**Corrections that stick:** rename an idea, merge two that are the same, or pull a thread out of an idea it
-does not belong to. Your corrections survive every rebuild, and once you have marked a few dozen ideas done
-or dismissed, scores lean towards what you actually pick up.
+## 快速开始
 
-**Knowing why, and not repeating yourself**
+### 方式一：Docker Compose 部署（推荐）
 
-- **`kifu blame file:line`** is git blame for intent: the session and your own prompt that wrote a line, the idea it
-  belonged to, and the commit. It replays the edits recorded in the sessions that wrote the file; when no edit
-  matches, it falls back to the commit message, then to timing, and says which. Claude can ask the same through
-  the MCP tool `kifu_why` before changing code whose purpose is unclear.
-- **Decisions and promises** (`kifu decisions`, `kifu promises`, MCP `kifu_decisions`): choices with their reasons
-  ("Svelte instead of React, because the bundle stays small"), and what the assistant said it would do later and
-  never did. Both show on the idea and in its brief.
-- **Déjà vu:** when a new session's first prompts resemble an earlier idea, Claude gets the candidates as context
-  and mentions one only when it is clearly what you are returning to.
-- **`kifu rules`:** the corrections you keep repeating ("no shims", "stop pausing"), worded as rules and checked
-  against your CLAUDE.md files and memory, with the file each belongs in.
-- **`kifu memory-check`:** memory and CLAUDE.md files that name paths which are gone, memories the index never loads,
-  and memory of projects that moved, with where their files are written now.
-- **Effort:** time and tokens per idea, and where the time went: shipped, dropped, or parked after hours of work.
-- **Journeys:** ideas that moved between tools, like a Hermes chat that became Claude Code work, and what became of them.
-
-**A JSON API** with OpenAPI docs at `/docs`, including a compact form for agents and a digest of ideas
-that went quiet.
-
-**A terminal view:** `kifu ideas`, `kifu sessions`, `kifu show <session>`, `kifu threads`.
-
-**A plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent)** — an Ideas tab in the
-dashboard, five agent tools ("what did I leave unfinished in tidepool?", "why did we pick Svelte?"), `/kifu`, and a weekly digest — on
-Telegram with Done, Dismiss and Brief buttons, at the hour you usually start coding if you like.
-See [hermes-plugin/](hermes-plugin/).
-
-![kifu in the Hermes dashboard](docs/hermes-ideas.png)
-
-## Try it without your own sessions
+1. 克隆仓库并准备配置文件：
 
 ```bash
-pip install "kifu[web] @ git+https://github.com/gweber/kifu"
+git clone https://github.com/GaoMengGu/kifu.git
+cd kifu
+cp .env.example .env
+cp deploy/config.example.toml deploy/config.toml
+```
+
+2. 编辑 `.env`，填写访问密钥与**自行部署的外部向量化服务**信息（服务端大模型分析 API 为可选项）：
+
+```dotenv
+# 网页与 API 访问密钥（CLIProxyAPI / Magpie 风格登录）
+KIFU_AUTH_KEY=请替换为强随机密钥
+# 可选：为外部 Agent Skill 分配独立推送密钥
+# KIFU_INGEST_KEY=
+
+# 外部向量化服务（兼容任意 OpenAI /v1/embeddings 接口）
+KIFU_EMBED_URL=http://your-embedding-host:11434/v1/embeddings
+KIFU_EMBED_MODEL=bge-m3
+KIFU_EMBED_API_KEY=
+
+# 可选：服务端大模型分析 API（如完全采用 Agent Skill 自主提炼，可留空）
+KIFU_LLM_URL=https://api.openai.com/v1/chat/completions
+KIFU_LLM_MODEL=
+KIFU_OPENAI_API_KEY=
+```
+
+3. 如需挂载本机 Agent 日志目录或额外监听局域网/Tailscale 端口，可创建 `compose.override.yml`（已被 `.gitignore` 忽略），并在 `deploy/config.toml` 的 `allowed_hosts` 中添加对应 IP 或域名。
+
+4. 构建并启动服务：
+
+```bash
+docker compose build app
+docker compose up -d
+# 验证外部向量服务连通性
+docker compose exec -T app kifu probe-embed
+```
+
+访问 `http://127.0.0.1:18765`，在登录页输入 `KIFU_AUTH_KEY` 即可进入控制台。
+
+### 方式二：零模型 Demo 本地体验
+
+无需配置任何模型或真实会话，即可用内置合成数据体验全部功能：
+
+```bash
+pip install -e ".[web]"
 kifu demo /tmp/kifu-demo
-KIFU_CONFIG=/tmp/kifu-demo/config.toml kifu serve      # http://127.0.0.1:8765
+KIFU_CONFIG=/tmp/kifu-demo/config.toml kifu serve
 ```
 
-The demo writes eleven made-up sessions in Claude Code's file format, analyzes them with scripted
-answers and embeds them with a hashing function. No model is called.
+---
 
-## Use it on your sessions
+## Agent Skill 接入与自主提炼（Gemini / DSH / Claude Code / Codex）
 
-You need Python 3.11+, and two model endpoints:
-
-- **Analysis** reads each session once. The default is `claude -p` on your own Claude login (Sonnet,
-  medium effort, no tools). Any OpenAI-compatible server works too: vLLM, Ollama, LiteLLM, a hosted API.
-- **Embeddings** follow ideas across sessions. Any OpenAI-compatible `/v1/embeddings` endpoint; the
-  default is Ollama with `bge-m3` (`ollama pull bge-m3`), which handles prompts in any language.
+Kifu 提供标准化、零第三方依赖的通用 Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)**（仅需 Python 3.11+ 标准库），可直接安装到 **Gemini CLI、DSH、Claude Code、Codex、Antigravity** 等任意支持 Skill 或命令行调用的 Agent 中：
 
 ```bash
-pip install "kifu[web] @ git+https://github.com/gweber/kifu"
-mkdir -p ~/.config/kifu   # copy examples/config.toml from this repository there, and edit it
-kifu run        # pull, scan, embed, analyze, link, verify — later runs only read what is new
-kifu serve
-kifu install claude    # optional: hooks and MCP server in Claude Code
+export KIFU_URL="http://127.0.0.1:18765"
+export KIFU_API_KEY="你的 KIFU_AUTH_KEY 或 KIFU_INGEST_KEY"
+
+# 1. 检查连通性与待提炼数量
+python3 skills/kifu-sync/scripts/kifu_push.py status
+
+# 2. 增量采集本机多款 Agent 会话，自动脱敏并提交至 Kifu 向量化
+python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
+python3 skills/kifu-sync/scripts/kifu_push.py collect --tool gemini
+python3 skills/kifu-sync/scripts/kifu_push.py collect --tool dsh --path ~/.dsh/sessions
+
+# 3. 拉取待提炼的会话摘要，由当前 Agent 亲自提炼想法/决策/承诺（零大模型 API 费用）
+python3 skills/kifu-sync/scripts/kifu_push.py pull-pending --limit 5
+
+# 4. 提交 Agent 提炼结果（服务端自动线程向量化并聚类更新网页端）
+python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyzer agent:gemini
+
+# 5. （可选）拉取跨会话候选聚类簇，由 Agent 归纳后回传
+python3 skills/kifu-sync/scripts/kifu_push.py pull-links --limit 10
+python3 skills/kifu-sync/scripts/kifu_push.py push-links consolidated.json
+
+# 6. 或直接一站式提交当前对话 + 提炼结果
+python3 skills/kifu-sync/scripts/kifu_push.py push-bundle bundle.json
 ```
 
-`kifu config` prints the settings in effect. Every setting is described in
-[examples/config.toml](examples/config.toml).
+### 开放的 Agent 接入 HTTP API
 
-**Several machines:** add a `[[sources]]` entry with `ssh = "host"` per machine; `kifu pull` copies
-their sessions over rsync.
+所有 `/api/ingest/*` 接口均支持 `Authorization: Bearer <KEY>` 或 `X-Management-Key: <KEY>` 鉴权：
 
-**Other coding agents:** kifu also reads the histories of Codex CLI, Gemini CLI, Cline, Hermes Agent and
-OpenCode — add a source with `kind = "codex"` (or `gemini`, `cline`, `hermes`, `opencode`); the path defaults to
-where the tool keeps its history. An idea started in Codex and continued in Claude Code becomes one line, and
-resume commands open each session in the tool it came from. Chat assistants' ideas rank at half weight
-(`tool_weights`), private conversation is set aside as `personal` (`kifu reclassify` for older sessions), and
-folders that are not projects can be listed in `ignore_projects`. Aider and Cursor are not supported yet.
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/ingest/status` | 查询各 Agent 工具接入统计、待提炼会话数与向量配置状态 |
+| `POST /api/ingest/sessions` | 推送标准化会话（自动密钥脱敏、构建 moves 并调用外部向量服务） |
+| `GET /api/ingest/pending` | 拉取待 Agent 自主提炼的会话摘要与目标 Schema |
+| `POST /api/ingest/analysis` | 提交 Agent 提炼的 `threads` / `decisions` / `promises` 并自动聚类发布 |
+| `GET /api/ingest/pending-links` | 拉取待合并的跨会话候选聚类簇 |
+| `POST /api/ingest/links` | 提交 Agent 归纳的跨会话合并结果并重建想法看板 |
+| `POST /api/ingest/bundle` | 一站式提交会话与提炼结果，一次完成入库、向量化与上墙 |
 
-**Keep the history:** `kifu pull` copies session files into an archive and never deletes. Run it more
-often than Claude Code's cleanup runs — [examples/](examples/) has a systemd service and an hourly timer.
+详细字段规范与示例请参阅 [skills/kifu-sync/SKILL.md](skills/kifu-sync/SKILL.md) 和 [skills/kifu-sync/references/schema.md](skills/kifu-sync/references/schema.md)。
 
-**Cost:** the first run reads every session; after that only new or continued sessions. Each call
-sends a digest (your prompts plus the end of each reply), not the full transcript, and runs without
-MCP servers, settings or skills: a session of a few dozen prompts is around ten thousand input tokens.
+---
 
-## How it works
+## 隐私与安全
 
-| Stage | | |
-|---|---|---|
-| **pull** | rsync each machine's `~/.claude/projects` into an archive | never deletes |
-| **scan** | turns: each prompt you typed — including messages sent while the assistant was still working, where the "by the way…" ideas hide — the end of the reply, when the work ended; evidence: files written, commits, pushes, PRs, deploys, question dialogs; forks and resumes; secrets redacted | deterministic, seconds |
-| **embed** | fold "go on" and "yes do both" into the prompt they confirm; embed each move | local or any endpoint |
-| **analyze** | a model reads each session's moves and lists its threads: title, kind, status, your quote, loose ends, next step | cached per session |
-| **link** | group the same idea across sessions by embedding; a model consolidates each group — or splits it if the ideas are only related — and drops loose ends a later session settled; open ideas get an aji score | cached per group |
-| **verify** | for each open idea, ask git — on the machine the session ran on — which commits touched its files after it went quiet; a model reads those commit messages against the loose ends | model calls only for ideas with later commits, cached |
+- **入库前自动脱敏（[kifu/redact.py](kifu/redact.py)）**：所有会话文本在写入 SQLite、向量化或发送分析前，都会自动识别并替换常见 API Key（OpenAI、Anthropic、GitHub、AWS、Google、JWT、私钥、URL 凭证及敏感键值对）为 `[redacted:<kind>]`。
+- **主机与跨站防护**：强制校验 `Host`（防御 DNS Rebinding）和写请求的 `Origin`（防御 CSRF）；登录接口内置单 IP 失败限流。
+- **公网发布建议**：当前内置服务为 HTTP，建议仅在可信本机、局域网或 Tailscale 内网使用；如需公网访问，请置于 HTTPS 反向代理之后，详见 [SECURITY.md](SECURITY.md)。
 
-Status comes from what the sessions show: writes and commits count as evidence, a reply that says
-"done" does not. But work often finishes outside a session — from the terminal, another agent, a session
-that never mentions the idea — so `verify` adds what git shows: *"20+ commits touched its files since it
-went quiet; none of them address the loose ends"*, or a loose end struck through because a commit settled it.
-An idea whose loose ends all look settled drops down the ranking and out of the digest, but stays visible.
-It is evidence, not a verdict: ideas that wrote no files, or live outside a git repository, cannot be checked.
+---
 
-### What the habits measure
-
-- **Modes:** *go on* (short confirmations), *short direction*, *question*, *long prompt* (280+ characters).
-- **Focus stretch:** consecutive prompts on one topic, until a switch, a pause of more than 45 minutes
-  after the assistant finished, or the end of the session. Topic changes come from the analyzed threads,
-  with embeddings as a fallback. The assistant's working time is included.
-- **Time to answer:** from the end of a reply to your next prompt, pauses left out.
-- **Questions left behind:** replies ending in a question whose next prompt belongs to a different
-  thread, or that ended the session.
-- **Recommendation taken:** in question dialogs that marked an option as recommended.
-
-These are measurements of a conversation log, not of a person: a long focus stretch can be a long
-autonomous run, and a slow answer can be a phone call.
-
-## Privacy
-
-Everything is stored locally, and secrets in session text — API keys, tokens, passwords in URLs — are
-redacted when kifu scans, before anything is stored, embedded or analyzed. Session digests go to the analysis backend you configure — Anthropic
-with the default, where the sessions came from in the first place, or a local model if you point
-`[analysis]` at one. The web app and API have no authentication and bind to `127.0.0.1`. See
-[SECURITY.md](SECURITY.md).
-
-## Development
+## 开发与测试
 
 ```bash
 pip install -e ".[dev]"
 pytest -q tests/
-ruff check kifu tests hermes-plugin
-
-# the dashboard plugin, rendered and clicked through in jsdom
-python tests/dump_plugin_fixtures.py /tmp/kifu-fixtures.json
-npm install --no-save react react-dom jsdom
-KIFU_FIXTURES=/tmp/kifu-fixtures.json node hermes-plugin/dashboard/render_check.js
+ruff check kifu tests hermes-plugin skills/kifu-sync/scripts/kifu_push.py
 ```
 
-The tests run against the demo store: no network, no model.
+测试完全基于合成 Demo 数据集运行，不依赖外网和真实大模型 API。
+
+---
+
+## 致谢
+
+衷心感谢原项目 **[gweber/kifu](https://github.com/gweber/kifu)** 及其作者 **Taro** 的开源贡献。原项目用围棋「棋谱」与「余味（Aji）」来重新审视人类与 AI 编程助手协作过程的设计哲学令人深受启发，本项目的所有重构与中文扩展均建立在原仓库的优雅架构之上。
 
 ## License
 
-MIT
+MIT — 详见 [LICENSE](LICENSE)。

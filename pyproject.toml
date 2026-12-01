@@ -29,14 +29,15 @@ dev = ["pytest>=8", "fastapi>=0.110", "uvicorn>=0.29", "ruff>=0.5"]
 kifu = "kifu.__main__:main"
 
 [project.urls]
-Homepage = "https://github.com/gweber/kifu"
-Issues = "https://github.com/gweber/kifu/issues"
+Homepage = "https://github.com/GaoMengGu/kifu"
+Issues = "https://github.com/GaoMengGu/kifu/issues"
+Upstream = "https://github.com/gweber/kifu"
 
 [tool.setuptools]
 packages = ["kifu"]
 
 [tool.setuptools.package-data]
-kifu = ["report.html"]
+kifu = ["report.html", "web/*"]
 
 [tool.ruff]
 line-length = 120

@@ -509,9 +509,11 @@ def link_forks(con):
     """A resumed or forked session copies earlier turns. Keep each turn in the oldest session, link the copy."""
     con.execute("UPDATE turns SET dup_of=NULL")
     con.execute("DELETE FROM links WHERE kind='fork'")
+    # Copied logs may share a start time; the older archive timestamp breaks that tie.
     rows = con.execute("""SELECT t.uuid, t.session_id, s.started FROM turns t JOIN sessions s ON s.id=t.session_id
+                          LEFT JOIN files f ON f.path=s.path AND f.kind='session'
                           WHERE t.uuid IN (SELECT uuid FROM turns WHERE uuid IS NOT NULL GROUP BY uuid HAVING COUNT(*)>1)
-                          ORDER BY t.uuid, s.started""").fetchall()
+                          ORDER BY t.uuid, s.started, f.mtime, s.id""").fetchall()
     shared = collections.Counter()
     owner = None
     for uuid, sid, _ in rows:

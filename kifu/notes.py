@@ -20,10 +20,10 @@ import re
 from . import analyze, config
 
 DECISION = re.compile(r"\b(decided|decision|chose|chosen|went with|going with|opted|instead of|rather than|trade-?offs?|"
-                      r"settled on|entschieden|anstatt|stattdessen|wir nehmen|the reason|because)\b", re.I)
+                      r"settled on|entschieden|anstatt|stattdessen|wir nehmen|the reason|because)\b|决定|选择|改用|采用|而不是|因为|原因", re.I)
 PROMISE = re.compile(r"\b(out of scope|follow-?up|for later|later(?=[,.;: ])|deferred|for now|not yet|skipped|TODO|"
                      r"in a (?:later|future|separate|follow-up)|next session|später|vorerst|erst ?mal nicht|noch nicht|"
-                     r"im nächsten schritt)\b", re.I)
+                     r"im nächsten schritt)\b|稍后|之后再|下次|后续|暂缓|暂不|暂时不|以后再|还没|尚未|待办|先跳过", re.I)
 
 WINDOW = 320
 EXCERPT_CHARS = 900
@@ -50,11 +50,11 @@ SYSTEM = """You read excerpts of conversations between {user} and a coding assis
 Find two things, and nothing else:
 
 decision: a real choice between alternatives that shapes the work beyond this turn, with the reason if one is given. "Use SQLite instead of Postgres because it runs on the Pi" is one. Routine steps, "I fixed the typo", or restating the task are not.
-  text: the decision in one short sentence, English ("SQLite instead of Postgres for the event store")
-  because: the reason as given, English, written to follow the word "because" ("it runs on the Pi", not "because it runs on the Pi" or "to save memory"); empty when none is given
+  text: the decision in one short sentence, {language}
+  because: the reason as given, {language}, without a leading conjunction; empty when none is given
 
 promise: the assistant deferring or leaving out something itself, meaning to come back to it: "I'll add caching later", "error handling is out of scope for now", "skipped the migration for now". Not the user's own plans, not a question offered as an option, not something done in the same reply.
-  text: what was deferred, one short sentence, English, as a task ("Add caching to the tide endpoint")
+  text: what was deferred, one short sentence, {language}, as a task
   because: why it was deferred, if said, written to follow the word "because"; else empty
 
 For both: excerpt is the excerpt number; quote is the exact words from the excerpt (at most 200 characters), in their original language.
@@ -94,7 +94,8 @@ def pending(con, only=None):
 
 
 def _key(digest):
-    return hashlib.sha1(f"{digest}|{hashlib.sha1(SYSTEM.encode()).hexdigest()[:8]}".encode()).hexdigest()[:16]
+    prompt = analyze.system_prompt(SYSTEM)
+    return hashlib.sha1(f"{digest}|{hashlib.sha1(prompt.encode()).hexdigest()[:8]}".encode()).hexdigest()[:16]
 
 
 def batches(sessions):

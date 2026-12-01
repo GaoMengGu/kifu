@@ -54,7 +54,7 @@ SYSTEM = """You read short messages {user} typed to coding assistants and find t
 Each message has a number. Group messages that ask for the same thing, even when worded differently or in another language ("keine shims" and "no compatibility shims" are the same). A group is a rule only if it would still apply in a future session: a lasting preference about how to work, write, name, build or communicate. Leave out one-off decisions about a single task, bug reports, chat, and moods.
 
 For each rule:
-- rule: one imperative sentence in English, the way it would be written in CLAUDE.md ("Never add compatibility shims or legacy bridges; remove them.")
+- rule: one imperative sentence in {language}, the way it would be written in CLAUDE.md
 - prompts: the numbers of every message in the group
 - scope: "global", or "project:<name>" when all its messages come from one project, or "tool:<name>" when they come from one tool other than claude
 - covered_by: the path of the existing rules file that already says this (from the list below), or null when no file does. Covered means the file states the same rule, not a related one.
@@ -123,7 +123,7 @@ def suggest(con, backend=None, refresh=False, root=None, log=print):
     files = rule_files(root)
     existing = existing_rules(files)
     listing = "\n".join(f"{n}. [{c['ts'][:10]} · {c['tool']} · {c['project']}] {c['text']}" for n, c in enumerate(cands, 1))
-    system = (SYSTEM.format(user=cfg.user, min_times=MIN_TIMES, existing=existing)
+    system = (SYSTEM.format(user=cfg.user, min_times=MIN_TIMES, existing=existing, language=cfg.language)
               + f"\n\nRefer to {cfg.user} by name or as they/them; never assume pronouns.")
     key = hashlib.sha1(f"{system}\n{listing}\n{backend}".encode()).hexdigest()[:16]
     row = con.execute("SELECT result, created FROM rule_runs WHERE input_hash=?", (key,)).fetchone()

@@ -49,7 +49,7 @@ Otherwise consolidate them into the current state of the idea:
 - summary: 2-3 sentences, the story of the idea: where it started, where it moved, where it stopped.
 - verdict: one sentence for {user} on whether this is worth picking up again and why.
 - next_step: the concrete first move when picking it up again.
-English. JSON only."""
+Write in {language}. JSON only."""
 
 
 def thread_text(t):
@@ -106,7 +106,8 @@ def group(con):
     if len(rows) < 2:
         return {r["id"]: 0 for r in rows}, set()
     mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
-    mat /= np.linalg.norm(mat, axis=1, keepdims=True)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    mat = np.divide(mat, norms, out=np.zeros_like(mat), where=norms > 0)
     dist = np.clip(1.0 - mat @ mat.T, 0.0, 2.0)
     sessions = [r["session_id"] for r in rows]
     related = {}
@@ -146,12 +147,84 @@ def score_line(status, kinds, n_loose, n_sessions, last_ts, now_ts, tools=("clau
 
 def group_key(thread_ids):
     """Threads are re-inserted with new ids whenever their session is analyzed again, so ids identify content."""
-    return hashlib.sha1(json.dumps(sorted(thread_ids)).encode()).hexdigest()[:16]
+    return hashlib.sha1(json.dumps([sorted(thread_ids), config.get().language]).encode()).hexdigest()[:16]
 
 
-def build_lines(con, backend=None, workers=None, log=print):
+def _fallback_consolidate(row, members):
+    """Deterministic consolidation when no LLM backend is used (e.g. agent/none mode or failed LLM call)."""
+    latest = members[-1]
+    seen_loose, merged_loose = set(), []
+    for t in members:
+        for item in json.loads(t["loose_ends"] or "[]"):
+            norm = item.strip()
+            if norm and norm.lower() not in seen_loose:
+                seen_loose.add(norm.lower())
+                merged_loose.append(norm)
+    # Keep latest thread's loose ends if it already finished/shipped/dropped; otherwise combine open loose ends.
+    if latest["status"] in ("shipped", "dropped", "answered"):
+        loose = json.loads(latest["loose_ends"] or "[]")
+    else:
+        loose = merged_loose[:8]
+    row.update(
+        title=latest["title"],
+        summary=latest["summary"],
+        status=latest["status"],
+        loose_ends=loose,
+        next_step=latest["next_step"],
+        verdict="",
+    )
+
+
+def pending_consolidations(con, limit=20):
+    """Multi-session clusters that need consolidation by an external Agent (or LLM), without calling any LLM."""
+    embed_threads(con)
+    labels, forced = group(con)
+    threads = {t["id"]: t for t in con.execute(
+        "SELECT t.*, s.project, s.cwd, s.tool FROM threads t JOIN sessions s ON s.id=t.session_id")}
+    groups = {}
+    for tid, lab in labels.items():
+        groups.setdefault(lab, []).append(threads[tid])
+    old = {r["input_hash"]: r for r in con.execute("SELECT * FROM lines WHERE input_hash IS NOT NULL")}
+    pending = []
+    for label, members in groups.items():
+        if len(members) < 2 and len({t["session_id"] for t in members}) < 2:
+            continue
+        members.sort(key=lambda t: t["first_ts"])
+        h = group_key([t["id"] for t in members])
+        if (h in old and old[h]["title"]) or (h + ":split" in old and label not in forced):
+            continue
+        pending.append({
+            "input_hash": h,
+            "forced": label in forced,
+            "thread_ids": [t["id"] for t in members],
+            "members": [
+                {
+                    "id": t["id"],
+                    "session_id": t["session_id"],
+                    "project": t["project"],
+                    "tool": t["tool"] or "claude",
+                    "first_ts": t["first_ts"],
+                    "last_ts": t["last_ts"],
+                    "title": t["title"],
+                    "kind": t["kind"],
+                    "status": t["status"],
+                    "summary": t["summary"],
+                    "quote": t["quote"],
+                    "loose_ends": json.loads(t["loose_ends"] or "[]"),
+                    "next_step": t["next_step"],
+                }
+                for t in members
+            ],
+        })
+        if len(pending) >= limit:
+            break
+    return {"total_pending": len(pending), "clusters": pending, "schema": LINE_SCHEMA}
+
+
+def build_lines(con, backend=None, workers=None, log=print, overrides=None):
     cfg = config.get()
     backend = "openai" if backend == "local" else (backend or cfg.backend)
+    no_llm = backend in ("none", "agent")
     workers = workers or cfg.workers
     log(f"embedded {embed_threads(con)} new threads")
     labels, forced = group(con)
@@ -161,6 +234,7 @@ def build_lines(con, backend=None, workers=None, log=print):
     for tid, lab in labels.items():
         groups.setdefault(lab, []).append(threads[tid])
     old = {r["input_hash"]: r for r in con.execute("SELECT * FROM lines")}
+    overrides = overrides or {}
     now_ts = con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0]
     jobs, rows = [], []
     for label, members in groups.items():
@@ -178,43 +252,51 @@ def build_lines(con, backend=None, workers=None, log=print):
         else:
             h = group_key([t["id"] for t in members])
             row["input_hash"] = h
-            if h in old and old[h]["title"]:
+            if h in overrides:
+                out = overrides[h]
+                if not out.get("same_idea", True) and not row["forced"]:
+                    row["split"] = True
+                else:
+                    row.update(title=out["title"], summary=out["summary"], status=out["status"],
+                               loose_ends=out["loose_ends"], next_step=out["next_step"], verdict=out["verdict"])
+            elif h in old and old[h]["title"]:
                 o = old[h]
                 row.update(title=o["title"], summary=o["summary"], status=o["status"],
                            loose_ends=json.loads(o["loose_ends"] or "[]"), next_step=o["next_step"], verdict=o["verdict"])
             elif h + ":split" in old and not row["forced"]:
                 row["split"] = True
-            else:
+            elif not no_llm:
                 jobs.append((row, members))
         rows.append(row)
     log(f"{len(threads)} threads -> {len(rows)} lines, {sum(1 for r in rows if r['n_sessions'] > 1)} across sessions, "
         f"{len(jobs)} to consolidate with {backend}")
 
-    system = analyze.system_prompt(LINE_SYSTEM)
+    if jobs:
+        system = analyze.system_prompt(LINE_SYSTEM)
 
-    def consolidate(job):
-        row, members = job
-        parts = []
-        for t in members:
-            loose = "\n".join(f"    - {x}" for x in json.loads(t["loose_ends"] or "[]"))
-            parts.append(f"[{t['first_ts'][:10]} .. {t['last_ts'][:10]} | session {t['session_id'][:8]} | {t['project']}]"
-                         f"\n  {t['title']} ({t['kind']}, {t['status']})\n  {t['summary']}\n  In their words: “{t['quote']}”"
-                         + (f"\n  loose ends:\n{loose}" if loose else ""))
-        out = analyze.BACKENDS[backend](system, "\n\n".join(parts), schema=LINE_SCHEMA)
-        if not out.get("same_idea", True) and not row["forced"]:     # the user said these belong together
-            row["split"] = True
-            return
-        row.update(title=out["title"], summary=out["summary"], status=out["status"], loose_ends=out["loose_ends"],
-                   next_step=out["next_step"], verdict=out["verdict"])
+        def consolidate(job):
+            row, members = job
+            parts = []
+            for t in members:
+                loose = "\n".join(f"    - {x}" for x in json.loads(t["loose_ends"] or "[]"))
+                parts.append(f"[{t['first_ts'][:10]} .. {t['last_ts'][:10]} | session {t['session_id'][:8]} | {t['project']}]"
+                             f"\n  {t['title']} ({t['kind']}, {t['status']})\n  {t['summary']}\n  In their words: “{t['quote']}”"
+                             + (f"\n  loose ends:\n{loose}" if loose else ""))
+            out = analyze.BACKENDS[backend](system, "\n\n".join(parts), schema=LINE_SCHEMA)
+            if not out.get("same_idea", True) and not row["forced"]:     # the user said these belong together
+                row["split"] = True
+                return
+            row.update(title=out["title"], summary=out["summary"], status=out["status"], loose_ends=out["loose_ends"],
+                       next_step=out["next_step"], verdict=out["verdict"])
 
-    with cf.ThreadPoolExecutor(workers) as pool:
-        for n, f in enumerate(cf.as_completed([pool.submit(consolidate, j) for j in jobs]), 1):
-            try:
-                f.result()
-            except Exception as e:
-                log(f"  consolidation failed: {str(e)[:200]}")
-            if n % 10 == 0 or n == len(jobs):
-                log(f"  {n}/{len(jobs)}")
+        with cf.ThreadPoolExecutor(workers) as pool:
+            for n, f in enumerate(cf.as_completed([pool.submit(consolidate, j) for j in jobs]), 1):
+                try:
+                    f.result()
+                except Exception as e:
+                    log(f"  consolidation failed: {str(e)[:200]}")
+                if n % 10 == 0 or n == len(jobs):
+                    log(f"  {n}/{len(jobs)}")
 
     for row in [r for r in rows if r.pop("split", False)]:
         rows.remove(row)
@@ -230,10 +312,8 @@ def build_lines(con, backend=None, workers=None, log=print):
     con.execute("DELETE FROM lines")
     con.execute("UPDATE threads SET line_id=NULL")
     for row in rows:
-        if "title" not in row:        # consolidation failed: fall back to the latest thread
-            t = threads[row["thread_ids"][-1]]
-            row.update(title=t["title"], summary=t["summary"], status=t["status"],
-                       loose_ends=json.loads(t["loose_ends"] or "[]"), next_step=t["next_step"], verdict="")
+        if "title" not in row:        # consolidation skipped (agent/none mode) or failed: fallback without caching hash
+            _fallback_consolidate(row, [threads[tid] for tid in row["thread_ids"]])
             row.pop("input_hash", None)
         score = score_line(row["status"], row["kinds"], len(row["loose_ends"]), row["n_sessions"], row["last_ts"], now_ts,
                            row["tools"])

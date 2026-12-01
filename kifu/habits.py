@@ -161,7 +161,9 @@ def _move_vectors(con):
     out = {}
     for m in con.execute("SELECT m.session_id, m.first_idx, m.last_idx, v.vec FROM moves m JOIN vectors v ON v.text_hash=m.text_hash"):
         v = np.frombuffer(m["vec"], dtype=np.float32)
-        v = v / np.linalg.norm(v)
+        norm = np.linalg.norm(v)
+        if norm > 0:
+            v = v / norm
         for i in range(m["first_idx"], m["last_idx"] + 1):
             out[(m["session_id"], i)] = v
     return out

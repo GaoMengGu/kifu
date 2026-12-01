@@ -12,13 +12,14 @@ import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 import uuid
 from typing import Literal
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from . import __version__, config, db, habits, marks, report
+from . import __version__, auth, config, db, embed, habits, ingest, link, marks, report
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOB_KINDS = ("pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain")
@@ -45,12 +46,10 @@ def _hostname(value):
 
 @app.middleware("http")
 async def only_this_machine(request: Request, call_next):
-    """Refuse DNS rebinding and cross-site requests.
+    """Refuse DNS rebinding, cross-site writes, and unauthenticated API access.
 
-    Binding to 127.0.0.1 is not enough: a web page can point its own domain at 127.0.0.1 and read the API
-    as a same-origin page. That request carries the page's domain in Host, so only loopback names (and
-    configured allowed_hosts) are served. A request that changes something is also refused when a browser
-    says it comes from another origin.
+    The SPA shell at `/` and auth bootstrap endpoints are public so the browser renders a clean
+    management-key login screen (CLIProxyAPI / Magpie style) instead of a native Basic Auth popup.
     """
     allowed = LOOPBACK | set(config.get().allowed_hosts)
     if _hostname(request.headers.get("host", "")) not in allowed:
@@ -58,6 +57,11 @@ async def only_this_machine(request: Request, call_next):
     origin = request.headers.get("origin")
     if request.method not in ("GET", "HEAD", "OPTIONS") and origin and _hostname(origin) not in allowed:
         return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+    path = request.url.path
+    if path not in auth.PUBLIC_PATHS:
+        allow_ingest = path.startswith("/api/ingest/")
+        if not auth.is_authenticated(request, allow_ingest=allow_ingest):
+            return JSONResponse({"detail": "请使用访问密钥登录 Kifu", "code": "auth_required"}, status_code=401)
     return await call_next(request)
 
 
@@ -114,21 +118,85 @@ def _invalidate():
     """Nothing to drop: fingerprints notice changes. Kept as the one place to hook if that ever changes."""
 
 
-# ---- web app -----------------------------------------------------------------------------------------------
+# ---- web app & auth ----------------------------------------------------------------------------------------
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 def index():
-    with open(report.TEMPLATE_PATH) as fh:
-        return fh.read()
+    return report.render_html()
+
+
+@app.get("/api/auth/status", summary="Check whether access-key authentication is enabled and active")
+def auth_status(request: Request):
+    required = auth.auth_required()
+    return {
+        "auth_required": required,
+        "authenticated": auth.is_authenticated(request) if required else True,
+        "mode": "key" if required else "none",
+    }
+
+
+@app.post("/api/auth/login", summary="Sign in with the management access key and set an HttpOnly session cookie")
+def auth_login(request: Request, response: Response, key: str = Body("", embed=True),
+               remember: bool = Body(True, embed=True)):
+    if not auth.auth_required():
+        return {"ok": True, "auth_required": False}
+    ip = auth.client_ip(request)
+    if auth.rate_limited(ip):
+        raise HTTPException(429, "尝试次数过多，请稍后再试。")
+    if not auth.verify_key(key.strip()):
+        auth.record_failure(ip)
+        raise HTTPException(401, "访问密钥不正确，请检查后重试。")
+    auth.clear_failures(ip)
+    token, ttl = auth.issue_session_token(remember=remember)
+    response.set_cookie(
+        key=auth.SESSION_COOKIE,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        max_age=ttl if remember else None,
+    )
+    return {"ok": True, "remember": remember, "expires_in": ttl}
+
+
+@app.post("/api/auth/logout", summary="Clear the browser session cookie")
+def auth_logout(response: Response):
+    response.delete_cookie(key=auth.SESSION_COOKIE, path="/")
+    return {"ok": True}
 
 
 # ---- read API ----------------------------------------------------------------------------------------------
 
 @app.get("/api/health")
-def health():
+def health(request: Request):
+    required = auth.auth_required()
+    authed = auth.is_authenticated(request) if required else True
+    out = {"ok": True, "auth_required": required, "authenticated": authed}
+    if not authed:
+        return out
     c = con()
     row = c.execute("SELECT COUNT(*) n, MAX(ended) last FROM sessions").fetchone()
-    return {"ok": True, "sessions": row["n"], "latest_session": row["last"], "job": _current_job_summary()}
+    cfg = config.get()
+    parsed = urllib.parse.urlparse(cfg.embed_url) if cfg.embed_url else None
+    out.update({
+        "sessions": row["n"],
+        "latest_session": row["last"],
+        "job": _current_job_summary(),
+        "analysis_configured": cfg.analysis_configured(),
+        "embed_configured": cfg.embed_configured(),
+        "embed_model": cfg.embed_model,
+        "embed_endpoint": f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed and parsed.netloc else cfg.embed_url,
+        "backend": cfg.backend,
+    })
+    return out
+
+
+@app.post("/api/embeddings/test", summary="Test connectivity to the user-deployed embeddings endpoint")
+def test_embeddings():
+    try:
+        return embed.probe()
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @app.get("/api/report", summary="Everything the web app shows, in one payload")
@@ -160,11 +228,20 @@ def digest(quiet_days: int = Query(21, ge=0), limit: int = Query(5, le=50)):
     items = [report.compact(l, data) for l in data["lines"] if _open(l)]
     items = [i for i in items if i["quiet_days"] >= quiet_days
              and not (i["activity"] and i["activity"]["likely_done"])][:limit]
+    language = config.get().language.lower()
+    chinese = "中文" in language or "chinese" in language or language.startswith("zh")
     if not items:
-        return {"items": [], "text": f"No open idea has been quiet for {quiet_days} days or more."}
-    lines = [f"{len(items)} idea{'s' if len(items) > 1 else ''} quiet for {quiet_days}+ days:"]
+        text = (f"没有沉寂超过 {quiet_days} 天的待继续想法。" if chinese
+                else f"No open idea has been quiet for {quiet_days} days or more.")
+        return {"items": [], "text": text}
+    lines = ([f"有 {len(items)} 个想法已沉寂至少 {quiet_days} 天："] if chinese
+             else [f"{len(items)} idea{'s' if len(items) > 1 else ''} quiet for {quiet_days}+ days:"])
     for i in items:
-        lines.append(f"\n• {i['title']} ({i['project']}, {i['status']}, quiet {i['quiet_days']} days)")
+        if chinese:
+            status = {"proposed": "已提出", "started": "已开始", "parked": "暂缓"}.get(i["status"], i["status"])
+            lines.append(f"\n• {i['title']}（{i['project']}，{status}，已沉寂 {i['quiet_days']} 天）")
+        else:
+            lines.append(f"\n• {i['title']} ({i['project']}, {i['status']}, quiet {i['quiet_days']} days)")
         for loose in i["loose_ends"][:2]:
             lines.append(f"  – {loose}")
     return {"items": items, "text": "\n".join(lines)}
@@ -400,15 +477,23 @@ def _current_job_summary():
 
 
 def _run_job(job):
-    cmd = [sys.executable, "-m", "kifu", job["kind"]]
-    proc = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-                            env={**os.environ, "PYTHONUNBUFFERED": "1"})
-    for line_ in proc.stdout:
-        if "FutureWarning" in line_ or line_.startswith("  warn("):
-            continue
-        job["log"].append(line_.rstrip())
-        del job["log"][:-2000]
-    job["exit_code"] = proc.wait()
+    steps = ("pull", "scan") if job["kind"] == "pull" else (job["kind"],)
+    cfg = config.get()
+    for step in steps:
+        job["log"].append(f"[{step}]")
+        cmd = [sys.executable, "-m", "kifu", step]
+        if step == "link" and not cfg.analysis_configured():
+            cmd += ["--backend", "agent"]
+        proc = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+                                env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        for line_ in proc.stdout:
+            if "FutureWarning" in line_ or line_.startswith("  warn("):
+                continue
+            job["log"].append(line_.rstrip())
+            del job["log"][:-2000]
+        job["exit_code"] = proc.wait()
+        if job["exit_code"]:
+            break
     job["status"] = "done" if job["exit_code"] == 0 else "failed"
     job["finished"] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     _invalidate()
@@ -416,12 +501,108 @@ def _run_job(job):
 
 @app.post("/api/jobs", status_code=202, summary="Start pull, scan, embed, analyze, link or run in the background")
 def start_job(kind: Literal["pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain"] = Body(..., embed=True)):
+    cfg = config.get()
+    if kind in {"analyze", "notes", "verify", "run", "drain"} and not cfg.analysis_configured():
+        raise HTTPException(503, "请先配置分析模型的 API 密钥，或使用 Agent Skill 自主提炼并提交。")
+    if kind in {"embed", "link"} and not cfg.embed_configured():
+        raise HTTPException(503, "请先配置自行部署的外部向量化服务地址与模型（[embeddings] 或 KIFU_EMBED_URL）。")
     job = _start(kind)
     if job is None:
         with _jobs_lock:
             running = next(j for j in _jobs.values() if j["status"] == "running")
         raise HTTPException(409, f"job {running['id']} ({running['kind']}) is still running")
     return {k: job[k] for k in ("id", "kind", "status", "started")}
+
+
+# ---- Agent ingestion & distillation API --------------------------------------------------------------------
+
+@app.get("/api/ingest/status", summary="Overview of agent-ingested sessions, pending analysis and cluster queue")
+def ingest_status():
+    c = con()
+    tools = [
+        {"tool": r["tool"], "sessions": r["n"], "latest": r["latest"]}
+        for r in c.execute("""SELECT COALESCE(tool, 'claude') AS tool, COUNT(*) n, MAX(ended) latest
+                              FROM sessions WHERE automated=0 GROUP BY COALESCE(tool, 'claude') ORDER BY n DESC""")
+    ]
+    pend = ingest.pending_sessions(c, limit=1)
+    cfg = config.get()
+    return {
+        "tools": tools,
+        "pending_sessions": pend["total_pending"],
+        "embed_configured": cfg.embed_configured(),
+        "embed_model": cfg.embed_model,
+        "analysis_configured": cfg.analysis_configured(),
+        "ingest_key_configured": bool(os.environ.get("KIFU_INGEST_KEY")),
+        "language": cfg.language,
+    }
+
+
+@app.post("/api/ingest/sessions", summary="Push normalized sessions from any Agent/Skill and optionally embed")
+def api_ingest_sessions(payload: dict = Body(...)):
+    items = payload.get("sessions")
+    if items is None and ("turns" in payload or "messages" in payload):
+        items = [payload]
+    try:
+        res = ingest.ingest_sessions(
+            con(),
+            items or [],
+            auto_embed=bool(payload.get("auto_embed", True)),
+            default_host=(payload.get("host") or "agent"),
+            default_tool=(payload.get("tool") or "custom"),
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _invalidate()
+    return res
+
+
+@app.get("/api/ingest/pending", summary="Fetch unanalyzed session digests for an external Agent to distill")
+def api_ingest_pending(limit: int = Query(10, ge=1, le=50), tool: str | None = None, session_id: str | None = None):
+    return ingest.pending_sessions(con(), limit=limit, tool=tool, session_id=session_id)
+
+
+@app.post("/api/ingest/analysis", summary="Submit Agent-distilled threads and notes (decisions/promises)")
+def api_ingest_analysis(payload: dict = Body(...)):
+    try:
+        res = ingest.ingest_analysis(
+            con(),
+            payload,
+            auto_embed=bool(payload.get("auto_embed", True)),
+            auto_link=bool(payload.get("auto_link", True)),
+            link_backend=config.get().backend if payload.get("use_server_llm") else "agent",
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _invalidate()
+    return res
+
+
+@app.get("/api/ingest/pending-links", summary="Fetch multi-session thread clusters for an Agent to consolidate")
+def api_ingest_pending_links(limit: int = Query(20, ge=1, le=100)):
+    try:
+        return link.pending_consolidations(con(), limit=limit)
+    except Exception as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.post("/api/ingest/links", summary="Submit Agent-consolidated multi-session ideas and rebuild the board")
+def api_ingest_links(payload: dict = Body(...)):
+    try:
+        res = ingest.ingest_links(con(), payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _invalidate()
+    return res
+
+
+@app.post("/api/ingest/bundle", summary="One-shot Agent push: sessions + distilled threads/notes + embed + link")
+def api_ingest_bundle(payload: dict = Body(...)):
+    try:
+        res = ingest.ingest_bundle(con(), payload)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _invalidate()
+    return res
 
 
 def _start(kind):

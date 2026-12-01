@@ -1,0 +1,29 @@
+name: kifu
+
+services:
+  app:
+    build: .
+    image: kifu:local
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:${KIFU_PORT:-18765}:8765"
+    volumes:
+      - ./deploy/config.toml:/config/config.toml:ro
+      - ./data/app:/data
+      # 按需挂载本机 Agent 会话目录（或创建 compose.override.yml 追加个人挂载与局域网端口）：
+      # - ${HOME}/.claude/projects:/sources/claude:ro
+      # - ${HOME}/.codex/sessions:/sources/codex:ro
+      # - ${HOME}/.gemini/tmp:/sources/gemini:ro
+      # - ${HOME}/.dsh/sessions:/sources/dsh:ro
+    mem_limit: 1536m
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=10)"
+      interval: 30s
+      timeout: 12s
+      start_period: 15s
+      retries: 3
