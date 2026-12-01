@@ -1,4 +1,4 @@
-# Kifu（棋谱）· 编程会话想法与工作流回顾
+# Kifu（棋谱）· AI 会话归档与想法回顾
 
 **找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。**
 
@@ -90,14 +90,17 @@ KIFU_OPENAI_API_KEY=
 
 3. 如需挂载本机 Agent 日志目录或额外监听局域网/Tailscale 端口，可创建 `compose.override.yml`（已被 `.gitignore` 忽略），并在 `deploy/config.toml` 的 `allowed_hosts` 中添加对应 IP 或域名。
 
-4. 构建并启动服务：
+4. 拉取 GitHub 自动构建的多架构镜像（支持 `linux/amd64` 与 `linux/arm64`）并启动服务：
 
 ```bash
-docker compose build app
+docker compose pull
 docker compose up -d
+# 如需改为本地源码构建，可执行：docker compose build app && docker compose up -d
 # 验证外部向量服务连通性
 docker compose exec -T app kifu probe-embed
 ```
+
+> 本仓库已配置 GitHub Actions 工作流（[.github/workflows/docker.yml](.github/workflows/docker.yml)）：合并到 `main` 或推送 `v*` 版本 Tag 后，会自动构建并推送 `ghcr.io/gaomenggu/kifu:latest`（同时支持 `linux/amd64` 与 `linux/arm64`）。
 
 访问 `http://127.0.0.1:18765`，在登录页输入 `KIFU_AUTH_KEY` 即可进入控制台。
 
