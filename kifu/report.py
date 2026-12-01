@@ -79,6 +79,7 @@ def collect(con, habits_data=None):
         "handoffs": handoffs(lines),
         "effort": effort_by_outcome(lines, con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0]),
         "now": con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0],
+        "timezone": config.get().timezone or "",
     }
     return {"lines": lines, "sessions": sess, "stats": stats,
             "habits": habits_data if habits_data is not None else habits.compute(con)}
