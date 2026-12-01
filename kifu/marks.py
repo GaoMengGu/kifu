@@ -28,27 +28,39 @@ def _line_fingerprint(con, anchor):
 
 def _upsert(con, anchor, **fields):
     sessions, vec = _line_fingerprint(con, anchor)
-    row = con.execute("SELECT state, note, title FROM marks WHERE anchor=?", (anchor,)).fetchone()
-    merged = {"state": row["state"], "note": row["note"], "title": row["title"]} if row else {"state": None, "note": "", "title": None}
+    row = con.execute("SELECT state, note, title, project FROM marks WHERE anchor=?", (anchor,)).fetchone()
+    merged = ({"state": row["state"], "note": row["note"], "title": row["title"], "project": row["project"]}
+              if row else {"state": None, "note": "", "title": None, "project": None})
     merged.update(fields)
-    if not merged["state"] and not merged["title"]:
+    if not merged["state"] and not merged["title"] and not merged["project"]:
         con.execute("DELETE FROM marks WHERE anchor=?", (anchor,))
     else:
-        con.execute("""INSERT OR REPLACE INTO marks(anchor, state, note, updated, sessions, vec, title)
-                       VALUES (?,?,?,?,?,?,?)""",
+        con.execute("""INSERT OR REPLACE INTO marks(anchor, state, note, updated, sessions, vec, title, project)
+                       VALUES (?,?,?,?,?,?,?,?)""",
                     (anchor, merged["state"], merged["note"] or "", dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-                     json.dumps(sessions or []), vec.tobytes() if vec is not None else None, merged["title"]))
+                     json.dumps(sessions or []), vec.tobytes() if vec is not None else None,
+                     merged["title"], merged["project"]))
     con.commit()
 
 
 def set_mark(con, anchor, state, note=""):
-    """done or dismissed; open clears the state and keeps a rename."""
+    """done or dismissed; open clears the state and keeps a rename or project override."""
     _upsert(con, anchor, state=None if state == "open" else state, note=note)
 
 
 def set_title(con, anchor, title):
     """The user's own name for an idea; empty restores the analyzed title."""
     _upsert(con, anchor, title=(title or "").strip() or None)
+
+
+def set_project(con, anchor, project):
+    """The user's own project assignment for an idea; empty restores the analyzed project."""
+    clean = (project or "").strip() or None
+    if clean:
+        now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        con.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,'',?,?)
+                       ON CONFLICT(name) DO NOTHING""", (clean, now, now))
+    _upsert(con, anchor, project=clean)
 
 
 def reattach(con, log=print):

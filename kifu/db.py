@@ -73,9 +73,18 @@ CREATE TABLE IF NOT EXISTS checks(
 CREATE TABLE IF NOT EXISTS judged(input_hash TEXT PRIMARY KEY, settled TEXT, note TEXT);
 
 -- sessions and vec let a mark find its idea again when a rebuild moves the anchor (see marks.py).
--- state: done | dismissed | NULL (a row that only renames). title: the user's own name for the idea.
+-- state: done | dismissed | NULL (a row that only renames or overrides project).
+-- title: the user's own name for the idea. project: user-assigned project override.
 CREATE TABLE IF NOT EXISTS marks(
-  anchor TEXT PRIMARY KEY, state TEXT, note TEXT, updated TEXT, sessions TEXT, vec BLOB, title TEXT);
+  anchor TEXT PRIMARY KEY, state TEXT, note TEXT, updated TEXT, sessions TEXT, vec BLOB, title TEXT, project TEXT);
+
+-- User-managed project registry (explicitly created projects and archived flags; survives scans & rebuilds).
+CREATE TABLE IF NOT EXISTS projects(
+  name TEXT PRIMARY KEY, archived INT DEFAULT 0, note TEXT DEFAULT '', created TEXT, updated TEXT);
+
+-- User-assigned project override for individual sessions (survives rescans).
+CREATE TABLE IF NOT EXISTS session_projects(
+  session_id TEXT PRIMARY KEY, project TEXT, updated TEXT);
 
 -- The user's corrections to how threads are grouped into ideas. keys: thread keys (session:turn:title hash).
 -- merge: these threads are one idea. detach: this thread is an idea of its own.

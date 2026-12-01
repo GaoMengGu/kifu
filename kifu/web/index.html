@@ -82,6 +82,7 @@
           <button class="btn btn-ghost btn-sm" data-job="pull" title="同步归档日志并扫描入库，不调用模型">同步</button>
           <button class="btn btn-ghost btn-sm" data-job="link" title="仅使用向量化重新聚类并汇总想法（无需服务端大模型 API）">汇总</button>
           <button class="btn btn-primary btn-sm" data-job="run" title="同步、向量化并调用服务端大模型分析与核实">分析</button>
+          <button class="btn btn-ghost btn-sm" id="btn-projects" type="button" title="新建项目、归档项目与查看各项目状态">项目管理</button>
           <button class="btn btn-accent-soft btn-sm" id="btn-agent-hub" type="button" title="查看 Windows / macOS / Linux Agent Skill 接入与自主提炼方式">Agent 接入</button>
         </div>
         <button class="icon-btn" id="btn-theme" type="button" title="切换浅色/深色主题" aria-label="切换主题">
@@ -140,6 +141,15 @@
         <div class="filters-controls" id="filters-controls">
           <select id="area" aria-label="按项目筛选"><option value="">全部项目</option></select>
           <select id="tool" aria-label="按工具筛选" hidden><option value="">全部工具</option></select>
+          <select id="stage" aria-label="按处理状态筛选" hidden>
+            <option value="">全部状态</option>
+            <option value="linked">已汇总</option>
+            <option value="pending_link">待汇总</option>
+            <option value="pending_analyze">待提炼</option>
+            <option value="pending_embed">待向量化</option>
+            <option value="no_threads">已提炼·无线索</option>
+            <option value="refused">已拒答</option>
+          </select>
           <select id="sort" aria-label="排序方式">
             <option value="score">按潜力分</option>
             <option value="recent">按最近活跃</option>
@@ -147,11 +157,12 @@
             <option value="effort">按投入时长</option>
           </select>
           <div class="density-toggle desktop-only" id="density-toggle" role="group" aria-label="卡片密度">
-            <button type="button" data-density="compact" aria-pressed="true" title="双栏紧凑模式（单屏浏览更多想法）">紧凑</button>
+            <button type="button" data-density="compact" aria-pressed="true" title="双栏紧凑模式（点击卡片在右侧抽屉查看完整详情）">紧凑</button>
             <button type="button" data-density="full" aria-pressed="false" title="单栏完整模式（展示全部细节）">完整</button>
           </div>
           <label class="toggle-chip"><input type="checkbox" id="minor"><span>杂务/个人</span></label>
           <label class="toggle-chip"><input type="checkbox" id="marked"><span>已标记</span></label>
+          <label class="toggle-chip" id="archived-toggle-wrap" hidden><input type="checkbox" id="show-archived"><span id="archived-toggle-label">含归档</span></label>
         </div>
       </div>
     </div>
@@ -196,6 +207,24 @@
     </button>
   </nav>
 </div>
+
+<!-- 想法详情侧边抽屉（桌面端右侧固定独立滚动，手机端底部抽屉） -->
+<div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+<aside id="detail-drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+  <div class="drawer-head">
+    <div class="drawer-head-main">
+      <span id="drawer-stone" class="stone"></span>
+      <h2 id="drawer-title"></h2>
+    </div>
+    <div class="drawer-nav">
+      <button type="button" class="icon-btn" id="drawer-prev" title="上一条想法 (←)" aria-label="上一条想法">‹</button>
+      <button type="button" class="icon-btn" id="drawer-next" title="下一条想法 (→)" aria-label="下一条想法">›</button>
+      <button type="button" class="icon-btn" id="drawer-close" title="关闭详情 (Esc)" aria-label="关闭详情">✕</button>
+    </div>
+  </div>
+  <div class="drawer-actions" id="drawer-actions"></div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
 
 <!-- 通用模态框（手机端自动变为底部抽屉） -->
 <div id="modal-backdrop" class="modal-backdrop" hidden>

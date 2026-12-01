@@ -12,6 +12,8 @@ const LABELS = {
   "go on": "继续确认", "answered later": "稍后回答", "switched topic": "切换话题", "session ended": "会话结束",
   pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析",
   running: "运行中", failed: "失败", queued: "等待中",
+  linked: "已汇总", pending_link: "待汇总", pending_analyze: "待提炼", pending_embed: "待向量化",
+  no_threads: "已提炼·无线索", refused: "已拒答",
   "shipped or done": "已交付 / 完成", "dropped or dismissed": "已放弃 / 忽略",
   "parked or gone quiet": "暂缓 / 沉寂", "still open": "仍待继续",
 };
@@ -80,7 +82,18 @@ function closeModal(val = null) {
 }
 $("#modal-close").addEventListener("click", () => closeModal(null));
 $("#modal-backdrop").addEventListener("click", e => { if (e.target === $("#modal-backdrop")) closeModal(null); });
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("#modal-backdrop").hidden) closeModal(null); });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    if (!$("#modal-backdrop").hidden) { closeModal(null); return; }
+    if (drawerAnchor) { closeIdeaDrawer(); return; }
+  }
+  if (drawerAnchor && $("#modal-backdrop").hidden) {
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); }
+    else if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); }
+  }
+});
 
 function confirmDialog(title, message, confirmLabel = "确认") {
   return new Promise(resolve => {
@@ -169,10 +182,11 @@ if (LIVE) {
 }
 
 // ---- Main App State & Rendering ----
-let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), H = {};
+let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), ARCHIVED_PROJECTS = new Set(), PROJECTS_LIST = [], H = {};
 let view = "aji";
 let density = (() => { try { return localStorage.getItem("kifu-density") || "compact"; } catch (e) { return "compact"; } })();
-const expandedCards = new Set();
+let drawerAnchor = null;
+let currentIdeaOrder = [];
 let appWired = false;
 let jobsWired = false;
 let followJob = () => {};
@@ -186,11 +200,24 @@ function syncIndexes() {
   st = DATA.stats || {};
   H = DATA.habits || {};
   setTimezone(st.timezone || H.timezone || "");
+  PROJECTS_LIST = DATA.projects || [];
   PROJECTS = new Set(st.areas || []);
+  ARCHIVED_PROJECTS = new Set(st.archived_areas || []);
 
   const areaSel = $("#area"), curArea = areaSel.value;
-  areaSel.innerHTML = '<option value="">全部项目</option>' + [...PROJECTS].map(a => `<option>${esc(a)}</option>`).join("");
-  if (PROJECTS.has(curArea)) areaSel.value = curArea;
+  const activeOpts = [...PROJECTS].map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+  const archivedOpts = ARCHIVED_PROJECTS.size
+    ? `<optgroup label="已归档项目">${[...ARCHIVED_PROJECTS].map(a => `<option value="${esc(a)}">${esc(a)}（已归档）</option>`).join("")}</optgroup>`
+    : "";
+  areaSel.innerHTML = '<option value="">全部项目</option>' + activeOpts + archivedOpts;
+  if (PROJECTS.has(curArea) || ARCHIVED_PROJECTS.has(curArea)) areaSel.value = curArea;
+
+  const archWrap = $("#archived-toggle-wrap");
+  if (archWrap) {
+    archWrap.hidden = !ARCHIVED_PROJECTS.size;
+    const archLbl = $("#archived-toggle-label");
+    if (archLbl) archLbl.textContent = ARCHIVED_PROJECTS.size ? `含归档 (${ARCHIVED_PROJECTS.size})` : "含归档";
+  }
 
   const toolSel = $("#tool"), curTool = toolSel.value;
   const tools = [...new Set([...(st.tools || []), ...DATA.sessions.map(s => s.tool).filter(Boolean)])].sort();
@@ -204,33 +231,45 @@ function syncIndexes() {
 }
 
 function renderStats() {
-  const open = DATA.lines.filter(l => l.score > 0 && !l.mark);
+  const open = DATA.lines.filter(l => l.score > 0 && !l.mark && !l.archived);
   const marked = DATA.lines.filter(l => l.mark).length;
   const loose = open.reduce((a, l) => a + l.loose.length, 0);
-  const pills = [
-    [open.length, "待继续", true],
-    [loose, "未完成", false],
-    [st.lines, "想法", false],
-    [st.sessions, "会话", false],
-    [st.turns, "提问", false],
-    ...(marked ? [[marked, "已标记", false]] : []),
+  const pipe = st.pipeline || null;
+  const sessTip = pipe
+    ? `已同步 ${pipe.sessions_total} · 已向量化 ${pipe.sessions_embedded} · 已提炼 ${pipe.sessions_analyzed} · 已汇总 ${pipe.sessions_linked}${pipe.latest_sync ? ` · 最近同步 ${fmtDateTime(pipe.latest_sync)}` : ""}`
+    : "";
+
+  const parts = [
+    `<span class="kpi-pill is-highlight"><b>${open.length}</b>待继续</span>`,
+    `<span class="kpi-pill"><b>${loose}</b>未完成</span>`,
+    `<span class="kpi-pill"><b>${st.lines || 0}</b>想法</span>`,
+    `<span class="kpi-pill" title="${esc(sessTip)}"><b>${st.sessions || 0}</b>会话</span>`,
+    `<span class="kpi-pill"><b>${st.turns || 0}</b>提问</span>`,
   ];
-  $("#stats").innerHTML = pills.map(([n, lbl, hi]) =>
-    `<span class="kpi-pill${hi ? " is-highlight" : ""}"><b>${n}</b>${lbl}</span>`
-  ).join("");
+  if (pipe && pipe.sessions_pending_analyze > 0) {
+    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_analyze" title="点击查看待提炼的会话（可用「分析」或 Agent Skill 自主提炼）"><b>${pipe.sessions_pending_analyze}</b>待提炼</button>`);
+  } else if (pipe && pipe.sessions_pending_link > 0) {
+    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_link" title="点击查看待汇总的会话（可点击顶部「汇总」）"><b>${pipe.sessions_pending_link}</b>待汇总</button>`);
+  }
+  if (marked) parts.push(`<span class="kpi-pill"><b>${marked}</b>已标记</span>`);
+  $("#stats").innerHTML = parts.join("");
 }
 
 function updateFilterBadge() {
-  const active = Boolean($("#area").value || $("#tool").value || $("#minor").checked || $("#marked").checked || $("#sort").value !== "score");
+  const active = Boolean(
+    $("#area").value || $("#tool").value || (view === "sessions" && $("#stage")?.value) ||
+    $("#minor").checked || $("#marked").checked || $("#show-archived")?.checked || $("#sort").value !== "score"
+  );
   const dot = $("#filter-badge");
   if (dot) dot.hidden = !active;
 }
 
-const projectOf = l => l.areas.find(a => PROJECTS.has(a)) || "（未归属项目）";
+const projectOf = l => l.areas.find(a => PROJECTS.has(a) || ARCHIVED_PROJECTS.has(a)) || l.project || "（未归属项目）";
 
 function visible(l) {
   const q = $("#q").value.trim().toLowerCase();
   const area = $("#area").value, tool = $("#tool").value;
+  if (!area && !$("#show-archived")?.checked && l.archived) return false;
   if (area && !l.areas.includes(area)) return false;
   if (tool && !(l.tools || []).includes(tool)) return false;
   if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) return false;
@@ -279,19 +318,63 @@ function activity(c) {
   return `<div class="activity">${head}${parts.join(" · ")}${c.note ? `<br>${esc(c.note)}` : ""}</div>`;
 }
 
-function card(l, forceFull = false, extraCls = "") {
-  const isFull = forceFull || density === "full" || expandedCards.has(l.anchor);
+function ideaDetailHtml(l, openTrail = true) {
   const quiet = st.now ? days(l.last, st.now) : 0;
-  const markUI = !LIVE ? "" : l.mark
+  const toolsHtml = (l.tools || []).map(toolChip).join("");
+  const trail = l.threads.map(t => {
+    const s = sessById[t.session] || {};
+    return `<li><span class="when">${fmt(t.first)}</span><div>
+      <span class="stone s-${t.status}" title="${label(t.status)}"></span> ${esc(t.title)}
+      <span class="chip">${esc(s.project || t.project || "")}</span>
+      ${s.tool ? toolChip(s.tool) : ""}
+      ${t.quote ? `<div class="quote">“${esc(t.quote)}”</div>` : ""}
+      <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${esc(s.title || "")} ${cmdChip(t.resume || resumeCmd(t.session))}
+      ${LIVE && l.threads.length > 1 ? `<button class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
+  }).join("");
+  const firstQuote = l.threads[0]?.quote;
+  return `
+    ${l.analyzed_title ? `<div class="renamed">已重命名 · 原分析名称：“${esc(l.analyzed_title)}”</div>` : ""}
+    ${l.analyzed_project ? `<div class="renamed">已调整项目 · 原归属：“${esc(l.analyzed_project)}”</div>` : ""}
+    <div class="meta">
+      <span class="chip">${label(l.status)}</span>
+      ${l.areas.length ? `<span class="chip${l.archived ? " is-archived" : ""}">${l.areas.map(esc).join(", ")}${l.archived ? " · 已归档" : ""}</span>` : ""}
+      ${toolsHtml}
+      <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
+      <span>${l.n_sessions} 次会话</span>
+      ${(l.journey || []).length ? `<span class="chip" title="跨工具流转">${esc(l.journey.map(j => j.tool).join(" → "))}</span>` : ""}
+      ${effortChip(l.effort)}
+      <span>已沉寂 ${quiet} 天</span>
+      ${l.score ? `<span class="score-badge"${l.calibration ? ` title="${esc(l.calibration.reason)}"` : ""}>Aji ${l.score}${l.calibration ? ` (×${l.calibration.factor})` : ""}</span>` : ""}
+    </div>
+    ${l.verdict ? `<div class="verdict">${esc(l.verdict)}</div>` : ""}
+    ${l.summary ? `<div class="summary">${esc(l.summary)}</div>` : ""}
+    ${firstQuote ? `<div class="quote">“${esc(firstQuote)}”</div>` : ""}
+    ${activity(l.check)}
+    ${l.loose.length ? `<ul class="loose">${l.loose.map(x => `<li${l.check && l.check.settled.includes(x) ? ' class="settled" title="后续提交可能已解决"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
+    ${l.next ? `<div class="next"><b>下一步：</b>${esc(l.next)}</div>` : ""}
+    ${(l.promises || []).filter(p => p.open).length ? `<div class="promised"><b>助手曾承诺后续处理：</b><ul>${l.promises.filter(p => p.open).map(p => `<li title="${esc(p.quote)}">${esc(p.text)}</li>`).join("")}</ul></div>` : ""}
+    ${(l.decisions || []).length ? `<details class="decisions"><summary>期间的 ${l.decisions.length} 项决策</summary><ul>${l.decisions.map(d => `<li><b>${esc(d.text)}</b>${d.because ? `；原因：${esc(d.because)}` : ""}<div class="quote">“${esc(d.quote)}” · ${fmt(d.ts)}</div></li>`).join("")}</ul></details>` : ""}
+    <details ${openTrail ? "open" : ""}><summary>查看 ${l.threads.length} 条会话线索</summary>
+      <ul class="trail">${trail}</ul></details>
+  `;
+}
+
+function markButtonsHtml(l) {
+  if (!LIVE) return "";
+  return l.mark
     ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}">撤销</button>`
     : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}">完成</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}">忽略</button>`;
-  // Keep 展开 / 收起 pinned at the exact same rightmost slot in card-head so cursor never needs to move.
-  const toggleBtn = (!forceFull && density === "compact")
-    ? `<button type="button" class="btn btn-ghost btn-xs" data-toggle-card="${esc(l.anchor)}">${isFull ? "收起" : "展开"}</button>` : "";
+}
+
+function card(l, forceFull = false) {
+  const isFull = forceFull || density === "full";
+  const quiet = st.now ? days(l.last, st.now) : 0;
+  const markUI = markButtonsHtml(l);
   const toolsHtml = (l.tools || []).map(toolChip).join("");
-  const cls = ["card", isFull && !forceFull ? "is-expanded" : "", l.mark ? "is-marked" : "", extraCls].filter(Boolean).join(" ");
+  const isSelected = drawerAnchor === l.anchor;
 
   if (!isFull) {
+    const cls = ["card", "is-compact", isSelected ? "is-selected" : "", l.mark ? "is-marked" : ""].filter(Boolean).join(" ");
     const settled = new Set((l.check && l.check.settled) || []);
     const openLoose = l.loose.filter(x => !settled.has(x));
     const shownLoose = (openLoose.length ? openLoose : l.loose).slice(0, 2);
@@ -303,15 +386,15 @@ function card(l, forceFull = false, extraCls = "") {
       (l.decisions || []).length ? `<span class="chip">${l.decisions.length} 决策</span>` : "",
     ].filter(Boolean).join("");
 
-    return `<article class="${cls}" data-line="${l.id}" data-status="${esc(l.status)}">
+    return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-open-drawer="${esc(l.anchor)}" data-status="${esc(l.status)}">
       <div class="card-head">
         <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span class="clamp-2">${esc(l.title)}</span></h3>
-        <div class="card-actions">${markUI}${toggleBtn}</div>
+        <div class="card-actions">${markUI}<button type="button" class="btn btn-ghost btn-xs" data-open-drawer="${esc(l.anchor)}">详情</button></div>
       </div>
       <div class="card-body">
         <div class="meta">
           <span class="chip">${label(l.status)}</span>
-          ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
+          ${l.areas.length ? `<span class="chip${l.archived ? " is-archived" : ""}">${l.areas.map(esc).join(", ")}${l.archived ? " · 归档" : ""}</span>` : ""}
           ${toolsHtml}
           <span>${fmt(l.last)} · 沉寂 ${quiet} 天</span>
           ${effortChip(l.effort)}
@@ -330,58 +413,86 @@ function card(l, forceFull = false, extraCls = "") {
     </article>`;
   }
 
-  // 完整详情卡片模式（原地单栏展开，右上角操作按钮顺序与坐标保持不变）
-  const trail = l.threads.map(t => {
-    const s = sessById[t.session] || {};
-    return `<li><span class="when">${fmt(t.first)}</span><div>
-      <span class="stone s-${t.status}" title="${label(t.status)}"></span> ${esc(t.title)}
-      <span class="chip">${esc(s.project || "")}</span>
-      ${s.tool ? toolChip(s.tool) : ""}
-      ${t.quote ? `<div class="quote">“${esc(t.quote)}”</div>` : ""}
-      <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${esc(s.title || "")} ${cmdChip(t.resume || resumeCmd(t.session))}
-      ${LIVE && l.threads.length > 1 ? `<button class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
-  }).join("");
-  const firstQuote = l.threads[0]?.quote;
+  // 单栏完整模式
+  const cls = ["card", l.mark ? "is-marked" : ""].filter(Boolean).join(" ");
   const editBar = LIVE ? `<div class="card-edit-bar">
+    <button class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
     <button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
     <button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">与其他想法合并…</button>
   </div>` : "";
 
-  return `<article class="${cls}" data-line="${l.id}" data-status="${esc(l.status)}">
+  return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-status="${esc(l.status)}">
     <div class="card-head">
       <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span></h3>
-      <div class="card-actions">${markUI}${toggleBtn}</div>
+      <div class="card-actions">${markUI}</div>
     </div>
-    ${l.analyzed_title ? `<div class="renamed">已重命名 · 原分析名称：“${esc(l.analyzed_title)}”</div>` : ""}
     <div class="card-body">
-      <div class="meta">
-        <span class="chip">${label(l.status)}</span>
-        ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
-        ${toolsHtml}
-        <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
-        <span>${l.n_sessions} 次会话</span>
-        ${(l.journey || []).length ? `<span class="chip" title="跨工具流转">${esc(l.journey.map(j => j.tool).join(" → "))}</span>` : ""}
-        ${effortChip(l.effort)}
-        <span>已沉寂 ${quiet} 天</span>
-        ${l.score ? `<span class="score-badge"${l.calibration ? ` title="${esc(l.calibration.reason)}"` : ""}>Aji ${l.score}${l.calibration ? ` (×${l.calibration.factor})` : ""}</span>` : ""}
-      </div>
-      ${l.verdict ? `<div class="verdict">${esc(l.verdict)}</div>` : ""}
-      ${l.summary ? `<div class="summary">${esc(l.summary)}</div>` : ""}
-      ${firstQuote ? `<div class="quote">“${esc(firstQuote)}”</div>` : ""}
-      ${activity(l.check)}
-      ${l.loose.length ? `<ul class="loose">${l.loose.map(x => `<li${l.check && l.check.settled.includes(x) ? ' class="settled" title="后续提交可能已解决"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
-      ${l.next ? `<div class="next"><b>下一步：</b>${esc(l.next)}</div>` : ""}
-      ${(l.promises || []).filter(p => p.open).length ? `<div class="promised"><b>助手曾承诺后续处理：</b><ul>${l.promises.filter(p => p.open).map(p => `<li title="${esc(p.quote)}">${esc(p.text)}</li>`).join("")}</ul></div>` : ""}
-      ${(l.decisions || []).length ? `<details class="decisions"><summary>期间的 ${l.decisions.length} 项决策</summary><ul>${l.decisions.map(d => `<li><b>${esc(d.text)}</b>${d.because ? `；原因：${esc(d.because)}` : ""}<div class="quote">“${esc(d.quote)}” · ${fmt(d.ts)}</div></li>`).join("")}</ul></details>` : ""}
-      <details ${forceFull || expandedCards.has(l.anchor) ? "open" : ""}><summary>查看 ${l.threads.length} 条会话线索</summary>
-        <ul class="trail">${trail}</ul></details>
+      ${ideaDetailHtml(l, forceFull)}
       ${editBar}
     </div>
   </article>`;
 }
 
+// ---- Right Slide-Over Detail Drawer ----
+function syncDrawerSelection() {
+  document.querySelectorAll(".card[data-anchor]").forEach(el =>
+    el.classList.toggle("is-selected", Boolean(drawerAnchor && el.dataset.anchor === drawerAnchor)));
+  const activeLine = drawerAnchor ? DATA.lines.find(x => x.anchor === drawerAnchor) : null;
+  document.querySelectorAll(".bar[data-line]").forEach(el =>
+    el.classList.toggle("sel", Boolean(activeLine && String(el.dataset.line) === String(activeLine.id))));
+}
+
+function openIdeaDrawer(anchor, orderedAnchors = null) {
+  const l = DATA.lines.find(x => x.anchor === anchor);
+  if (!l) { closeIdeaDrawer(); return; }
+  if (orderedAnchors) currentIdeaOrder = orderedAnchors;
+  drawerAnchor = l.anchor;
+
+  $("#drawer-stone").className = `stone s-${l.status}`;
+  $("#drawer-stone").title = LABELS[l.status] || l.status;
+  $("#drawer-title").textContent = l.title;
+
+  const actionsEl = $("#drawer-actions");
+  if (LIVE) {
+    actionsEl.innerHTML = `${markButtonsHtml(l)}
+      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
+    actionsEl.hidden = false;
+  } else {
+    actionsEl.hidden = true;
+  }
+
+  const bodyEl = $("#drawer-body");
+  bodyEl.innerHTML = ideaDetailHtml(l, true);
+  bodyEl.scrollTop = 0;
+
+  const idx = currentIdeaOrder.indexOf(l.anchor);
+  $("#drawer-prev").disabled = idx <= 0;
+  $("#drawer-next").disabled = idx < 0 || idx >= currentIdeaOrder.length - 1;
+
+  $("#drawer-backdrop").hidden = false;
+  $("#detail-drawer").hidden = false;
+  syncDrawerSelection();
+}
+
+function closeIdeaDrawer() {
+  drawerAnchor = null;
+  $("#drawer-backdrop").hidden = true;
+  $("#detail-drawer").hidden = true;
+  syncDrawerSelection();
+}
+
+function stepDrawer(delta) {
+  if (!drawerAnchor || !currentIdeaOrder.length) return;
+  const idx = currentIdeaOrder.indexOf(drawerAnchor);
+  const next = idx + delta;
+  if (next >= 0 && next < currentIdeaOrder.length) openIdeaDrawer(currentIdeaOrder[next]);
+}
+
 function renderAji() {
   const open = sortLines(DATA.lines.filter(l => l.score > 0 && visible(l) && (!l.mark || $("#marked").checked))).slice(0, 200);
+  currentIdeaOrder = open.map(l => l.anchor);
   const gridCls = density === "full" ? "aji-grid is-full" : "aji-grid";
   if (!open.length) {
     $("#view-aji").innerHTML = `<div class="empty">
@@ -393,16 +504,8 @@ function renderAji() {
     </div>`;
     return;
   }
-  const html = open.map((l, idx) => {
-    // In 2-column compact mode, if this card's row partner is expanded, keep this card at natural height.
-    let extra = "";
-    if (density === "compact" && !expandedCards.has(l.anchor)) {
-      const peer = open[idx % 2 === 0 ? idx + 1 : idx - 1];
-      if (peer && expandedCards.has(peer.anchor)) extra = "is-row-peer";
-    }
-    return card(l, false, extra);
-  }).join("");
-  $("#view-aji").innerHTML = `<div class="${gridCls}">${html}</div>`;
+  $("#view-aji").innerHTML = `<div class="${gridCls}">${open.map(l => card(l, false)).join("")}</div>`;
+  syncDrawerSelection();
 }
 
 // Accurate visual width for CJK (~12.5px) vs ASCII (~6.8px) so timeline labels never overlap.
@@ -456,12 +559,14 @@ function renderTimeline() {
   const byArea = {};
   for (const l of shown) (byArea[projectOf(l)] ||= []).push(l);
   const order = Object.keys(byArea).sort((a, b) => byArea[b].length - byArea[a].length);
+  const tlOrder = [];
 
   for (const area of order) {
     const rows = [];
     const items = byArea[area].sort((a, b) => a.first.localeCompare(b.first));
     let bars = "";
     for (const l of items) {
+      tlOrder.push(l.anchor);
       const x0 = x(l.first), x1 = Math.max(x0 + 10, x(l.last));
       const lbl = clipLabel(l.title, 220);
       const labelEnd = x1 + 14 + visualWidth(lbl) + 18;
@@ -471,28 +576,66 @@ function renderTimeline() {
       const color = `var(--${l.status})`;
       const dots = [...new Set(l.threads.map(t => t.first.slice(0, 10)))]
         .map(dd => `<span class="dot stone s-${l.status}" style="left:${Math.max(0, Math.min(x1 - x0, x(dd + "T12:00:00Z") - x0))}px"></span>`).join("");
-      bars += `<div class="bar" data-line="${l.id}" style="left:${x0}px;width:${x1 - x0}px;top:${7 + r * 22}px" title="${esc(l.title)} (${fmt(l.first)} → ${fmt(l.last)})">
-        <span class="rail" style="background:${color}"></span>${dots}<span class="lbl">${esc(lbl)}</span></div>`;
+      bars += `<div class="bar" data-line="${l.id}" data-anchor="${esc(l.anchor)}" style="left:${x0}px;width:${x1 - x0}px;top:${7 + r * 22}px" title="${esc(l.title)} (${fmt(l.first)} → ${fmt(l.last)})">
+        <span class="rail" style="background:${color}"></span>${dots}<span class="lbl" data-line="${l.id}" data-anchor="${esc(l.anchor)}">${esc(lbl)}</span></div>`;
     }
     const laneH = Math.max(32, 14 + rows.length * 22);
     html += `<div class="lane"><div class="lane-name" title="${esc(area)}"><span>${esc(area)}</span><span class="lane-cnt">${items.length}</span></div><div class="lane-track" style="width:${trackW}px;height:${laneH}px">${bars}</div></div>`;
   }
+  currentIdeaOrder = tlOrder;
   $("#tl").innerHTML = html;
   $("#tl").style.width = (trackW + 138) + "px";
   if (scrollEl && trackW > availW) scrollEl.scrollLeft = scrollEl.scrollWidth;
+  syncDrawerSelection();
+}
+
+function pipeBadge(p) {
+  if (!p) return "";
+  const stage = p.stage || "pending_analyze";
+  const tipParts = [
+    `同步：已入库`,
+    `向量化：${p.embedded}/${p.moves} 片段 (${p.embed_state === "done" ? "完成" : p.embed_state === "partial" ? "部分" : "待处理"})`,
+    `提炼：${p.analyze_state === "done" ? "已完成" : p.analyze_state === "refused" ? "已拒答" : p.analyze_state === "stale" ? "有新增轮次待重提炼" : "待提炼"}${p.analyzer ? ` (${p.analyzer})` : ""}`,
+    `汇总：${p.linked_threads}/${p.threads} 条线索已关联`,
+  ];
+  return `<span class="pipe-chip pipe-${esc(stage)}" title="${esc(tipParts.join(" · "))}">${label(stage)}</span>`;
 }
 
 function renderSessions() {
   const q = $("#q").value.trim().toLowerCase(), area = $("#area").value, tool = $("#tool").value;
+  const stage = $("#stage")?.value || "";
+  const showArchived = Boolean($("#show-archived")?.checked);
   const ideasBySession = {};
   for (const l of DATA.lines) {
     if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) continue;
     for (const t of l.threads) (ideasBySession[t.session] ||= []).push([l, t]);
   }
+
+  // Pipeline summary bar at top of sessions view
+  const pipe = st.pipeline || null;
+  let barHtml = "";
+  if (pipe) {
+    const btnCls = (target, warn = false) =>
+      `pipe-stat is-btn${stage === target ? " is-active" : (warn ? " is-warn" : "")}`;
+    barHtml = `<div class="pipeline-bar">
+      <div class="pipeline-metrics">
+        <button type="button" class="${btnCls("")}" data-set-stage="">已同步 <b>${pipe.sessions_total}</b></button>
+        <span class="pipe-stat" title="已全部完成外部向量化的会话数">已向量化 <b>${pipe.sessions_embedded}/${pipe.sessions_total}</b></span>
+        <span class="pipe-stat" title="已由服务端大模型或 Agent Skill 完成提炼的会话数">已提炼 <b>${pipe.sessions_analyzed}/${pipe.sessions_total}</b></span>
+        <button type="button" class="${btnCls("linked")}" data-set-stage="linked">已汇总 <b>${pipe.sessions_linked}</b></button>
+        ${pipe.sessions_pending_analyze ? `<button type="button" class="${btnCls("pending_analyze", true)}" data-set-stage="pending_analyze" title="点击筛选尚未提炼的会话">待提炼 <b>${pipe.sessions_pending_analyze}</b></button>` : ""}
+        ${pipe.sessions_pending_link ? `<button type="button" class="${btnCls("pending_link", true)}" data-set-stage="pending_link" title="已提炼但尚未聚类汇总的会话（可点击顶部「汇总」）">待汇总 <b>${pipe.sessions_pending_link}</b></button>` : ""}
+      </div>
+      <div class="pipeline-sync-time">${pipe.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
+    </div>`;
+  }
+
   const byDay = new Map();
   for (const s of [...DATA.sessions].reverse()) {
+    if (!area && !showArchived && ARCHIVED_PROJECTS.has(s.area)) continue;
     if (area && s.area !== area) continue;
     if (tool && s.tool !== tool) continue;
+    if (stage && (s.pipeline?.stage || "") !== stage) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();
     if (q && !q.split(/\s+/).every(w => hay.includes(w))) continue;
@@ -500,25 +643,30 @@ function renderSessions() {
     if (!byDay.has(day)) byDay.set(day, []);
     byDay.get(day).push([s, ideas]);
   }
-  let html = "";
+  let html = barHtml;
+  let count = 0;
   for (const [day, items] of byDay) {
+    count += items.length;
     html += `<div class="day-group"><div class="day">${day}${APP_TZ ? ` · ${esc(APP_TZ)}` : ""}</div>`;
     for (const [s, ideas] of items) {
+      const projTip = s.auto_project ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}` : (s.cwd || s.project);
       html += `<div class="srow">
         <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
-        <span class="p" title="${esc(s.cwd || s.project)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}</span></span>
+        <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}${ARCHIVED_PROJECTS.has(s.area) ? " · 归档" : ""}</span></span>
         <span class="ttl">
           <span>${esc(s.title || "（未命名）")}</span>
+          ${pipeBadge(s.pipeline)}
           <span class="chip">${s.turns} 条提问</span>
+          ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>` : ""}
           ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-inspect-session="${esc(s.id)}">查看轮次</button>` : ""}
           ${cmdChip(resumeCmd(s.id))}
         </span>
-        ${ideas.length ? `<span class="ideas">${ideas.map(([l, t]) => `<span class="chip" data-line="${l.id}"><span class="stone s-${t.status}"></span>${esc(t.title)}</span>`).join("")}</span>` : ""}
+        ${ideas.length ? `<span class="ideas">${ideas.map(([l, t]) => `<span class="chip" data-line="${l.id}" data-anchor="${esc(l.anchor)}"><span class="stone s-${t.status}"></span>${esc(t.title)}</span>`).join("")}</span>` : ""}
       </div>`;
     }
     html += `</div>`;
   }
-  $("#view-sessions").innerHTML = html || `<div class="empty">暂无匹配的会话。</div>`;
+  $("#view-sessions").innerHTML = count ? html : `${barHtml}<div class="empty">暂无匹配的会话。</div>`;
 }
 
 // ---- Habits Charts ----
@@ -753,6 +901,7 @@ function openMobileMenu() {
         ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-pull">同步 — 拉取并扫描会话（不调模型）</button>` : ""}
         ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-link">汇总 — 重新向量聚类（免大模型 API）</button>` : ""}
         ${LIVE ? `<button type="button" class="btn btn-primary" id="ms-run" ${analysisReady ? "" : "disabled"}>分析 — 全量增量分析与 Git 核实</button>` : ""}
+        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-projects">项目管理 — 新建、归档与项目归属</button>` : ""}
         ${LIVE ? `<button type="button" class="btn btn-accent-soft" id="ms-hub">Agent 接入与 Skill 配置中心</button>` : ""}
         ${LIVE && AUTH_REQUIRED ? `<button type="button" class="btn btn-danger" id="ms-logout">退出登录</button>` : ""}
       </div>
@@ -761,6 +910,7 @@ function openMobileMenu() {
       $("#ms-pull")?.addEventListener("click", () => { closeModal(); startJobKind("pull"); });
       $("#ms-link")?.addEventListener("click", () => { closeModal(); startJobKind("link"); });
       $("#ms-run")?.addEventListener("click", () => { closeModal(); startJobKind("run"); });
+      $("#ms-projects")?.addEventListener("click", () => { closeModal(); openProjectsModal(); });
       $("#ms-hub")?.addEventListener("click", () => { closeModal(); openAgentHub(); });
       $("#ms-logout")?.addEventListener("click", async () => {
         closeModal();
@@ -899,6 +1049,7 @@ async function inspectSession(sid) {
   try {
     const res = await apiFetch(`api/sessions/${encodeURIComponent(sid)}`);
     const s = res.session;
+    const cached = sessById[s.id];
     const turnsHtml = (res.turns || []).map(t => `
       <div class="turn-box">
         <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">#${t.idx + 1} · ${esc(fmtDateTime(t.ts))}${t.n_tools ? ` · ${t.n_tools} 次工具调用` : ""}</div>
@@ -908,12 +1059,152 @@ async function inspectSession(sid) {
     `).join("") || '<div class="empty">暂无轮次记录</div>';
     openModal({
       title: `${s.title || s.ai_title || "未命名会话"} (${s.tool || "claude"})`,
-      bodyHtml: `<div class="meta" style="margin-top:0"><span class="chip">${esc(s.project || "")}</span><span class="chip">${esc(s.host || "")}</span><span>${esc(fmtDateTime(s.started))}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</span></div>${turnsHtml}`,
+      bodyHtml: `<div class="meta" style="margin-top:0">
+        <span class="chip">${esc(cached?.project || s.project || "")}</span>
+        <span class="chip">${esc(s.host || "")}</span>
+        ${cached?.pipeline ? pipeBadge(cached.pipeline) : ""}
+        <span>${esc(fmtDateTime(s.started))}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</span>
+      </div>${turnsHtml}`,
       footHtml: `<button type="button" class="btn btn-primary" onclick="document.getElementById('modal-close').click()">关闭</button>`,
     });
   } catch (ex) {
     openModal({title: "读取失败", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
   }
+}
+
+// ---- Project Management & Reassignment Modals ----
+function openProjectsModal() {
+  const active = PROJECTS_LIST.filter(p => !p.archived);
+  const archived = PROJECTS_LIST.filter(p => p.archived);
+  const rowHtml = p => `
+    <div class="proj-row${p.archived ? " is-archived" : ""}">
+      <div class="proj-info">
+        <div class="proj-name">
+          <span>${esc(p.name)}</span>
+          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
+          ${p.custom ? `<span class="chip">自定义</span>` : ""}
+        </div>
+        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
+      </div>
+      <div class="proj-ops">
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
+        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
+      </div>
+    </div>
+  `;
+
+  openModal({
+    title: "项目管理",
+    bodyHtml: `
+      <form id="proj-create-form" class="proj-form">
+        <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
+        <input id="proj-new-note" type="text" placeholder="备注（可选）">
+        <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
+      </form>
+      <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
+      <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div style="color:var(--muted);font-size:12.5px;padding:6px 0">暂无活跃项目</div>'}</div>
+      ${archived.length ? `
+        <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
+        <div class="proj-list">${archived.map(rowHtml).join("")}</div>
+      ` : ""}
+    `,
+    footHtml: `<button type="button" class="btn btn-ghost" id="m-proj-close">关闭</button>`,
+    onOpen: () => {
+      $("#m-proj-close").onclick = () => closeModal();
+      $("#proj-create-form").onsubmit = async e => {
+        e.preventDefault();
+        const name = $("#proj-new-name").value.trim();
+        const note = $("#proj-new-note").value.trim();
+        if (!name) return;
+        try {
+          await send("POST", "api/projects", {name, note});
+          await refreshReport();
+          toast(`项目「${name}」已创建`, "ok");
+          openProjectsModal();
+        } catch (ex) { toast("创建失败：" + ex.message, "error"); }
+      };
+      $("#modal-body").querySelectorAll("[data-proj-filter]").forEach(btn => btn.onclick = () => {
+        $("#area").value = btn.dataset.projFilter;
+        closeModal();
+        render();
+      });
+      $("#modal-body").querySelectorAll("[data-proj-archive]").forEach(btn => btn.onclick = async () => {
+        const name = btn.dataset.projArchive;
+        const arch = btn.dataset.nextArch === "1";
+        btn.disabled = true;
+        try {
+          await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
+          await refreshReport();
+          toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
+          openProjectsModal();
+        } catch (ex) {
+          btn.disabled = false;
+          toast("操作失败：" + ex.message, "error");
+        }
+      });
+      $("#modal-body").querySelectorAll("[data-proj-delete]").forEach(btn => btn.onclick = async () => {
+        const name = btn.dataset.projDelete;
+        btn.disabled = true;
+        try {
+          await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
+          await refreshReport();
+          toast(`已删除空项目「${name}」`, "ok");
+          openProjectsModal();
+        } catch (ex) {
+          btn.disabled = false;
+          toast("删除失败：" + ex.message, "error");
+        }
+      });
+    },
+  });
+}
+
+function openAssignProjectModal({kind, id, title, currentProject, autoProject}) {
+  const activeNames = PROJECTS_LIST.filter(p => !p.archived).map(p => p.name);
+  const chipsHtml = activeNames.map(name =>
+    `<button type="button" class="proj-quick-chip${name === currentProject ? " is-current" : ""}" data-pick-proj="${esc(name)}">${esc(name)}</button>`
+  ).join("");
+  openModal({
+    title: kind === "line" ? "调整想法所属项目" : "调整会话所属项目",
+    bodyHtml: `
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px">对象：<b style="color:var(--ink)">${esc(title)}</b></div>
+      <div class="field">
+        <label for="assign-proj-input">选择现有项目，或直接输入新项目名称（保存时自动创建）</label>
+        <input id="assign-proj-input" class="modal-input" type="text" value="${esc(currentProject || "")}" placeholder="输入项目名称…">
+      </div>
+      ${chipsHtml ? `<div class="proj-quick-chips">${chipsHtml}</div>` : ""}
+      ${autoProject ? `<div style="font-size:12px;color:var(--muted)">原自动识别归属：<code>${esc(autoProject)}</code></div>` : ""}
+    `,
+    footHtml: `
+      ${autoProject ? `<button type="button" class="btn btn-ghost" id="m-proj-reset">恢复自动归属</button>` : ""}
+      <button type="button" class="btn btn-ghost" id="m-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="m-save">保存归属</button>
+    `,
+    onOpen: () => {
+      const inp = $("#assign-proj-input");
+      inp.focus(); inp.select();
+      $("#m-cancel").onclick = () => closeModal();
+      $("#modal-body").querySelectorAll("[data-pick-proj]").forEach(btn => btn.onclick = () => {
+        inp.value = btn.dataset.pickProj;
+        $("#modal-body").querySelectorAll("[data-pick-proj]").forEach(b => b.classList.toggle("is-current", b === btn));
+      });
+      const submit = async val => {
+        const url = kind === "line"
+          ? `api/lines/${encodeURIComponent(id)}/project`
+          : `api/sessions/${encodeURIComponent(id)}/project`;
+        try {
+          await send("PUT", url, {project: val});
+          closeModal();
+          await refreshReport();
+          toast(val ? `已归属至「${val}」` : "已恢复自动项目归属", "ok");
+        } catch (ex) { toast("保存失败：" + ex.message, "error"); }
+      };
+      $("#m-save").onclick = () => submit(inp.value.trim());
+      $("#m-proj-reset")?.addEventListener("click", () => submit(""));
+      inp.addEventListener("keydown", e => { if (e.key === "Enter") submit(inp.value.trim()); });
+    },
+  });
 }
 
 // ---- Rename & Merge Modals ----
@@ -936,7 +1227,9 @@ function openRenameModal(l) {
         try {
           const updated = await send("PUT", `api/lines/${encodeURIComponent(l.anchor)}/title`, {title: inp.value});
           Object.assign(l, {title: updated.title, analyzed_title: updated.analyzed_title});
-          closeModal(); render(); toast("名称已更新", "ok");
+          closeModal(); render();
+          if (drawerAnchor === l.anchor) openIdeaDrawer(l.anchor);
+          toast("名称已更新", "ok");
         } catch (ex) { toast("保存失败：" + ex.message, "error"); }
       };
       $("#m-save").onclick = save;
@@ -1036,6 +1329,7 @@ function initJobs() {
     dismissBtn.onclick = () => { banner.hidden = true; logEl.hidden = true; };
     document.querySelectorAll("#jobs button[data-job]").forEach(b =>
       b.addEventListener("click", () => startJobKind(b.dataset.job)));
+    $("#btn-projects")?.addEventListener("click", openProjectsModal);
     $("#btn-agent-hub").addEventListener("click", openAgentHub);
   }
 
@@ -1077,6 +1371,8 @@ function show(v) {
   for (const k of Object.keys(renderers)) $("#view-" + k).hidden = k !== v;
   $("#filters").hidden = v === "habits";
   $("#sort").hidden = v !== "aji";
+  const stageSel = $("#stage");
+  if (stageSel) stageSel.hidden = v !== "sessions";
   const dt = $("#density-toggle");
   if (dt) dt.hidden = v !== "aji";
   try { localStorage.setItem("kifu-view", v); } catch (e) {}
@@ -1088,15 +1384,20 @@ function wireEventsOnce() {
   appWired = true;
   document.querySelectorAll(".tabs button, .mobile-nav button").forEach(b =>
     b.addEventListener("click", () => { show(b.dataset.view); scrollTo({top: 0, behavior: "smooth"}); }));
-  ["#q", "#area", "#tool", "#sort", "#minor", "#marked"].forEach(s => $(s).addEventListener("input", render));
+  ["#q", "#area", "#tool", "#stage", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
   document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
     applyDensity(b.dataset.density);
+    if (density === "full" && drawerAnchor) closeIdeaDrawer();
     renderAji();
   }));
   $("#btn-filter-toggle")?.addEventListener("click", () => {
     $("#filters-controls").classList.toggle("is-open");
   });
   $("#btn-mobile-menu")?.addEventListener("click", openMobileMenu);
+  $("#drawer-close")?.addEventListener("click", closeIdeaDrawer);
+  $("#drawer-backdrop")?.addEventListener("click", closeIdeaDrawer);
+  $("#drawer-prev")?.addEventListener("click", () => stepDrawer(-1));
+  $("#drawer-next")?.addEventListener("click", () => stepDrawer(1));
 
   document.addEventListener("pointermove", e => {
     const el = e.target.closest("[data-tip]");
@@ -1116,15 +1417,51 @@ function wireEventsOnce() {
       toast("已复制到剪贴板", "ok");
       return;
     }
-    const toggleCard = e.target.closest("[data-toggle-card]");
-    if (toggleCard) {
-      const anc = toggleCard.dataset.toggleCard;
-      if (expandedCards.has(anc)) expandedCards.delete(anc); else expandedCards.add(anc);
-      renderAji();
+    const jumpStage = e.target.closest("[data-jump-stage]");
+    if (jumpStage) {
+      if ($("#stage")) $("#stage").value = jumpStage.dataset.jumpStage;
+      show("sessions");
+      scrollTo({top: 0, behavior: "smooth"});
+      return;
+    }
+    const setStage = e.target.closest("[data-set-stage]");
+    if (setStage) {
+      const next = setStage.dataset.setStage;
+      if ($("#stage")) $("#stage").value = $("#stage").value === next ? "" : next;
+      renderSessions();
+      updateFilterBadge();
       return;
     }
     const inspectBtn = e.target.closest("[data-inspect-session]");
     if (inspectBtn) { inspectSession(inspectBtn.dataset.inspectSession); return; }
+
+    const assignSessBtn = e.target.closest("[data-assign-session-project]");
+    if (assignSessBtn) {
+      const s = sessById[assignSessBtn.dataset.assignSessionProject];
+      if (!s) return;
+      openAssignProjectModal({
+        kind: "session",
+        id: s.id,
+        title: s.title || s.id.slice(0, 12),
+        currentProject: s.project,
+        autoProject: s.auto_project,
+      });
+      return;
+    }
+
+    const assignLineBtn = e.target.closest("[data-assign-line-project]");
+    if (assignLineBtn) {
+      const l = DATA.lines.find(x => x.anchor === assignLineBtn.dataset.assignLineProject);
+      if (!l) return;
+      openAssignProjectModal({
+        kind: "line",
+        id: l.anchor,
+        title: l.title,
+        currentProject: l.project,
+        autoProject: l.analyzed_project,
+      });
+      return;
+    }
 
     const edit = e.target.closest("button[data-rename], button[data-merge], button[data-detach]");
     if (edit) {
@@ -1152,7 +1489,7 @@ function wireEventsOnce() {
         const l = DATA.lines.find(x => x.anchor === updated.anchor);
         if (l) l.mark = updated.mark;
         render();
-        if ($("#detail").innerHTML && l) $("#detail").innerHTML = card(l, true);
+        if (drawerAnchor === updated.anchor && l) openIdeaDrawer(l.anchor);
         toast(mk.dataset.mark === "open" ? "已撤销标记" : `已标记为${label(mk.dataset.mark)}`, "ok");
       } catch (ex) {
         mk.disabled = false;
@@ -1161,14 +1498,24 @@ function wireEventsOnce() {
       return;
     }
 
+    // Open Right Slide-Over Detail Drawer when clicking a compact card or its "详情" button
+    const drawerBtn = e.target.closest("button[data-open-drawer]");
+    if (drawerBtn) {
+      openIdeaDrawer(drawerBtn.dataset.openDrawer);
+      return;
+    }
+    const compactCard = e.target.closest(".card.is-compact[data-open-drawer]");
+    if (compactCard && !e.target.closest("button, a, summary, input, select")) {
+      openIdeaDrawer(compactCard.dataset.openDrawer);
+      return;
+    }
+
+    // Timeline bar / label text or session idea chip -> open Right Slide-Over Detail Drawer directly
     const hit = e.target.closest("[data-line]");
     if (!hit || e.target.closest(".card")) return;
     const l = lineById[hit.dataset.line];
     if (!l) return;
-    if (view === "sessions") show("timeline");
-    document.querySelectorAll(".bar").forEach(b => b.classList.toggle("sel", b.dataset.line == l.id));
-    $("#detail").innerHTML = card(l, true);
-    $("#detail").scrollIntoView({behavior: "smooth", block: "nearest"});
+    openIdeaDrawer(l.anchor);
   });
 }
 
@@ -1176,6 +1523,10 @@ async function refreshReport() {
   DATA = await apiFetch("api/report");
   syncIndexes();
   render();
+  if (drawerAnchor) {
+    if (DATA.lines.some(x => x.anchor === drawerAnchor)) openIdeaDrawer(drawerAnchor);
+    else closeIdeaDrawer();
+  }
 }
 
 async function bootApp() {
