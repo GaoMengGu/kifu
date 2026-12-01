@@ -84,14 +84,36 @@ $("#modal-close").addEventListener("click", () => closeModal(null));
 $("#modal-backdrop").addEventListener("click", e => { if (e.target === $("#modal-backdrop")) closeModal(null); });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
+    if (document.querySelector(".card-menu:not([hidden])")) { closeCardMenus(); return; }
     if (!$("#modal-backdrop").hidden) { closeModal(null); return; }
     if (drawerAnchor) { closeIdeaDrawer(); return; }
   }
   if (drawerAnchor && $("#modal-backdrop").hidden) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
-    if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); return; }
+    if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); return; }
+    if (!LIVE) return;
+    const l = DATA.lines.find(x => x.anchor === drawerAnchor);
+    if (!l) return;
+    const k = e.key.toLowerCase();
+    if (k === "d") {
+      e.preventDefault();
+      setLineMark(l.anchor, l.mark?.state === "done" ? "open" : "done");
+    } else if (k === "x") {
+      e.preventDefault();
+      setLineMark(l.anchor, l.mark?.state === "dismissed" ? "open" : "dismissed");
+    } else if (k === "p") {
+      e.preventDefault();
+      openAssignProjectModal({
+        kind: "line", id: l.anchor, title: l.title,
+        currentProject: l.project, autoProject: l.analyzed_project,
+      });
+    } else if (k === "r") {
+      e.preventDefault();
+      openRenameModal(l);
+    }
   }
 });
 
@@ -359,17 +381,57 @@ function ideaDetailHtml(l, openTrail = true) {
   `;
 }
 
-function markButtonsHtml(l) {
+function markButtonsHtml(l, withKbd = false) {
   if (!LIVE) return "";
+  const k = key => (withKbd ? `<kbd>${key}</kbd>` : "");
   return l.mark
-    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}">撤销</button>`
-    : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}">完成</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}">忽略</button>`;
+    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}" title="撤销标记 (${l.mark.state === "done" ? "D" : "X"})">撤销${k(l.mark.state === "done" ? "D" : "X")}</button>`
+    : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}" title="标记为已完成 (D)">完成${k("D")}</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}" title="忽略此想法 (X)">忽略${k("X")}</button>`;
+}
+
+function cardMoreMenuHtml(l) {
+  if (!LIVE) return "";
+  return `<div class="card-menu-wrap">
+    <button type="button" class="btn btn-ghost btn-xs card-menu-btn" data-card-menu-toggle aria-expanded="false" aria-label="更多操作" title="调整项目、重命名、合并">⋯</button>
+    <div class="card-menu" hidden>
+      <button type="button" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
+      <button type="button" data-rename="${esc(l.anchor)}">重命名</button>
+      <button type="button" data-merge="${esc(l.anchor)}">合并…</button>
+    </div>
+  </div>`;
+}
+
+function closeCardMenus(exceptWrap = null) {
+  document.querySelectorAll(".card-menu-wrap").forEach(wrap => {
+    if (wrap === exceptWrap) return;
+    const menu = wrap.querySelector(".card-menu");
+    const btn = wrap.querySelector("[data-card-menu-toggle]");
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+    wrap.closest(".card")?.classList.remove("is-menu-open");
+  });
+}
+
+async function setLineMark(anchor, state) {
+  try {
+    const updated = await send("PUT", `api/lines/${encodeURIComponent(anchor)}/mark`, {state});
+    const l = DATA.lines.find(x => x.anchor === updated.anchor);
+    if (l) l.mark = updated.mark;
+    render();
+    if (drawerAnchor === updated.anchor && l) openIdeaDrawer(l.anchor);
+    toast(state === "open" ? "已撤销标记" : `已标记为${label(state)}`, "ok");
+    return true;
+  } catch (ex) {
+    toast("保存失败：" + ex.message, "error");
+    return false;
+  }
 }
 
 function card(l, forceFull = false) {
   const isFull = forceFull || density === "full";
   const quiet = st.now ? days(l.last, st.now) : 0;
-  const markUI = markButtonsHtml(l);
+  const markUI = markButtonsHtml(l, false);
+  const moreUI = cardMoreMenuHtml(l);
   const toolsHtml = (l.tools || []).map(toolChip).join("");
   const isSelected = drawerAnchor === l.anchor;
 
@@ -389,7 +451,7 @@ function card(l, forceFull = false) {
     return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-open-drawer="${esc(l.anchor)}" data-status="${esc(l.status)}">
       <div class="card-head">
         <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span class="clamp-2">${esc(l.title)}</span></h3>
-        <div class="card-actions">${markUI}<button type="button" class="btn btn-ghost btn-xs" data-open-drawer="${esc(l.anchor)}">详情</button></div>
+        <div class="card-actions">${markUI}${moreUI}</div>
       </div>
       <div class="card-body">
         <div class="meta">
@@ -415,20 +477,13 @@ function card(l, forceFull = false) {
 
   // 单栏完整模式
   const cls = ["card", l.mark ? "is-marked" : ""].filter(Boolean).join(" ");
-  const editBar = LIVE ? `<div class="card-edit-bar">
-    <button class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
-    <button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
-    <button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">与其他想法合并…</button>
-  </div>` : "";
-
   return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-status="${esc(l.status)}">
     <div class="card-head">
       <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span></h3>
-      <div class="card-actions">${markUI}</div>
+      <div class="card-actions">${markUI}${moreUI}</div>
     </div>
     <div class="card-body">
       ${ideaDetailHtml(l, forceFull)}
-      ${editBar}
     </div>
   </article>`;
 }
@@ -447,6 +502,7 @@ function openIdeaDrawer(anchor, orderedAnchors = null) {
   if (!l) { closeIdeaDrawer(); return; }
   if (orderedAnchors) currentIdeaOrder = orderedAnchors;
   drawerAnchor = l.anchor;
+  closeCardMenus();
 
   $("#drawer-stone").className = `stone s-${l.status}`;
   $("#drawer-stone").title = LABELS[l.status] || l.status;
@@ -454,9 +510,9 @@ function openIdeaDrawer(anchor, orderedAnchors = null) {
 
   const actionsEl = $("#drawer-actions");
   if (LIVE) {
-    actionsEl.innerHTML = `${markButtonsHtml(l)}
-      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
-      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
+    actionsEl.innerHTML = `${markButtonsHtml(l, true)}
+      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}" title="调整项目归属 (P)">调整项目<kbd>P</kbd></button>
+      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}" title="重命名想法 (R)">重命名<kbd>R</kbd></button>
       <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
     actionsEl.hidden = false;
   } else {
@@ -508,58 +564,56 @@ function renderAji() {
   syncDrawerSelection();
 }
 
-// Accurate visual width for CJK (~12.5px) vs ASCII (~6.8px) so timeline labels never overlap.
+// Accurate visual width for CJK (~12.6px) vs ASCII (~6.8px) so timeline labels never overlap or overflow.
 function visualWidth(str) {
   let w = 0;
-  for (const ch of str) w += ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+  for (const ch of str) w += ch.codePointAt(0) > 0x2e7f ? 13.0 : 7.0;
   return w;
 }
-function clipLabel(str, maxPx = 220) {
+function clipLabel(str, maxPx = 210) {
   let out = "", w = 0;
   for (const ch of str) {
-    const cw = ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+    const cw = ch.codePointAt(0) > 0x2e7f ? 13.0 : 7.0;
     if (w + cw > maxPx) return out + "…";
     out += ch; w += cw;
   }
   return out;
 }
 
-function renderTimeline() {
+let tlZoom = 1;
+let tlSuppressClick = false;
+
+function renderTimeline(keepScrollRatio = false) {
   const shown = DATA.lines.filter(visible);
-  if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; return; }
+  const scrollEl = $("#tl-scroll");
+  if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; $("#tl").style.width = ""; return; }
   if (!shown.length) { $("#tl").innerHTML = '<div class="empty">暂无匹配的记录。</div>'; $("#tl").style.width = ""; return; }
 
-  // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas (no empty dead space on left!).
+  const prevScrollRatio = (keepScrollRatio && scrollEl && scrollEl.scrollWidth > scrollEl.clientWidth)
+    ? (scrollEl.scrollLeft + scrollEl.clientWidth / 2) / scrollEl.scrollWidth
+    : null;
+
+  // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas.
   const minTs = Math.min(...shown.map(l => new Date(l.first).getTime()));
   const maxTs = Math.max(...shown.map(l => new Date(l.last).getTime()));
   const spanDays = Math.max(1, (maxTs - minTs) / 864e5);
-  const padDays = Math.min(2, Math.max(0.5, spanDays * 0.05));
+  const padDays = Math.min(2, Math.max(0.5, spanDays * 0.03));
   const t0 = minTs - padDays * 864e5;
   const t1 = maxTs + padDays * 864e5;
   const totalDays = Math.max(1, (t1 - t0) / 864e5);
 
-  const scrollEl = document.querySelector(".tl-scroll");
-  const availW = Math.max(520, (scrollEl?.clientWidth || 1100) - 142);
-  // Auto-scale pxPerDay: fit neatly inside viewport when short; expand comfortably when spanning months.
-  const pxPerDay = Math.max(14, Math.min(80, (availW - 240) / totalDays));
-  const trackW = Math.max(availW, Math.ceil(totalDays * pxPerDay) + 260);
-  const x = ts => 14 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay;
-
-  // Dynamic tick interval so axis dates stay crisp and never collide.
-  const tickDays = totalDays <= 14 ? 1 : totalDays <= 35 ? 3 : totalDays <= 120 ? 7 : 14;
-  let ticks = "";
-  const d = new Date(t0);
-  d.setHours(0, 0, 0, 0);
-  for (; d.getTime() <= t1; d.setDate(d.getDate() + tickDays)) {
-    const px = x(d);
-    if (px >= 4 && px <= trackW - 44) ticks += `<div class="tl-tick" style="left:${px}px">${fmt(d)}</div>`;
-  }
-  let html = `<div class="tl-axis-row"><div class="tl-axis-corner">项目 / 泳道</div><div class="tl-axis" style="width:${trackW}px">${ticks}</div></div>`;
+  const availW = Math.max(480, (scrollEl?.clientWidth || 1100) - 140);
+  // Default (tlZoom === 1) auto-fits the full span into availW (leaving right room for labels) so bars never overflow!
+  const fitPxPerDay = Math.max(1.5, Math.min(80, (availW - 245) / totalDays));
+  const pxPerDay = Math.min(80, fitPxPerDay * tlZoom);
+  const x = ts => Math.max(12, 14 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay);
 
   const byArea = {};
   for (const l of shown) (byArea[projectOf(l)] ||= []).push(l);
   const order = Object.keys(byArea).sort((a, b) => byArea[b].length - byArea[a].length);
   const tlOrder = [];
+  const laneData = [];
+  let maxContentRight = Math.ceil(totalDays * pxPerDay) + 32;
 
   for (const area of order) {
     const rows = [];
@@ -568,8 +622,9 @@ function renderTimeline() {
     for (const l of items) {
       tlOrder.push(l.anchor);
       const x0 = x(l.first), x1 = Math.max(x0 + 10, x(l.last));
-      const lbl = clipLabel(l.title, 220);
+      const lbl = clipLabel(l.title, 210);
       const labelEnd = x1 + 14 + visualWidth(lbl) + 18;
+      if (labelEnd > maxContentRight) maxContentRight = labelEnd;
       let r = rows.findIndex(end => end < x0 - 10);
       if (r < 0) { r = rows.length; rows.push(0); }
       rows[r] = labelEnd;
@@ -579,13 +634,48 @@ function renderTimeline() {
       bars += `<div class="bar" data-line="${l.id}" data-anchor="${esc(l.anchor)}" style="left:${x0}px;width:${x1 - x0}px;top:${7 + r * 22}px" title="${esc(l.title)} (${fmt(l.first)} → ${fmt(l.last)})">
         <span class="rail" style="background:${color}"></span>${dots}<span class="lbl" data-line="${l.id}" data-anchor="${esc(l.anchor)}">${esc(lbl)}</span></div>`;
     }
-    const laneH = Math.max(32, 14 + rows.length * 22);
-    html += `<div class="lane"><div class="lane-name" title="${esc(area)}"><span>${esc(area)}</span><span class="lane-cnt">${items.length}</span></div><div class="lane-track" style="width:${trackW}px;height:${laneH}px">${bars}</div></div>`;
+    laneData.push({area, count: items.length, laneH: Math.max(32, 14 + rows.length * 22), bars});
   }
+
+  // Exact track width guarantees zero horizontal overflow outside the table border!
+  const trackW = Math.max(availW, Math.ceil(maxContentRight) + 24);
+  const niceSteps = [1, 2, 3, 7, 14, 30, 60];
+  const minDaysPerTick = 68 / Math.max(pxPerDay, 0.5);
+  const tickDays = niceSteps.find(s => s >= minDaysPerTick) || 60;
+  let ticks = "";
+  const d = new Date(t0);
+  d.setHours(0, 0, 0, 0);
+  for (; d.getTime() <= t1; d.setDate(d.getDate() + tickDays)) {
+    const px = x(d);
+    if (px >= 8 && px <= trackW - 52) ticks += `<div class="tl-tick" style="left:${px}px">${fmt(d)}</div>`;
+  }
+
+  let html = `<div class="tl-axis-row"><div class="tl-axis-corner">项目 / 泳道</div><div class="tl-axis" style="width:${trackW}px">${ticks}</div></div>`;
+  for (const lane of laneData) {
+    html += `<div class="lane"><div class="lane-name" title="${esc(lane.area)}"><span>${esc(lane.area)}</span><span class="lane-cnt">${lane.count}</span></div><div class="lane-track" style="width:${trackW}px;height:${lane.laneH}px">${lane.bars}</div></div>`;
+  }
+
   currentIdeaOrder = tlOrder;
   $("#tl").innerHTML = html;
   $("#tl").style.width = (trackW + 138) + "px";
-  if (scrollEl && trackW > availW) scrollEl.scrollLeft = scrollEl.scrollWidth;
+
+  const pannable = trackW > availW + 4;
+  if (scrollEl) {
+    scrollEl.classList.toggle("is-pannable", pannable);
+    if (prevScrollRatio != null && pannable) {
+      scrollEl.scrollLeft = Math.max(0, Math.round(prevScrollRatio * scrollEl.scrollWidth - scrollEl.clientWidth / 2));
+    } else if (!pannable) {
+      scrollEl.scrollLeft = 0;
+    } else if (keepScrollRatio) {
+      scrollEl.scrollLeft = scrollEl.scrollWidth;
+    }
+  }
+  const fitBtn = $("#tl-zoom-fit"), outBtn = $("#tl-zoom-out"), inBtn = $("#tl-zoom-in");
+  if (fitBtn) fitBtn.classList.toggle("is-active", tlZoom === 1);
+  if (outBtn) outBtn.disabled = tlZoom <= 1;
+  if (inBtn) inBtn.disabled = pxPerDay >= 80;
+  if ($("#tl-pan-left")) $("#tl-pan-left").disabled = !pannable;
+  if ($("#tl-pan-right")) $("#tl-pan-right").disabled = !pannable;
   syncDrawerSelection();
 }
 
@@ -1399,6 +1489,68 @@ function wireEventsOnce() {
   $("#drawer-prev")?.addEventListener("click", () => stepDrawer(-1));
   $("#drawer-next")?.addEventListener("click", () => stepDrawer(1));
 
+  // Timeline mouse drag-to-pan, mouse-wheel horizontal scroll, and pan/zoom toolbar buttons
+  const tlScroll = $("#tl-scroll");
+  if (tlScroll) {
+    let dragging = false, startX = 0, startLeft = 0, moved = false;
+    tlScroll.addEventListener("mousedown", e => {
+      if (e.button !== 0 || tlScroll.scrollWidth <= tlScroll.clientWidth + 2) return;
+      if (e.target.closest(".lane-name, .tl-axis-corner, button, input")) return;
+      dragging = true; moved = false;
+      startX = e.clientX;
+      startLeft = tlScroll.scrollLeft;
+    });
+    window.addEventListener("mousemove", e => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      if (!moved && Math.abs(dx) > 5) {
+        moved = true;
+        tlScroll.classList.add("is-dragging");
+      }
+      if (moved) tlScroll.scrollLeft = startLeft - dx;
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      tlScroll.classList.remove("is-dragging");
+      if (moved) {
+        tlSuppressClick = true;
+        setTimeout(() => { tlSuppressClick = false; }, 60);
+      }
+    };
+    window.addEventListener("mouseup", endDrag);
+    tlScroll.addEventListener("wheel", e => {
+      if (tlScroll.scrollWidth <= tlScroll.clientWidth + 2) return;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return; // native horizontal trackpad scroll
+      const atLeft = tlScroll.scrollLeft <= 0;
+      const atRight = tlScroll.scrollLeft + tlScroll.clientWidth >= tlScroll.scrollWidth - 1;
+      if (e.shiftKey || (e.deltaY > 0 && !atRight) || (e.deltaY < 0 && !atLeft)) {
+        e.preventDefault();
+        tlScroll.scrollLeft += e.deltaY * 1.15;
+      }
+    }, {passive: false});
+  }
+  $("#tl-pan-left")?.addEventListener("click", () => {
+    const s = $("#tl-scroll");
+    if (s) s.scrollBy({left: -Math.round(s.clientWidth * 0.6), behavior: "smooth"});
+  });
+  $("#tl-pan-right")?.addEventListener("click", () => {
+    const s = $("#tl-scroll");
+    if (s) s.scrollBy({left: Math.round(s.clientWidth * 0.6), behavior: "smooth"});
+  });
+  $("#tl-zoom-in")?.addEventListener("click", () => {
+    tlZoom = Math.min(8, +(tlZoom * 1.6).toFixed(2));
+    renderTimeline(true);
+  });
+  $("#tl-zoom-out")?.addEventListener("click", () => {
+    tlZoom = tlZoom / 1.6 <= 1.15 ? 1 : +(tlZoom / 1.6).toFixed(2);
+    renderTimeline(true);
+  });
+  $("#tl-zoom-fit")?.addEventListener("click", () => {
+    tlZoom = 1;
+    renderTimeline(false);
+  });
+
   document.addEventListener("pointermove", e => {
     const el = e.target.closest("[data-tip]");
     if (el) showTip(el.dataset.tip, e.clientX, e.clientY);
@@ -1411,6 +1563,20 @@ function wireEventsOnce() {
   document.addEventListener("focusout", e => { if (e.target.closest("[data-tip]")) hideTip(); });
 
   document.addEventListener("click", async e => {
+    const menuToggle = e.target.closest("[data-card-menu-toggle]");
+    if (menuToggle) {
+      const wrap = menuToggle.closest(".card-menu-wrap");
+      const menu = wrap?.querySelector(".card-menu");
+      if (!menu) return;
+      const willOpen = menu.hidden;
+      closeCardMenus(wrap);
+      menu.hidden = !willOpen;
+      menuToggle.setAttribute("aria-expanded", String(willOpen));
+      wrap.closest(".card")?.classList.toggle("is-menu-open", willOpen);
+      return;
+    }
+    if (!e.target.closest(".card-menu-wrap")) closeCardMenus();
+
     const copyEl = e.target.closest("code.cmd, [data-copy]");
     if (copyEl) {
       navigator.clipboard?.writeText(copyEl.textContent);
@@ -1451,6 +1617,7 @@ function wireEventsOnce() {
 
     const assignLineBtn = e.target.closest("[data-assign-line-project]");
     if (assignLineBtn) {
+      closeCardMenus();
       const l = DATA.lines.find(x => x.anchor === assignLineBtn.dataset.assignLineProject);
       if (!l) return;
       openAssignProjectModal({
@@ -1465,6 +1632,7 @@ function wireEventsOnce() {
 
     const edit = e.target.closest("button[data-rename], button[data-merge], button[data-detach]");
     if (edit) {
+      closeCardMenus();
       const l = DATA.lines.find(x => x.anchor === edit.dataset.anchor || x.anchor === edit.dataset.rename || x.anchor === edit.dataset.merge);
       if (!l) return;
       if (edit.dataset.rename) openRenameModal(l);
@@ -1483,34 +1651,22 @@ function wireEventsOnce() {
 
     const mk = e.target.closest("button.mk");
     if (mk) {
+      closeCardMenus();
       mk.disabled = true;
-      try {
-        const updated = await send("PUT", `api/lines/${encodeURIComponent(mk.dataset.anchor)}/mark`, {state: mk.dataset.mark});
-        const l = DATA.lines.find(x => x.anchor === updated.anchor);
-        if (l) l.mark = updated.mark;
-        render();
-        if (drawerAnchor === updated.anchor && l) openIdeaDrawer(l.anchor);
-        toast(mk.dataset.mark === "open" ? "已撤销标记" : `已标记为${label(mk.dataset.mark)}`, "ok");
-      } catch (ex) {
-        mk.disabled = false;
-        toast("保存失败：" + ex.message, "error");
-      }
+      const ok = await setLineMark(mk.dataset.anchor, mk.dataset.mark);
+      if (!ok) mk.disabled = false;
       return;
     }
 
-    // Open Right Slide-Over Detail Drawer when clicking a compact card or its "详情" button
-    const drawerBtn = e.target.closest("button[data-open-drawer]");
-    if (drawerBtn) {
-      openIdeaDrawer(drawerBtn.dataset.openDrawer);
-      return;
-    }
+    // Open Right Slide-Over Detail Drawer when clicking anywhere on a compact card (excluding buttons/menus)
     const compactCard = e.target.closest(".card.is-compact[data-open-drawer]");
-    if (compactCard && !e.target.closest("button, a, summary, input, select")) {
+    if (compactCard && !e.target.closest(".card-menu-wrap, button, a, summary, input, select")) {
       openIdeaDrawer(compactCard.dataset.openDrawer);
       return;
     }
 
     // Timeline bar / label text or session idea chip -> open Right Slide-Over Detail Drawer directly
+    if (tlSuppressClick && e.target.closest("#tl-scroll")) return;
     const hit = e.target.closest("[data-line]");
     if (!hit || e.target.closest(".card")) return;
     const l = lineById[hit.dataset.line];

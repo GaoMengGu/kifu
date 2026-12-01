@@ -329,7 +329,11 @@ def client(store, monkeypatch):
 def test_password_protects_reads_writes_and_keeps_origin_checks(client, monkeypatch):
     from kifu import auth
     auth.reset_rate_limits()
-    monkeypatch.setenv("KIFU_AUTH_PASSWORD", "local-test-password")
+    # Legacy KIFU_AUTH_PASSWORD is no longer supported.
+    monkeypatch.setenv("KIFU_AUTH_PASSWORD", "ignored-legacy-password")
+    assert auth.auth_required() is False
+    monkeypatch.delenv("KIFU_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("KIFU_AUTH_KEY", "local-test-password")
     monkeypatch.setenv("KIFU_AUTH_USER", "kifu")
     # The SPA shell and auth bootstrap stay public so the browser renders the key login screen (no Basic popup).
     assert client.get("/").status_code == 200

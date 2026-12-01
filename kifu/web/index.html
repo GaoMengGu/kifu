@@ -23,7 +23,7 @@
       </div>
       <div>
         <div class="auth-title">Kifu</div>
-        <div class="auth-subtitle">棋谱 · 编程会话想法与工作流控制台</div>
+        <div class="auth-subtitle">棋谱 · AI 会话归档与想法回顾</div>
       </div>
     </div>
 
@@ -52,7 +52,7 @@
     </form>
 
     <div class="auth-foot">
-      <span>密钥配置于环境变量 <code>KIFU_AUTH_KEY</code>（兼容旧版 <code>KIFU_AUTH_PASSWORD</code>）</span>
+      <span>密钥配置于环境变量 <code>KIFU_AUTH_KEY</code></span>
       <span>支持 Agent Skill 通过 <code>Authorization: Bearer</code> 接入</span>
     </div>
   </div>
@@ -172,14 +172,24 @@
     <main>
       <section id="view-aji"></section>
       <section id="view-timeline" hidden>
-        <div class="legend-strip" aria-label="状态图例">
-          <span class="chip"><span class="stone s-shipped"></span>已交付</span>
-          <span class="chip"><span class="stone s-started"></span>已开始</span>
-          <span class="chip"><span class="stone s-proposed"></span>已提出</span>
-          <span class="chip"><span class="stone s-parked"></span>暂缓</span>
-          <span class="chip"><span class="stone s-dropped"></span>已放弃</span>
+        <div class="tl-toolbar">
+          <div class="legend-strip" aria-label="状态图例">
+            <span class="chip"><span class="stone s-shipped"></span>已交付</span>
+            <span class="chip"><span class="stone s-started"></span>已开始</span>
+            <span class="chip"><span class="stone s-proposed"></span>已提出</span>
+            <span class="chip"><span class="stone s-parked"></span>暂缓</span>
+            <span class="chip"><span class="stone s-dropped"></span>已放弃</span>
+          </div>
+          <div class="tl-controls" aria-label="时间线平移与缩放">
+            <span class="tl-hint desktop-only">拖动或滚轮左右平移</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-pan-left" title="向左平移时间线">←</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-pan-right" title="向右平移时间线">→</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-out" title="缩小时间跨度">−</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-fit" title="一屏完整适配（无需横向滚动）">适配</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-in" title="放大时间跨度">+</button>
+          </div>
         </div>
-        <div class="tl-scroll"><div class="tl" id="tl"></div></div>
+        <div class="tl-scroll" id="tl-scroll"><div class="tl" id="tl"></div></div>
         <div id="detail"></div>
       </section>
       <section id="view-sessions" hidden></section>

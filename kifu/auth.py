@@ -1,7 +1,7 @@
 """Access-key authentication (CLIProxyAPI / Magpie style).
 
 Replaces browser-native HTTP Basic Auth popups with a dedicated management-key login flow:
-  - Primary secret: KIFU_AUTH_KEY (or KIFU_MANAGEMENT_KEY), with seamless fallback to legacy KIFU_AUTH_PASSWORD.
+  - Primary secret: KIFU_AUTH_KEY (or KIFU_MANAGEMENT_KEY).
   - Optional ingest secret: KIFU_INGEST_KEY for remote Agent/Skill push endpoints (defaults to the management key).
   - Accepted credentials on protected API routes:
       1. Authorization: Bearer <key>
@@ -35,7 +35,7 @@ _fail_lock = threading.Lock()
 
 def management_key() -> str:
     """The configured management key, or '' when auth is disabled (local-only mode)."""
-    for var in ("KIFU_AUTH_KEY", "KIFU_MANAGEMENT_KEY", "KIFU_AUTH_PASSWORD"):
+    for var in ("KIFU_AUTH_KEY", "KIFU_MANAGEMENT_KEY"):
         val = (os.environ.get(var) or "").strip()
         if val:
             return val
