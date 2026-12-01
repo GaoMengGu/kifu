@@ -118,8 +118,9 @@ KIFU_CONFIG=/tmp/kifu-demo/config.toml kifu serve
 Kifu 提供标准化、零第三方依赖的通用 Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)**（仅需 Python 3.11+ 标准库），可直接安装到 **Gemini CLI、DSH、Claude Code、Codex、Antigravity** 等任意支持 Skill 或命令行调用的 Agent 中：
 
 ```bash
-export KIFU_URL="http://127.0.0.1:18765"
-export KIFU_API_KEY="你的 KIFU_AUTH_KEY 或 KIFU_INGEST_KEY"
+# 推荐：一次持久化配置（Windows / macOS / Linux 及 IDE 内 Agent 均立即可用，Windows 请用 python 或 py -3）
+python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "http://127.0.0.1:18765" --set-key "你的 KIFU_AUTH_KEY 或 KIFU_INGEST_KEY"
+# （也可改用环境变量：Linux/macOS 用 export KIFU_URL=...；Windows PowerShell 用 $env:KIFU_URL="..."）
 
 # 1. 检查连通性与待提炼数量
 python3 skills/kifu-sync/scripts/kifu_push.py status

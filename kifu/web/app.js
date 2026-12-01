@@ -575,7 +575,7 @@ async function openAgentHub() {
     const toolsHtml = info.tools.length
       ? info.tools.map(t => `<span class="chip chip-tool" data-tool="${esc(t.tool)}">${esc(t.tool)} · ${t.sessions} 次</span>`).join(" ")
       : '<span style="color:var(--muted);font-size:12.5px">尚未收到会话</span>';
-    const envSnippet = `export KIFU_URL="${baseUrl}"\nexport KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
+    const envSnippet = `# 推荐：一次持久化配置（Windows / macOS / Linux 通用；Windows 用 python 或 py -3）\npython3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy`;
     const skillCmd = `# 1. 一键增量扫描本机全部 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）\npython3 skills/kifu-sync/scripts/kifu_push.py collect --tool all\n\n# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 等 Agent 亲自提炼，免付费大模型 API）\npython3 skills/kifu-sync/scripts/kifu_push.py pull-pending --limit 5\n\n# 3. 将 Agent 提炼结果回传并自动聚类展示到网页端\npython3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
 
     openModal({
