@@ -15,6 +15,7 @@ services:
       # - ${HOME}/.claude/projects:/sources/claude:ro
       # - ${HOME}/.codex/sessions:/sources/codex:ro
       # - ${HOME}/.gemini/tmp:/sources/gemini:ro
+      # - ${HOME}/.gemini/antigravity-cli/brain:/sources/antigravity:ro
       # - ${HOME}/.dsh/sessions:/sources/dsh:ro
     mem_limit: 1536m
     healthcheck:

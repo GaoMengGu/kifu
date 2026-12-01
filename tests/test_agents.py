@@ -302,7 +302,43 @@ def test_dsh_jsonl_and_json_adapters(tmp_path):
     assert sp2.id == "dsh-j1" and [t["prompt"] for t in sp2.turns] == ["check cache ttl"]
 
 
-def test_skill_collector_discovers_gemini_and_dsh(tmp_path):
+def test_antigravity_adapter(tmp_path):
+    conv_id = "9f045944-6193-4d00-abbb-7495a7b90916"
+    logs = tmp_path / conv_id / ".system_generated" / "logs"
+    logs.mkdir(parents=True)
+    records = [
+        {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-01T03:51:55Z",
+         "content": "<USER_REQUEST>\n重构认证与反重力采集\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"},
+        {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-01T03:52:10Z",
+         "model": "gemini-4-neon-high", "input_tokens": 1000, "cache_read_tokens": 500, "output_tokens": 200,
+         "content": "已完成认证模块重构。",
+         "tool_calls": [
+             {"name": "write_file", "args": {"Path": '"/home/ada/code/tidepool/auth.py"'}},
+             {"name": "write_file", "args": {"Path": '"/home/ada/.gemini/antigravity-cli/brain/x/notes.md"'}},
+             {"name": "run_command", "args": {"CommandLine": '"git commit -m \\"add auth\\""'}},
+         ]},
+        {"step_index": 2, "source": "SYSTEM", "type": "USER_INPUT", "created_at": "2026-12-01T03:53:00Z",
+         "content": "automated system message"},
+    ]
+    (logs / "transcript.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+    items, parse, resume = agents.ADAPTERS["antigravity"]
+    found = items(str(tmp_path))
+    assert set(found) == {conv_id}
+    sp = parse(conv_id, found[conv_id][1])
+    assert sp.id == f"antigravity-{conv_id}" and sp.tool == "antigravity"
+    assert [t["prompt"] for t in sp.turns] == ["重构认证与反重力采集"]
+    assert sp.turns[0]["texts"] == ["已完成认证模块重构。"]
+    assert sp.cwds.most_common(1)[0][0] == "/home/ada/code/tidepool"
+    ev = {(e[2], e[3]) for e in sp.evidence}
+    assert ("write", "/home/ada/code/tidepool/auth.py") in ev
+    assert not any(".gemini" in e[3] for e in sp.evidence), ".gemini internal files must not count as project writes"
+    assert any(e[2] == "commit" for e in sp.evidence)
+    assert sp.models["gemini-4-neon-high"] == 1 and sp.token_totals()[0] == [1000, 200, 500]
+    assert resume({"id": sp.id}) == f"agy resume {conv_id}"
+
+
+def test_skill_collector_discovers_all_agents_and_scopes_ids(tmp_path):
     import importlib.util
     import os
     script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skills", "kifu-sync", "scripts", "kifu_push.py")
@@ -310,6 +346,7 @@ def test_skill_collector_discovers_gemini_and_dsh(tmp_path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
+    # Gemini
     gdir = tmp_path / "gemini" / "projhash" / "chats"
     gdir.mkdir(parents=True)
     (gdir / "session-1.json").write_text(json.dumps({
@@ -319,11 +356,49 @@ def test_skill_collector_discovers_gemini_and_dsh(tmp_path):
             {"type": "gemini", "timestamp": "2026-04-02T09:01:00Z", "content": "Done."},
         ],
     }))
+    # DSH
     ddir = tmp_path / "dsh"
     ddir.mkdir()
     (ddir / "d-1.jsonl").write_text(json.dumps({"role": "user", "ts": "2026-04-02T10:00:00Z", "content": "ship skill"}) + "\n")
+    # Antigravity (UUID stays bare)
+    agy_uuid = "11111111-2222-3333-4444-555555555555"
+    adir = tmp_path / "agy" / agy_uuid / ".system_generated" / "logs"
+    adir.mkdir(parents=True)
+    (adir / "transcript.jsonl").write_text("\n".join(json.dumps(r) for r in [
+        {"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-04-02T11:00:00Z",
+         "content": "<USER_REQUEST>\n拉取反重力会话\n</USER_REQUEST>"},
+        {"type": "PLANNER_RESPONSE", "created_at": "2026-04-02T11:01:00Z", "content": "已支持。",
+         "tool_calls": [{"name": "edit_file", "args": {"Path": '"/home/ada/code/kifu/kifu/agents.py"'}}]},
+    ]) + "\n")
+    # Cline
+    cdir = tmp_path / "cline"
+    (cdir / "tasks" / "1775").mkdir(parents=True)
+    (cdir / "tasks" / "1775" / "ui_messages.json").write_text(json.dumps([
+        {"ts": 1775248402570, "type": "say", "say": "task", "text": "collect cline"},
+        {"ts": 1775248404000, "type": "say", "say": "text", "text": "Working on it."},
+    ]))
+    # Hermes SQLite
+    hdb = tmp_path / "state.db"
+    hcon = sqlite3.connect(hdb)
+    hcon.executescript("""
+        CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, title TEXT, cwd TEXT, started_at REAL);
+        CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, timestamp REAL);
+        INSERT INTO sessions VALUES ('h_1', 'cli', 'Hermes chat', '/home/ada/code/kifu', 1772359200);
+        INSERT INTO messages VALUES (1, 'h_1', 'user', 'sync hermes', NULL, 1772359200);
+        INSERT INTO messages VALUES (2, 'h_1', 'assistant', 'Synced.', NULL, 1772359260);
+    """)
+    hcon.commit()
+    hcon.close()
 
-    g_items = mod._collect_gemini(str(tmp_path / "gemini"), "laptop")
-    d_items = mod._collect_dsh(str(ddir), "laptop")
-    assert len(g_items) == 1 and g_items[0][1]["id"] == "g-1" and g_items[0][1]["tool"] == "gemini"
-    assert len(d_items) == 1 and d_items[0][1]["id"] == "d-1" and d_items[0][1]["tool"] == "dsh"
+    g_items = mod._collect_gemini(str(tmp_path / "gemini"), "MacBook Pro")
+    d_items = mod._collect_dsh(str(ddir), "MacBook Pro")
+    a_items = mod._collect_antigravity(str(tmp_path / "agy"), "MacBook Pro")
+    c_items = mod._collect_cline(str(cdir), "MacBook Pro")
+    h_items = mod._collect_hermes(str(hdb), "MacBook Pro")
+
+    assert len(g_items) == 1 and g_items[0][3]["id"] == "macbook-pro-g-1" and g_items[0][3]["tool"] == "gemini"
+    assert len(d_items) == 1 and d_items[0][3]["id"] == "macbook-pro-d-1" and d_items[0][3]["tool"] == "dsh"
+    assert len(a_items) == 1 and a_items[0][3]["id"] == agy_uuid and a_items[0][3]["tool"] == "antigravity"
+    assert a_items[0][3]["cwd"] == "/home/ada/code/kifu"
+    assert len(c_items) == 1 and c_items[0][3]["id"] == "macbook-pro-1775" and c_items[0][3]["tool"] == "cline"
+    assert len(h_items) == 1 and h_items[0][3]["id"] == "macbook-pro-h_1" and h_items[0][3]["tool"] == "hermes"

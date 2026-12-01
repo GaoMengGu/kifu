@@ -325,22 +325,24 @@ def parse_subagent(path, sp):
 
 
 def project_name(cwd, roots=None):
-    """The same name for the same project on every machine.
+    """The same name for the same project on every machine (Linux, macOS, Windows).
 
-    The home directory is dropped whoever owns it (/Users/ada/code/x and /home/ada/code/x are both
-    code/x), then the first matching project root (~/code -> code/) is dropped too, leaving x.
+    The home directory is dropped whoever owns it (/Users/ada/code/x, /home/ada/code/x and
+    C:\\Users\\ada\\code\\x are all code/x), then the first matching project root (~/code -> code/)
+    is dropped too, leaving x.
     """
     if not cwd:
         return "?"
-    m = re.match(r"^/(?:home|Users)/[^/]+(?:/(.*))?$", cwd.rstrip("/"))
+    norm = cwd.replace("\\", "/").rstrip("/")
+    m = re.match(r"^(?:/(?:home|Users)|[A-Za-z]:/Users)/[^/]+(?:/(.*))?$", norm)
     if not m:
-        return cwd
+        return norm
     rel = m.group(1) or ""
     if not rel:
         return "~"
     for root in config.get().project_roots if roots is None else roots:
-        # Roots are home-relative on every machine: ~/code, /home/ada/code and /Users/ada/code all mean code/.
-        prefix = re.sub(r"^(?:~|/(?:home|Users)/[^/]+)/?", "", root).strip("/")
+        # Roots are home-relative on every machine: ~/code, /home/ada/code, /Users/ada/code and C:/Users/ada/code.
+        prefix = re.sub(r"^(?:~|/(?:home|Users)/[^/]+|[A-Za-z]:/Users/[^/]+)/?", "", root.replace("\\", "/")).strip("/")
         if prefix and rel.startswith(prefix + "/"):
             return rel[len(prefix) + 1:]
     return rel
@@ -430,6 +432,7 @@ def scan_archive(con, force=False, log=print):
     archive = os.path.join(config.get().archive_dir, "")
     live = [sources.source_root(src) for src in config.get().source_list() if not sources.archived(src)]
     con.execute("DELETE FROM files WHERE kind='session' AND NOT (path >= ? AND path < ?)"
+                " AND NOT (path >= 'agent://' AND path < 'agent://\uffff')"
                 + "".join(" AND NOT (path >= ? AND path < ?)" for _ in live),
                 (archive, archive + "\uffff", *[x for root in live for x in (root, root + "\uffff")]))
     n = 0

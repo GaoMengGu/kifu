@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import threading
 import time
 
 from . import agents, analyze, config, embed, extract, link, notes
@@ -19,6 +20,7 @@ from .redact import redact
 
 _VALID_STATUSES = set(analyze.STATUSES)
 _VALID_KINDS = set(analyze.KINDS)
+_ingest_lock = threading.Lock()
 
 
 def _now_iso() -> str:
@@ -51,27 +53,28 @@ def ingest_sessions(con, items: list[dict], *, auto_embed: bool = True,
     """Store one or more agent-submitted sessions, redact secrets, build moves, and optionally embed."""
     if not isinstance(items, list) or not items:
         raise ValueError("sessions must be a non-empty list")
-    session_ids = []
-    now = time.time()
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError("each session must be a JSON object")
-        sp, host, explicit_project = _build_session_parse(item, default_host=default_host, default_tool=default_tool)
-        payload_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
-        extract.store(con, sp, n_subagents=0, size=payload_bytes, mtime=now, host=host)
-        if explicit_project and not sp.cwds:
-            con.execute("UPDATE sessions SET project=? WHERE id=?", (redact(explicit_project), sp.id))
-        session_ids.append(sp.id)
-    con.commit()
+    with _ingest_lock:
+        session_ids = []
+        now = time.time()
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("each session must be a JSON object")
+            sp, host, explicit_project = _build_session_parse(item, default_host=default_host, default_tool=default_tool)
+            payload_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+            extract.store(con, sp, n_subagents=0, size=payload_bytes, mtime=now, host=host)
+            if explicit_project and not sp.cwds:
+                con.execute("UPDATE sessions SET project=? WHERE id=?", (redact(explicit_project), sp.id))
+            session_ids.append(sp.id)
+        con.commit()
 
-    moves_built = embed.build_moves(con)
-    moves_embedded = 0
-    embed_error = None
-    if auto_embed:
-        try:
-            moves_embedded = embed.embed_moves(con, log=lambda _m: None)
-        except Exception as exc:
-            embed_error = str(exc)
+        moves_built = embed.build_moves(con, session_ids=session_ids)
+        moves_embedded = 0
+        embed_error = None
+        if auto_embed:
+            try:
+                moves_embedded = embed.embed_moves(con, log=lambda _m: None)
+            except Exception as exc:
+                embed_error = str(exc)
     return {
         "ingested": len(session_ids),
         "session_ids": session_ids,
@@ -114,7 +117,7 @@ def pending_sessions(con, *, limit: int = 10, tool: str | None = None, session_i
     need_moves = [r["id"] for r in candidates[:limit]
                   if not con.execute("SELECT 1 FROM moves WHERE session_id=? LIMIT 1", (r["id"],)).fetchone()]
     if need_moves:
-        embed.build_moves(con)
+        embed.build_moves(con, session_ids=need_moves)
 
     sessions = []
     for s in candidates[:limit]:
@@ -183,7 +186,7 @@ def _store_one_analysis(con, item: dict, *, default_analyzer: str) -> dict:
         raise ValueError(f"session not found: {sid}")
     moves = con.execute("SELECT * FROM moves WHERE session_id=? ORDER BY first_idx", (sid,)).fetchall()
     if not moves:
-        embed.build_moves(con)
+        embed.build_moves(con, session_ids=[sid])
         moves = con.execute("SELECT * FROM moves WHERE session_id=? ORDER BY first_idx", (sid,)).fetchall()
     turns = con.execute("SELECT idx, ts FROM turns WHERE session_id=? ORDER BY idx", (sid,)).fetchall()
 
@@ -264,23 +267,24 @@ def ingest_analysis(con, payload: dict, *, auto_embed: bool = True, auto_link: b
     if not isinstance(items, list) or not items:
         raise ValueError("analyses must be a non-empty list")
 
-    results = [_store_one_analysis(con, item, default_analyzer=default_analyzer) for item in items]
-    con.commit()
+    with _ingest_lock:
+        results = [_store_one_analysis(con, item, default_analyzer=default_analyzer) for item in items]
+        con.commit()
 
-    threads_embedded = 0
-    embed_error = None
-    linked = False
-    if auto_embed:
-        try:
-            threads_embedded = link.embed_threads(con)
-        except Exception as exc:
-            embed_error = str(exc)
-    if auto_link and embed_error is None:
-        try:
-            link.build_lines(con, backend=link_backend, log=lambda _m: None)
-            linked = True
-        except Exception as exc:
-            embed_error = str(exc)
+        threads_embedded = 0
+        embed_error = None
+        linked = False
+        if auto_embed:
+            try:
+                threads_embedded = link.embed_threads(con)
+            except Exception as exc:
+                embed_error = str(exc)
+        if auto_link and embed_error is None:
+            try:
+                link.build_lines(con, backend=link_backend, log=lambda _m: None)
+                linked = True
+            except Exception as exc:
+                embed_error = str(exc)
     return {
         "processed": len(results),
         "results": results,
@@ -313,8 +317,10 @@ def ingest_links(con, payload: dict) -> dict:
             cleaned["status"] = "proposed"
         analyze._validate_output(cleaned, link.LINE_SCHEMA)
         overrides[h] = cleaned
-    link.build_lines(con, backend="agent", log=lambda _m: None, overrides=overrides)
-    return {"applied": len(overrides), "lines": con.execute("SELECT COUNT(*) FROM lines").fetchone()[0]}
+    with _ingest_lock:
+        link.build_lines(con, backend="agent", log=lambda _m: None, overrides=overrides)
+        count = con.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+    return {"applied": len(overrides), "lines": count}
 
 
 def ingest_bundle(con, payload: dict) -> dict:

@@ -1,6 +1,6 @@
 ---
 name: kifu-sync
-description: Collect coding-agent sessions (Gemini CLI, DSH, Claude Code, Codex, or current conversation), push them to Kifu for vectorization, distill ideas/loose-ends/decisions/promises using the Agent itself (no paid LLM API required), and publish consolidated ideas to the Kifu web dashboard.
+description: Collect all local coding-agent sessions (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cline, Hermes, OpenCode, or current conversation), push them to Kifu for vectorization, distill ideas/loose-ends/decisions/promises using the Agent itself (no paid LLM API required), and publish consolidated ideas to the Kifu web dashboard.
 ---
 
 # Kifu Agent Sync & Distillation Skill
@@ -30,18 +30,26 @@ python3 scripts/kifu_push.py status
 
 确认认证通过、外部向量化服务可用，并查看当前 `pending_sessions`（待提炼会话数）。
 
-### 2. 收集会话并提交向量化
+### 2. 收集本机全部 Agent 会话并提交向量化
 
-- **方式 A：自动扫描本机各类 Agent 历史日志（增量）**
+- **方式 A：自动扫描本机全部 8 款已支持的 Agent 历史日志（跨平台增量，支持 Linux / macOS / Windows）**
 
 ```bash
-# 扫描本机全部已支持的 Agent（gemini / dsh / claude / codex）
+# 一键增量扫描并推送本机全部 Agent（claude / codex / gemini / antigravity / dsh / cline / hermes / opencode）
 python3 scripts/kifu_push.py collect --tool all
 
-# 或仅采集指定 Agent（例如 Gemini CLI 或 DSH）
+# 先预览将采集哪些会话（不实际推送）
+python3 scripts/kifu_push.py collect --tool all --dry-run
+
+# 或仅采集指定 Agent（例如 Antigravity 反重力、Gemini CLI、DSH）
+python3 scripts/kifu_push.py collect --tool antigravity
 python3 scripts/kifu_push.py collect --tool gemini
 python3 scripts/kifu_push.py collect --tool dsh --path ~/.dsh/sessions
 ```
+
+说明：
+- `antigravity` 会自动扫描 `~/.gemini/antigravity-cli/brain` 与 `~/.gemini/antigravity/brain` 中的 `transcript.jsonl`。
+- Claude / Codex / Antigravity 的 UUID 会话会自动与服务端去重；非 UUID 短 ID 会自动带上设备主机名前缀防多设备撞 ID。
 
 - **方式 B：直接提交当前对话（适用于没有本地日志文件的 Agent，如网页/自定义 Agent）**
 
