@@ -10,10 +10,10 @@ const LABELS = {
   shipped: "已交付", started: "已开始", proposed: "已提出", parked: "暂缓", dropped: "已放弃", answered: "已回答",
   done: "已完成", dismissed: "已忽略", quiet: "已沉寂", open: "待继续",
   "go on": "继续确认", "answered later": "稍后回答", "switched topic": "切换话题", "session ended": "会话结束",
-  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析",
-  running: "运行中", failed: "失败", queued: "等待中",
+  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析", sync_link: "同步并汇总",
+  running: "运行中", failed: "失败", queued: "等待中", skipped: "已跳过",
   linked: "已汇总", pending_link: "待汇总", pending_analyze: "待提炼", pending_embed: "待向量化",
-  no_threads: "已提炼·无线索", refused: "已拒答",
+  no_threads: "已提炼·无线索", refused: "已拒答", archived: "已归档",
   "shipped or done": "已交付 / 完成", "dropped or dismissed": "已放弃 / 忽略",
   "parked or gone quiet": "暂缓 / 沉寂", "still open": "仍待继续",
 };
@@ -42,20 +42,17 @@ const fmtDateTime = ts => {
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 };
 
-// ---- Theme Toggle ----
-const THEMES = ["auto", "light", "dark"];
+// ---- Theme ----
+function currentTheme() {
+  return document.documentElement.getAttribute("data-theme") || "auto";
+}
 function applyTheme(t) {
-  if (t === "auto") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.setAttribute("data-theme", t);
-  try { localStorage.setItem("kifu-theme", t); } catch (e) {}
-  const btn = $("#btn-theme");
-  if (btn) btn.title = `主题：${t === "auto" ? "跟随系统" : t === "light" ? "浅色" : "深色"}（点击切换）`;
+  const val = (t === "light" || t === "dark") ? t : "auto";
+  if (val === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", val);
+  try { localStorage.setItem("kifu-theme", val); } catch (e) {}
 }
 applyTheme((() => { try { return localStorage.getItem("kifu-theme") || "auto"; } catch (e) { return "auto"; } })());
-$("#btn-theme")?.addEventListener("click", () => {
-  const cur = document.documentElement.getAttribute("data-theme") || "auto";
-  applyTheme(THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length]);
-});
 
 // ---- Toast ----
 function toast(msg, kind = "") {
@@ -84,14 +81,39 @@ $("#modal-close").addEventListener("click", () => closeModal(null));
 $("#modal-backdrop").addEventListener("click", e => { if (e.target === $("#modal-backdrop")) closeModal(null); });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
+    if (document.querySelector(".card-menu:not([hidden])")) { closeCardMenus(); return; }
     if (!$("#modal-backdrop").hidden) { closeModal(null); return; }
     if (drawerAnchor) { closeIdeaDrawer(); return; }
   }
   if (drawerAnchor && $("#modal-backdrop").hidden) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") return;
-    if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); }
+    if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); return; }
+    if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); return; }
+    if (!LIVE) return;
+    const l = DATA.lines.find(x => x.anchor === drawerAnchor);
+    if (!l) return;
+    const k = e.key.toLowerCase();
+    if (k === "d") {
+      e.preventDefault();
+      setLineMark(l.anchor, l.mark?.state === "done" ? "open" : "done");
+    } else if (k === "x") {
+      e.preventDefault();
+      setLineMark(l.anchor, l.mark?.state === "dismissed" ? "open" : "dismissed");
+    } else if (k === "p") {
+      e.preventDefault();
+      openAssignProjectModal({
+        kind: "line", id: l.anchor, title: l.title,
+        currentProject: l.project, autoProject: l.analyzed_project,
+      });
+    } else if (k === "r") {
+      e.preventDefault();
+      openRenameModal(l);
+    } else if (k === "m") {
+      e.preventDefault();
+      openMergeModal(l);
+    }
   }
 });
 
@@ -174,16 +196,12 @@ if (LIVE) {
       btn.disabled = false; btn.textContent = "验证并进入控制台";
     }
   });
-
-  $("#btn-logout").addEventListener("click", async () => {
-    try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
-    showAuthGate();
-  });
 }
 
 // ---- Main App State & Rendering ----
 let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), ARCHIVED_PROJECTS = new Set(), PROJECTS_LIST = [], H = {};
 let view = "aji";
+let sessionStage = "";
 let density = (() => { try { return localStorage.getItem("kifu-density") || "compact"; } catch (e) { return "compact"; } })();
 let drawerAnchor = null;
 let currentIdeaOrder = [];
@@ -230,34 +248,63 @@ function syncIndexes() {
   }
 }
 
+function pipelineSummaryText(pipe) {
+  if (!pipe || !pipe.sessions_total) return {text: "", warn: false, tip: "", targetStage: ""};
+  const pendingAnalyze = pipe.sessions_pending_analyze || 0;
+  const pendingLink = pipe.sessions_pending_link || 0;
+  const tip = [
+    `已同步 ${pipe.sessions_total}`,
+    `已向量化 ${pipe.sessions_embedded}/${pipe.sessions_total}`,
+    `已提炼 ${pipe.sessions_analyzed}/${pipe.sessions_total}`,
+    `已汇总 ${pipe.sessions_linked}`,
+    pendingAnalyze ? `待提炼 ${pendingAnalyze}（可点击「分析」或 Agent Skill 自主提炼）` : "",
+    pendingLink ? `待汇总 ${pendingLink}（可点击「汇总」）` : "",
+    pipe.latest_sync ? `最近同步 ${fmtDateTime(pipe.latest_sync)}` : "",
+  ].filter(Boolean).join(" · ");
+
+  if (pendingAnalyze > 0 && pendingLink > 0) {
+    return {text: `待提炼 ${pendingAnalyze} · 待汇总 ${pendingLink}`, warn: true, tip, targetStage: "pending_analyze"};
+  }
+  if (pendingAnalyze > 0) {
+    return {text: `待提炼 ${pendingAnalyze} / ${pipe.sessions_total}`, warn: true, tip, targetStage: "pending_analyze"};
+  }
+  if (pendingLink > 0) {
+    return {text: `待汇总 ${pendingLink} 条`, warn: true, tip, targetStage: "pending_link"};
+  }
+  return {text: `会话已处理 ${pipe.sessions_total}`, warn: false, tip, targetStage: ""};
+}
+
+function renderPipelinePill() {
+  const pill = $("#pipeline-pill");
+  if (!pill) return;
+  const info = pipelineSummaryText(st.pipeline);
+  if (!info.text) { pill.hidden = true; return; }
+  pill.textContent = info.text;
+  pill.className = `status-pill is-clickable desktop-only${info.warn ? " warn" : ""}`;
+  pill.title = `${info.tip}（点击跳转到会话记录）`;
+  pill.dataset.jumpStage = info.targetStage;
+  pill.hidden = false;
+}
+
 function renderStats() {
+  renderPipelinePill();
   const open = DATA.lines.filter(l => l.score > 0 && !l.mark && !l.archived);
   const marked = DATA.lines.filter(l => l.mark).length;
   const loose = open.reduce((a, l) => a + l.loose.length, 0);
-  const pipe = st.pipeline || null;
-  const sessTip = pipe
-    ? `已同步 ${pipe.sessions_total} · 已向量化 ${pipe.sessions_embedded} · 已提炼 ${pipe.sessions_analyzed} · 已汇总 ${pipe.sessions_linked}${pipe.latest_sync ? ` · 最近同步 ${fmtDateTime(pipe.latest_sync)}` : ""}`
-    : "";
-
   const parts = [
     `<span class="kpi-pill is-highlight"><b>${open.length}</b>待继续</span>`,
     `<span class="kpi-pill"><b>${loose}</b>未完成</span>`,
     `<span class="kpi-pill"><b>${st.lines || 0}</b>想法</span>`,
-    `<span class="kpi-pill" title="${esc(sessTip)}"><b>${st.sessions || 0}</b>会话</span>`,
+    `<span class="kpi-pill"><b>${st.sessions || 0}</b>会话</span>`,
     `<span class="kpi-pill"><b>${st.turns || 0}</b>提问</span>`,
   ];
-  if (pipe && pipe.sessions_pending_analyze > 0) {
-    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_analyze" title="点击查看待提炼的会话（可用「分析」或 Agent Skill 自主提炼）"><b>${pipe.sessions_pending_analyze}</b>待提炼</button>`);
-  } else if (pipe && pipe.sessions_pending_link > 0) {
-    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_link" title="点击查看待汇总的会话（可点击顶部「汇总」）"><b>${pipe.sessions_pending_link}</b>待汇总</button>`);
-  }
   if (marked) parts.push(`<span class="kpi-pill"><b>${marked}</b>已标记</span>`);
   $("#stats").innerHTML = parts.join("");
 }
 
 function updateFilterBadge() {
   const active = Boolean(
-    $("#area").value || $("#tool").value || (view === "sessions" && $("#stage")?.value) ||
+    $("#area").value || $("#tool").value || (view === "sessions" && sessionStage) ||
     $("#minor").checked || $("#marked").checked || $("#show-archived")?.checked || $("#sort").value !== "score"
   );
   const dot = $("#filter-badge");
@@ -359,17 +406,57 @@ function ideaDetailHtml(l, openTrail = true) {
   `;
 }
 
-function markButtonsHtml(l) {
+function markButtonsHtml(l, withKbd = false) {
   if (!LIVE) return "";
+  const k = key => (withKbd ? `<kbd>${key}</kbd>` : "");
   return l.mark
-    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}">撤销</button>`
-    : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}">完成</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}">忽略</button>`;
+    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}" title="撤销标记 (${l.mark.state === "done" ? "D" : "X"})">撤销${k(l.mark.state === "done" ? "D" : "X")}</button>`
+    : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}" title="标记为已完成 (D)">完成${k("D")}</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}" title="忽略此想法 (X)">忽略${k("X")}</button>`;
+}
+
+function cardMoreMenuHtml(l) {
+  if (!LIVE) return "";
+  return `<div class="card-menu-wrap">
+    <button type="button" class="btn btn-ghost btn-xs card-menu-btn" data-card-menu-toggle aria-expanded="false" aria-label="更多操作" title="调整项目、重命名、合并">⋯</button>
+    <div class="card-menu" hidden>
+      <button type="button" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
+      <button type="button" data-rename="${esc(l.anchor)}">重命名</button>
+      <button type="button" data-merge="${esc(l.anchor)}">合并…</button>
+    </div>
+  </div>`;
+}
+
+function closeCardMenus(exceptWrap = null) {
+  document.querySelectorAll(".card-menu-wrap").forEach(wrap => {
+    if (wrap === exceptWrap) return;
+    const menu = wrap.querySelector(".card-menu");
+    const btn = wrap.querySelector("[data-card-menu-toggle]");
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+    wrap.closest(".card")?.classList.remove("is-menu-open");
+  });
+}
+
+async function setLineMark(anchor, state) {
+  try {
+    const updated = await send("PUT", `api/lines/${encodeURIComponent(anchor)}/mark`, {state});
+    const l = DATA.lines.find(x => x.anchor === updated.anchor);
+    if (l) l.mark = updated.mark;
+    render();
+    if (drawerAnchor === updated.anchor && l) openIdeaDrawer(l.anchor);
+    toast(state === "open" ? "已撤销标记" : `已标记为${label(state)}`, "ok");
+    return true;
+  } catch (ex) {
+    toast("保存失败：" + ex.message, "error");
+    return false;
+  }
 }
 
 function card(l, forceFull = false) {
   const isFull = forceFull || density === "full";
   const quiet = st.now ? days(l.last, st.now) : 0;
-  const markUI = markButtonsHtml(l);
+  const markUI = markButtonsHtml(l, false);
+  const moreUI = cardMoreMenuHtml(l);
   const toolsHtml = (l.tools || []).map(toolChip).join("");
   const isSelected = drawerAnchor === l.anchor;
 
@@ -389,7 +476,7 @@ function card(l, forceFull = false) {
     return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-open-drawer="${esc(l.anchor)}" data-status="${esc(l.status)}">
       <div class="card-head">
         <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span class="clamp-2">${esc(l.title)}</span></h3>
-        <div class="card-actions">${markUI}<button type="button" class="btn btn-ghost btn-xs" data-open-drawer="${esc(l.anchor)}">详情</button></div>
+        <div class="card-actions">${markUI}${moreUI}</div>
       </div>
       <div class="card-body">
         <div class="meta">
@@ -415,20 +502,13 @@ function card(l, forceFull = false) {
 
   // 单栏完整模式
   const cls = ["card", l.mark ? "is-marked" : ""].filter(Boolean).join(" ");
-  const editBar = LIVE ? `<div class="card-edit-bar">
-    <button class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
-    <button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
-    <button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">与其他想法合并…</button>
-  </div>` : "";
-
   return `<article class="${cls}" data-line="${l.id}" data-anchor="${esc(l.anchor)}" data-status="${esc(l.status)}">
     <div class="card-head">
       <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span></h3>
-      <div class="card-actions">${markUI}</div>
+      <div class="card-actions">${markUI}${moreUI}</div>
     </div>
     <div class="card-body">
       ${ideaDetailHtml(l, forceFull)}
-      ${editBar}
     </div>
   </article>`;
 }
@@ -447,6 +527,7 @@ function openIdeaDrawer(anchor, orderedAnchors = null) {
   if (!l) { closeIdeaDrawer(); return; }
   if (orderedAnchors) currentIdeaOrder = orderedAnchors;
   drawerAnchor = l.anchor;
+  closeCardMenus();
 
   $("#drawer-stone").className = `stone s-${l.status}`;
   $("#drawer-stone").title = LABELS[l.status] || l.status;
@@ -454,10 +535,10 @@ function openIdeaDrawer(anchor, orderedAnchors = null) {
 
   const actionsEl = $("#drawer-actions");
   if (LIVE) {
-    actionsEl.innerHTML = `${markButtonsHtml(l)}
-      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}">调整项目</button>
-      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
-      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
+    actionsEl.innerHTML = `${markButtonsHtml(l, true)}
+      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}" title="调整项目归属 (P)">调整项目<kbd>P</kbd></button>
+      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}" title="重命名想法 (R)">重命名<kbd>R</kbd></button>
+      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}" title="与其他想法合并 (M)">合并…<kbd>M</kbd></button>`;
     actionsEl.hidden = false;
   } else {
     actionsEl.hidden = true;
@@ -499,7 +580,7 @@ function renderAji() {
       <div>暂无匹配的待继续想法。</div>
       ${LIVE ? `<div class="empty-actions">
         <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步</button>
-        <button class="btn btn-accent-soft" onclick="document.getElementById('btn-agent-hub')?.click()">通过 Agent Skill 接入与提炼</button>
+        <button class="btn btn-accent-soft" data-open-settings="agent">通过 Agent Skill 接入与提炼</button>
       </div>` : ""}
     </div>`;
     return;
@@ -508,58 +589,66 @@ function renderAji() {
   syncDrawerSelection();
 }
 
-// Accurate visual width for CJK (~12.5px) vs ASCII (~6.8px) so timeline labels never overlap.
+// Accurate visual width for CJK (~12.6px) vs ASCII (~6.8px) so timeline labels never overlap or overflow.
 function visualWidth(str) {
   let w = 0;
-  for (const ch of str) w += ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+  for (const ch of str) w += ch.codePointAt(0) > 0x2e7f ? 13.0 : 7.0;
   return w;
 }
-function clipLabel(str, maxPx = 220) {
+function clipLabel(str, maxPx = 210) {
   let out = "", w = 0;
   for (const ch of str) {
-    const cw = ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+    const cw = ch.codePointAt(0) > 0x2e7f ? 13.0 : 7.0;
     if (w + cw > maxPx) return out + "…";
     out += ch; w += cw;
   }
   return out;
 }
 
-function renderTimeline() {
+let tlZoom = 1;
+let tlLastTrackW = 0;
+let tlSuppressClick = false;
+
+function renderTimeline(zoomAnchor = null) {
   const shown = DATA.lines.filter(visible);
-  if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; return; }
+  const scrollEl = $("#tl-scroll");
+  if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; $("#tl").style.width = ""; return; }
   if (!shown.length) { $("#tl").innerHTML = '<div class="empty">暂无匹配的记录。</div>'; $("#tl").style.width = ""; return; }
 
-  // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas (no empty dead space on left!).
+  let anchorOffsetX = null;
+  let anchorTrackRatio = null;
+  if (zoomAnchor && scrollEl && tlLastTrackW > 0) {
+    if (typeof zoomAnchor === "object" && zoomAnchor.clientX != null) {
+      const rect = scrollEl.getBoundingClientRect();
+      anchorOffsetX = Math.max(138, Math.min(rect.width, zoomAnchor.clientX - rect.left));
+    } else {
+      anchorOffsetX = 138 + Math.max(0, scrollEl.clientWidth - 138) / 2;
+    }
+    const prevTrackX = scrollEl.scrollLeft + anchorOffsetX - 138;
+    anchorTrackRatio = Math.max(0, Math.min(1, prevTrackX / tlLastTrackW));
+  }
+
+  // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas.
   const minTs = Math.min(...shown.map(l => new Date(l.first).getTime()));
   const maxTs = Math.max(...shown.map(l => new Date(l.last).getTime()));
   const spanDays = Math.max(1, (maxTs - minTs) / 864e5);
-  const padDays = Math.min(2, Math.max(0.5, spanDays * 0.05));
+  const padDays = Math.min(2, Math.max(0.5, spanDays * 0.03));
   const t0 = minTs - padDays * 864e5;
   const t1 = maxTs + padDays * 864e5;
   const totalDays = Math.max(1, (t1 - t0) / 864e5);
 
-  const scrollEl = document.querySelector(".tl-scroll");
-  const availW = Math.max(520, (scrollEl?.clientWidth || 1100) - 142);
-  // Auto-scale pxPerDay: fit neatly inside viewport when short; expand comfortably when spanning months.
-  const pxPerDay = Math.max(14, Math.min(80, (availW - 240) / totalDays));
-  const trackW = Math.max(availW, Math.ceil(totalDays * pxPerDay) + 260);
-  const x = ts => 14 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay;
-
-  // Dynamic tick interval so axis dates stay crisp and never collide.
-  const tickDays = totalDays <= 14 ? 1 : totalDays <= 35 ? 3 : totalDays <= 120 ? 7 : 14;
-  let ticks = "";
-  const d = new Date(t0);
-  d.setHours(0, 0, 0, 0);
-  for (; d.getTime() <= t1; d.setDate(d.getDate() + tickDays)) {
-    const px = x(d);
-    if (px >= 4 && px <= trackW - 44) ticks += `<div class="tl-tick" style="left:${px}px">${fmt(d)}</div>`;
-  }
-  let html = `<div class="tl-axis-row"><div class="tl-axis-corner">项目 / 泳道</div><div class="tl-axis" style="width:${trackW}px">${ticks}</div></div>`;
+  const availW = Math.max(480, (scrollEl?.clientWidth || 1100) - 140);
+  // Default (tlZoom === 1) auto-fits the full span into availW (leaving right room for labels) so bars never overflow!
+  const fitPxPerDay = Math.max(1.5, Math.min(80, (availW - 245) / totalDays));
+  const pxPerDay = Math.min(80, fitPxPerDay * tlZoom);
+  const x = ts => Math.max(12, 14 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay);
 
   const byArea = {};
   for (const l of shown) (byArea[projectOf(l)] ||= []).push(l);
   const order = Object.keys(byArea).sort((a, b) => byArea[b].length - byArea[a].length);
   const tlOrder = [];
+  const laneData = [];
+  let maxContentRight = Math.ceil(totalDays * pxPerDay) + 32;
 
   for (const area of order) {
     const rows = [];
@@ -568,8 +657,9 @@ function renderTimeline() {
     for (const l of items) {
       tlOrder.push(l.anchor);
       const x0 = x(l.first), x1 = Math.max(x0 + 10, x(l.last));
-      const lbl = clipLabel(l.title, 220);
+      const lbl = clipLabel(l.title, 210);
       const labelEnd = x1 + 14 + visualWidth(lbl) + 18;
+      if (labelEnd > maxContentRight) maxContentRight = labelEnd;
       let r = rows.findIndex(end => end < x0 - 10);
       if (r < 0) { r = rows.length; rows.push(0); }
       rows[r] = labelEnd;
@@ -579,13 +669,47 @@ function renderTimeline() {
       bars += `<div class="bar" data-line="${l.id}" data-anchor="${esc(l.anchor)}" style="left:${x0}px;width:${x1 - x0}px;top:${7 + r * 22}px" title="${esc(l.title)} (${fmt(l.first)} → ${fmt(l.last)})">
         <span class="rail" style="background:${color}"></span>${dots}<span class="lbl" data-line="${l.id}" data-anchor="${esc(l.anchor)}">${esc(lbl)}</span></div>`;
     }
-    const laneH = Math.max(32, 14 + rows.length * 22);
-    html += `<div class="lane"><div class="lane-name" title="${esc(area)}"><span>${esc(area)}</span><span class="lane-cnt">${items.length}</span></div><div class="lane-track" style="width:${trackW}px;height:${laneH}px">${bars}</div></div>`;
+    laneData.push({area, count: items.length, laneH: Math.max(32, 14 + rows.length * 22), bars});
   }
+
+  // Exact track width guarantees zero horizontal overflow outside the table border!
+  const trackW = Math.max(availW, Math.ceil(maxContentRight) + 24);
+  tlLastTrackW = trackW;
+  const niceSteps = [1, 2, 3, 7, 14, 30, 60];
+  const minDaysPerTick = 68 / Math.max(pxPerDay, 0.5);
+  const tickDays = niceSteps.find(s => s >= minDaysPerTick) || 60;
+  let ticks = "";
+  const d = new Date(t0);
+  d.setHours(0, 0, 0, 0);
+  for (; d.getTime() <= t1; d.setDate(d.getDate() + tickDays)) {
+    const px = x(d);
+    if (px >= 8 && px <= trackW - 52) ticks += `<div class="tl-tick" style="left:${px}px">${fmt(d)}</div>`;
+  }
+
+  let html = `<div class="tl-axis-row"><div class="tl-axis-corner">项目 / 泳道</div><div class="tl-axis" style="width:${trackW}px">${ticks}</div></div>`;
+  for (const lane of laneData) {
+    html += `<div class="lane"><div class="lane-name" title="${esc(lane.area)}"><span>${esc(lane.area)}</span><span class="lane-cnt">${lane.count}</span></div><div class="lane-track" style="width:${trackW}px;height:${lane.laneH}px">${lane.bars}</div></div>`;
+  }
+
   currentIdeaOrder = tlOrder;
   $("#tl").innerHTML = html;
   $("#tl").style.width = (trackW + 138) + "px";
-  if (scrollEl && trackW > availW) scrollEl.scrollLeft = scrollEl.scrollWidth;
+
+  const pannable = trackW > availW + 4;
+  if (scrollEl) {
+    scrollEl.classList.toggle("is-pannable", pannable);
+    if (!pannable) {
+      scrollEl.scrollLeft = 0;
+    } else if (anchorTrackRatio != null && anchorOffsetX != null) {
+      scrollEl.scrollLeft = Math.max(0, Math.round(anchorTrackRatio * trackW + 138 - anchorOffsetX));
+    }
+  }
+  const fitBtn = $("#tl-zoom-fit"), outBtn = $("#tl-zoom-out"), inBtn = $("#tl-zoom-in");
+  if (fitBtn) fitBtn.classList.toggle("is-active", tlZoom === 1);
+  if (outBtn) outBtn.disabled = tlZoom <= 1;
+  if (inBtn) inBtn.disabled = pxPerDay >= 80;
+  if ($("#tl-pan-left")) $("#tl-pan-left").disabled = !pannable;
+  if ($("#tl-pan-right")) $("#tl-pan-right").disabled = !pannable;
   syncDrawerSelection();
 }
 
@@ -603,7 +727,7 @@ function pipeBadge(p) {
 
 function renderSessions() {
   const q = $("#q").value.trim().toLowerCase(), area = $("#area").value, tool = $("#tool").value;
-  const stage = $("#stage")?.value || "";
+  const stage = sessionStage;
   const showArchived = Boolean($("#show-archived")?.checked);
   const ideasBySession = {};
   for (const l of DATA.lines) {
@@ -611,52 +735,90 @@ function renderSessions() {
     for (const t of l.threads) (ideasBySession[t.session] ||= []).push([l, t]);
   }
 
-  // Pipeline summary bar at top of sessions view
-  const pipe = st.pipeline || null;
-  let barHtml = "";
-  if (pipe) {
-    const btnCls = (target, warn = false) =>
-      `pipe-stat is-btn${stage === target ? " is-active" : (warn ? " is-warn" : "")}`;
-    barHtml = `<div class="pipeline-bar">
-      <div class="pipeline-metrics">
-        <button type="button" class="${btnCls("")}" data-set-stage="">已同步 <b>${pipe.sessions_total}</b></button>
-        <span class="pipe-stat" title="已全部完成外部向量化的会话数">已向量化 <b>${pipe.sessions_embedded}/${pipe.sessions_total}</b></span>
-        <span class="pipe-stat" title="已由服务端大模型或 Agent Skill 完成提炼的会话数">已提炼 <b>${pipe.sessions_analyzed}/${pipe.sessions_total}</b></span>
-        <button type="button" class="${btnCls("linked")}" data-set-stage="linked">已汇总 <b>${pipe.sessions_linked}</b></button>
-        ${pipe.sessions_pending_analyze ? `<button type="button" class="${btnCls("pending_analyze", true)}" data-set-stage="pending_analyze" title="点击筛选尚未提炼的会话">待提炼 <b>${pipe.sessions_pending_analyze}</b></button>` : ""}
-        ${pipe.sessions_pending_link ? `<button type="button" class="${btnCls("pending_link", true)}" data-set-stage="pending_link" title="已提炼但尚未聚类汇总的会话（可点击顶部「汇总」）">待汇总 <b>${pipe.sessions_pending_link}</b></button>` : ""}
-      </div>
-      <div class="pipeline-sync-time">${pipe.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
-    </div>`;
-  }
-
-  const byDay = new Map();
+  // First pass: filter by area/tool/archived-project/search so every stage filter pill shows exact counts.
+  const baseMatched = [];
+  const stageCounts = {linked: 0, pending_link: 0, pending_analyze: 0, pending_embed: 0, no_threads: 0, refused: 0, archived: 0};
   for (const s of [...DATA.sessions].reverse()) {
     if (!area && !showArchived && ARCHIVED_PROJECTS.has(s.area)) continue;
     if (area && s.area !== area) continue;
     if (tool && s.tool !== tool) continue;
-    if (stage && (s.pipeline?.stage || "") !== stage) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();
     if (q && !q.split(/\s+/).every(w => hay.includes(w))) continue;
+    const stg = s.pipeline?.stage || "pending_analyze";
+    if (stg in stageCounts) stageCounts[stg] += 1;
+    baseMatched.push([s, ideas, stg]);
+  }
+
+  const activeTotal = showArchived ? baseMatched.length : (baseMatched.length - stageCounts.archived);
+
+  // Uniform clickable stage filter bar (every single chip filters consistently!)
+  const pipe = st.pipeline || null;
+  const stageDefs = [
+    ["", "全部", activeTotal, false, true],
+    ["linked", "已汇总", stageCounts.linked, false, true],
+    ["pending_link", "待汇总", stageCounts.pending_link, true, false],
+    ["pending_analyze", "待提炼", stageCounts.pending_analyze, true, false],
+    ["pending_embed", "待向量化", stageCounts.pending_embed, true, false],
+    ["no_threads", "无线索", stageCounts.no_threads, false, false],
+    ["refused", "已拒答", stageCounts.refused, true, false],
+    ["archived", "已归档", stageCounts.archived, false, false],
+  ];
+  const filterBtns = stageDefs
+    .filter(([key, , cnt, , always]) => always || cnt > 0 || stage === key)
+    .map(([key, name, cnt, warn]) => {
+      const cls = `pipe-stat is-btn${stage === key ? " is-active" : (warn && cnt > 0 ? " is-warn" : "")}`;
+      return `<button type="button" class="${cls}" data-set-stage="${esc(key)}">${esc(name)} <b>${cnt}</b></button>`;
+    }).join("");
+  const barHtml = `<div class="pipeline-bar">
+    <div class="pipeline-metrics" role="group" aria-label="按会话处理状态筛选">${filterBtns}</div>
+    <div class="pipeline-sync-time">${pipe?.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
+  </div>`;
+
+  const visibleNoThreadIds = baseMatched.filter(([, , stg]) => stg === "no_threads").map(([s]) => s.id);
+  const actionBannerHtml = (LIVE && stage === "no_threads" && visibleNoThreadIds.length > 0)
+    ? `<div class="session-action-banner">
+        <span>当前有 <b>${visibleNoThreadIds.length}</b> 条已分析但未提取出想法线索的会话（常见于一次性问答或杂项操作）。可逐条「归档」移出待办、点击「重新提炼」，或一键批量清理：</span>
+        <button type="button" class="btn btn-ghost btn-xs" data-archive-no-threads="${esc(visibleNoThreadIds.join(","))}">一键归档当前 ${visibleNoThreadIds.length} 条无线索会话</button>
+      </div>`
+    : "";
+
+  const byDay = new Map();
+  for (const [s, ideas, stg] of baseMatched) {
+    if (stage) {
+      if (stg !== stage) continue;
+    } else if (!showArchived && stg === "archived") {
+      continue;
+    }
     const day = fmtDay(s.started);
     if (!byDay.has(day)) byDay.set(day, []);
-    byDay.get(day).push([s, ideas]);
+    byDay.get(day).push([s, ideas, stg]);
   }
-  let html = barHtml;
+  let html = barHtml + actionBannerHtml;
   let count = 0;
   for (const [day, items] of byDay) {
     count += items.length;
     html += `<div class="day-group"><div class="day">${day}${APP_TZ ? ` · ${esc(APP_TZ)}` : ""}</div>`;
-    for (const [s, ideas] of items) {
+    for (const [s, ideas, stg] of items) {
       const projTip = s.auto_project ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}` : (s.cwd || s.project);
-      html += `<div class="srow">
+      let sessStateBtns = "";
+      if (LIVE) {
+        if (stg === "no_threads" || stg === "refused") {
+          sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="archived" title="标记为已归档，不再挂在无线索列表">归档</button>`
+            + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="重置提炼缓存以便重新分析">重新提炼</button>`;
+        } else if (stg === "archived") {
+          sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="open" title="恢复此会话的正常状态">恢复</button>`
+            + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="恢复并重置为待提炼">重新提炼</button>`;
+        }
+      }
+      html += `<div class="srow${stg === "archived" ? " is-archived" : ""}">
         <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
         <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}${ARCHIVED_PROJECTS.has(s.area) ? " · 归档" : ""}</span></span>
         <span class="ttl">
           <span>${esc(s.title || "（未命名）")}</span>
           ${pipeBadge(s.pipeline)}
           <span class="chip">${s.turns} 条提问</span>
+          ${sessStateBtns}
           ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>` : ""}
           ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-inspect-session="${esc(s.id)}">查看轮次</button>` : ""}
           ${cmdChip(resumeCmd(s.id))}
@@ -666,7 +828,7 @@ function renderSessions() {
     }
     html += `</div>`;
   }
-  $("#view-sessions").innerHTML = count ? html : `${barHtml}<div class="empty">暂无匹配的会话。</div>`;
+  $("#view-sessions").innerHTML = count ? html : `${barHtml}${actionBannerHtml}<div class="empty">暂无匹配的会话。</div>`;
 }
 
 // ---- Habits Charts ----
@@ -889,41 +1051,305 @@ function showTip(html, x, y) {
 }
 const hideTip = () => { $("#tip").hidden = true; };
 
-// ---- Mobile Action Sheet (Magpie Style) ----
-function openMobileMenu() {
+// ---- Unified Settings Center (General / Schedule / Projects / Agent Hub) ----
+let settingsTab = "general";
+
+function settingsTabsHtml(active) {
+  const tabs = LIVE
+    ? [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]]
+    : [["general", "外观主题"]];
+  return `<div class="settings-tabs" role="tablist">${tabs.map(([id, name]) =>
+    `<button type="button" role="tab" data-stab="${id}" aria-selected="${active === id}">${name}</button>`
+  ).join("")}</div>`;
+}
+
+function renderSettingsGeneral(container) {
+  const theme = currentTheme();
+  const embedOk = Boolean(HEALTH_INFO?.embed_configured);
   const analysisReady = HEALTH_INFO?.analysis_configured !== false;
-  const embedLabel = HEALTH_INFO?.embed_configured ? `向量服务：${HEALTH_INFO.embed_model}` : "向量服务未配置";
-  openModal({
-    title: "控制台操作",
-    bodyHtml: `
-      <div style="margin-bottom:12px;font-size:12.5px;color:var(--muted)">${esc(embedLabel)}</div>
-      <div class="sheet-actions">
-        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-pull">同步 — 拉取并扫描会话（不调模型）</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-link">汇总 — 重新向量聚类（免大模型 API）</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-primary" id="ms-run" ${analysisReady ? "" : "disabled"}>分析 — 全量增量分析与 Git 核实</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-projects">项目管理 — 新建、归档与项目归属</button>` : ""}
-        ${LIVE ? `<button type="button" class="btn btn-accent-soft" id="ms-hub">Agent 接入与 Skill 配置中心</button>` : ""}
-        ${LIVE && AUTH_REQUIRED ? `<button type="button" class="btn btn-danger" id="ms-logout">退出登录</button>` : ""}
+  const pipeInfo = pipelineSummaryText(st.pipeline);
+
+  container.innerHTML = `
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <h3>主题外观</h3>
+        <div class="theme-segment" role="group" aria-label="选择主题颜色">
+          <button type="button" data-set-theme="auto" aria-pressed="${theme === "auto"}">跟随系统</button>
+          <button type="button" data-set-theme="light" aria-pressed="${theme === "light"}">浅色</button>
+          <button type="button" data-set-theme="dark" aria-pressed="${theme === "dark"}">深色</button>
+        </div>
       </div>
-    `,
-    onOpen: () => {
-      $("#ms-pull")?.addEventListener("click", () => { closeModal(); startJobKind("pull"); });
-      $("#ms-link")?.addEventListener("click", () => { closeModal(); startJobKind("link"); });
-      $("#ms-run")?.addEventListener("click", () => { closeModal(); startJobKind("run"); });
-      $("#ms-projects")?.addEventListener("click", () => { closeModal(); openProjectsModal(); });
-      $("#ms-hub")?.addEventListener("click", () => { closeModal(); openAgentHub(); });
-      $("#ms-logout")?.addEventListener("click", async () => {
-        closeModal();
-        try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
-        showAuthGate();
-      });
-    },
+      <div class="settings-desc">偏好保存在当前浏览器本地，立即生效。</div>
+    </div>
+
+    ${LIVE ? `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>外部向量化服务状态</h3>
+          <span class="status-pill${embedOk ? "" : " warn"}">${embedOk ? "已配置" : "未配置"}</span>
+        </div>
+        <div style="font-size:13px;font-weight:600;margin-bottom:3px">${esc(HEALTH_INFO?.embed_model || "未配置向量模型")}</div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "请在 .env 或 config.toml 的 [embeddings] 段配置外部向量服务")}</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-test-embed">测试向量连通性</button>
+          <span id="embed-test-res" style="font-size:12px;color:var(--muted)"></span>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>会话处理进度与快捷任务</h3>
+          ${pipeInfo.text ? `<span class="status-pill${pipeInfo.warn ? " warn" : ""}">${esc(pipeInfo.text)}</span>` : ""}
+        </div>
+        ${pipeInfo.tip ? `<div class="settings-desc">${esc(pipeInfo.tip)}</div>` : ""}
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          <button type="button" class="btn btn-ghost btn-sm" id="st-pull">同步</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="st-link">汇总</button>
+          <button type="button" class="btn btn-primary btn-sm" id="st-run" ${analysisReady ? "" : "disabled"}>分析</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="st-goto-sessions">前往会话记录</button>
+        </div>
+      </div>
+    ` : ""}
+
+    ${LIVE && AUTH_REQUIRED ? `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>访问密钥会话</h3>
+          <button type="button" class="btn btn-danger btn-sm" id="st-logout">退出登录</button>
+        </div>
+        <div class="settings-desc">当前浏览器已通过 <code>KIFU_AUTH_KEY</code> 验证，退出后需重新输入密钥。</div>
+      </div>
+    ` : ""}
+  `;
+
+  container.querySelectorAll("[data-set-theme]").forEach(btn => btn.onclick = () => {
+    applyTheme(btn.dataset.setTheme);
+    renderSettingsGeneral(container);
+  });
+  $("#btn-test-embed")?.addEventListener("click", async () => {
+    const btn = $("#btn-test-embed"), out = $("#embed-test-res");
+    btn.disabled = true; out.textContent = "测试中…";
+    try {
+      const res = await send("POST", "api/embeddings/test", {});
+      out.style.color = "var(--ok)";
+      out.textContent = `正常 · ${res.dimensions} 维 · ${res.latency_ms}ms`;
+    } catch (ex) {
+      out.style.color = "var(--danger)";
+      out.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#st-pull")?.addEventListener("click", () => { closeModal(); startJobKind("pull"); });
+  $("#st-link")?.addEventListener("click", () => { closeModal(); startJobKind("link"); });
+  $("#st-run")?.addEventListener("click", () => { closeModal(); startJobKind("run"); });
+  $("#st-goto-sessions")?.addEventListener("click", () => {
+    sessionStage = pipeInfo.targetStage || "";
+    closeModal();
+    show("sessions");
+  });
+  $("#st-logout")?.addEventListener("click", async () => {
+    closeModal();
+    try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
+    showAuthGate();
   });
 }
 
-// ---- Agent Hub Modal (with Windows / macOS-Linux Tabs) ----
-async function openAgentHub() {
-  openModal({title: "Agent 接入与 Skill 自主提炼中心", bodyHtml: '<div class="empty">正在加载接入状态…</div>'});
+async function renderSettingsSchedule(container) {
+  container.innerHTML = '<div class="empty">正在读取定时整理配置…</div>';
+  try {
+    const sc = await apiFetch("api/schedule");
+    const presetIntervals = [30, 60, 180, 360, 720, 1440];
+    const isCustomInterval = !presetIntervals.includes(Number(sc.interval_minutes));
+    container.innerHTML = `
+      <form id="sched-form" class="settings-card">
+        <div class="settings-card-head">
+          <h3>自动定时同步与整理</h3>
+          <label class="toggle-chip" style="font-weight:600;color:var(--ink)">
+            <input type="checkbox" id="sched-enabled" ${sc.enabled ? "checked" : ""}>
+            <span>启用定时任务</span>
+          </label>
+        </div>
+        <div class="settings-desc">服务在后台按计划自动拉取归档、扫描新会话并整理汇总；若此时已有手动任务在运行会自动让行。</div>
+
+        <div class="sched-grid">
+          <div class="sched-field">
+            <label for="sched-kind">整理模式</label>
+            <select id="sched-kind">
+              <option value="pull" ${sc.kind === "pull" ? "selected" : ""}>仅同步（拉取并扫描，不调模型）</option>
+              <option value="sync_link" ${sc.kind === "sync_link" ? "selected" : ""}>同步并汇总（同步 + 向量化 + 聚类，免分析 API）</option>
+              <option value="run" ${sc.kind === "run" ? "selected" : ""} ${sc.analysis_configured ? "" : "disabled"}>全量分析整理（同步 + 大模型分析 + 汇总 + Git 核实）</option>
+            </select>
+          </div>
+
+          <div class="sched-field">
+            <label for="sched-mode">触发方式</label>
+            <select id="sched-mode">
+              <option value="interval" ${sc.mode === "interval" ? "selected" : ""}>按固定间隔循环</option>
+              <option value="daily" ${sc.mode === "daily" ? "selected" : ""}>每天定时执行（${esc(sc.timezone || APP_TZ || "UTC")}）</option>
+            </select>
+          </div>
+
+          <div class="sched-field" id="sched-interval-wrap" ${sc.mode === "daily" ? "hidden" : ""}>
+            <label for="sched-interval">执行间隔</label>
+            <select id="sched-interval">
+              <option value="30" ${sc.interval_minutes == 30 ? "selected" : ""}>每 30 分钟</option>
+              <option value="60" ${sc.interval_minutes == 60 ? "selected" : ""}>每 1 小时</option>
+              <option value="180" ${sc.interval_minutes == 180 ? "selected" : ""}>每 3 小时（推荐）</option>
+              <option value="360" ${sc.interval_minutes == 360 ? "selected" : ""}>每 6 小时</option>
+              <option value="720" ${sc.interval_minutes == 720 ? "selected" : ""}>每 12 小时</option>
+              <option value="1440" ${sc.interval_minutes == 1440 ? "selected" : ""}>每 24 小时</option>
+              ${isCustomInterval ? `<option value="${sc.interval_minutes}" selected>每 ${sc.interval_minutes} 分钟</option>` : ""}
+            </select>
+          </div>
+
+          <div class="sched-field" id="sched-daily-wrap" ${sc.mode === "daily" ? "" : "hidden"}>
+            <label for="sched-daily-time">每日执行时间（${esc(sc.timezone || APP_TZ || "UTC")}）</label>
+            <input id="sched-daily-time" type="time" value="${esc(sc.daily_time || "03:00")}" required>
+          </div>
+        </div>
+
+        <div class="sched-status-box">
+          <div><span>当前状态</span><b>${sc.enabled ? "已启用" : "未启用"}</b></div>
+          <div><span>下次预计执行</span><b>${sc.next_run ? esc(fmtDateTime(sc.next_run)) : "—"}</b></div>
+          <div><span>上次自动执行</span><b>${sc.last_run ? `${esc(fmtDateTime(sc.last_run))} (${label(sc.last_status || "done")})` : "尚未运行"}</b></div>
+        </div>
+        ${sc.last_error ? `<div class="auth-error" style="margin-top:8px">上次错误：${esc(sc.last_error)}</div>` : ""}
+
+        <div class="sched-actions">
+          <button type="submit" class="btn btn-primary btn-sm" id="sched-save">保存计划</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="sched-run-now">立即试运行一次</button>
+        </div>
+      </form>
+    `;
+
+    const modeSel = $("#sched-mode");
+    modeSel.onchange = () => {
+      const isDaily = modeSel.value === "daily";
+      $("#sched-interval-wrap").hidden = isDaily;
+      $("#sched-daily-wrap").hidden = !isDaily;
+    };
+
+    $("#sched-form").onsubmit = async e => {
+      e.preventDefault();
+      const btn = $("#sched-save");
+      btn.disabled = true;
+      try {
+        const updated = await send("PUT", "api/schedule", {
+          enabled: $("#sched-enabled").checked,
+          mode: $("#sched-mode").value,
+          interval_minutes: Number($("#sched-interval").value || 180),
+          daily_time: $("#sched-daily-time").value || "03:00",
+          kind: $("#sched-kind").value,
+        });
+        if (HEALTH_INFO) {
+          HEALTH_INFO.schedule_enabled = updated.enabled;
+          HEALTH_INFO.schedule_next_run = updated.next_run;
+        }
+        toast(updated.enabled ? "定时整理计划已启用" : "定时整理计划已保存（未启用）", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast("保存失败：" + ex.message, "error");
+      }
+    };
+
+    $("#sched-run-now").onclick = async () => {
+      try {
+        const j = await send("POST", "api/schedule/run-now", {});
+        closeModal();
+        followJob(j.id);
+        toast(`已启动「${label(j.kind)}」任务`, "ok");
+      } catch (ex) { toast("启动失败：" + ex.message, "error"); }
+    };
+  } catch (ex) {
+    container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
+  }
+}
+
+function renderSettingsProjects(container) {
+  const active = PROJECTS_LIST.filter(p => !p.archived);
+  const archived = PROJECTS_LIST.filter(p => p.archived);
+  const rowHtml = p => `
+    <div class="proj-row${p.archived ? " is-archived" : ""}">
+      <div class="proj-info">
+        <div class="proj-name">
+          <span>${esc(p.name)}</span>
+          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
+          ${p.custom ? `<span class="chip">自定义</span>` : ""}
+        </div>
+        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
+      </div>
+      <div class="proj-ops">
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
+        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
+      </div>
+    </div>
+  `;
+
+  container.innerHTML = `
+    <form id="proj-create-form" class="proj-form">
+      <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
+      <input id="proj-new-note" type="text" placeholder="备注（可选）">
+      <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
+    </form>
+    <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
+    <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div style="color:var(--muted);font-size:12.5px;padding:6px 0">暂无活跃项目</div>'}</div>
+    ${archived.length ? `
+      <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
+      <div class="proj-list">${archived.map(rowHtml).join("")}</div>
+    ` : ""}
+  `;
+
+  $("#proj-create-form").onsubmit = async e => {
+    e.preventDefault();
+    const name = $("#proj-new-name").value.trim();
+    const note = $("#proj-new-note").value.trim();
+    if (!name) return;
+    try {
+      await send("POST", "api/projects", {name, note});
+      await refreshReport();
+      toast(`项目「${name}」已创建`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) { toast("创建失败：" + ex.message, "error"); }
+  };
+  container.querySelectorAll("[data-proj-filter]").forEach(btn => btn.onclick = () => {
+    $("#area").value = btn.dataset.projFilter;
+    closeModal();
+    render();
+  });
+  container.querySelectorAll("[data-proj-archive]").forEach(btn => btn.onclick = async () => {
+    const name = btn.dataset.projArchive;
+    const arch = btn.dataset.nextArch === "1";
+    btn.disabled = true;
+    try {
+      await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
+      await refreshReport();
+      toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) {
+      btn.disabled = false;
+      toast("操作失败：" + ex.message, "error");
+    }
+  });
+  container.querySelectorAll("[data-proj-delete]").forEach(btn => btn.onclick = async () => {
+    const name = btn.dataset.projDelete;
+    btn.disabled = true;
+    try {
+      await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
+      await refreshReport();
+      toast(`已删除空项目「${name}」`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) {
+      btn.disabled = false;
+      toast("删除失败：" + ex.message, "error");
+    }
+  });
+}
+
+async function renderSettingsAgent(container) {
+  container.innerHTML = '<div class="empty">正在加载接入状态…</div>';
   try {
     const info = await apiFetch("api/ingest/status");
     const baseUrl = location.origin;
@@ -931,13 +1357,12 @@ async function openAgentHub() {
       ? info.tools.map(t => `<span class="chip chip-tool" data-tool="${esc(t.tool)}">${esc(t.tool)} · ${t.sessions} 次</span>`).join(" ")
       : '<span style="color:var(--muted);font-size:12px">尚未收到会话</span>';
 
-    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，VS Code / Cursor / Antigravity IDE 免重启即生效）
+    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，IDE 免重启即生效）
 python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
 
 # 备选 PowerShell 环境变量（当前窗口）：
 $env:KIFU_URL = "${baseUrl}"
-$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"
-# 备选 CMD 永久变量（需重开窗口）：setx KIFU_URL "${baseUrl}"`;
+$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"`;
 
     const winRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
 python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
@@ -966,81 +1391,78 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
 
     const isWin = /Windows/i.test(navigator.userAgent || "");
 
-    openModal({
-      title: "Agent 接入与 Skill 自主提炼中心",
-      bodyHtml: `
-        <div class="hub-grid">
-          <div class="hub-box">
-            <h4>外部向量化服务（用户自部署）</h4>
-            <div style="font-size:13px;font-weight:600;margin-bottom:3px">${esc(info.embed_model || "未配置")}</div>
-            <div style="font-size:11.5px;color:var(--muted);margin-bottom:7px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "")}</div>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-test-embed">测试向量连通性</button>
-            <span id="embed-test-res" style="font-size:12px;margin-left:6px;color:var(--muted)"></span>
-          </div>
-          <div class="hub-box">
-            <h4>Agent 待提炼队列</h4>
-            <div style="font-size:20px;font-weight:700;color:var(--accent)">${info.pending_sessions} <span style="font-size:12px;font-weight:400;color:var(--muted)">条会话待提炼</span></div>
-            <div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px">${toolsHtml}</div>
-          </div>
+    container.innerHTML = `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>Agent 待提炼队列</h3>
+          <span style="font-size:15px;font-weight:700;color:var(--accent)">${info.pending_sessions} 条待提炼</span>
         </div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px">${toolsHtml}</div>
+      </div>
 
-        <div class="hub-section">
-          <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
-          <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
-          <div class="os-tabs" role="tablist">
-            <button type="button" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
-            <button type="button" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
-          </div>
-          <div id="os-panel-win" ${isWin ? "" : "hidden"}>
-            <p>Windows 如无 <code>python</code> 命令可改用 <code>py -3</code>；开启 Clash / 系统代理访问局域网或 Tailscale 时建议加 <code>--set-no-proxy</code>。</p>
-            <pre class="hub-code" data-copy>${esc(winSetup)}</pre>
-            <pre class="hub-code" data-copy>${esc(winRun)}</pre>
-          </div>
-          <div id="os-panel-unix" ${isWin ? "hidden" : ""}>
-            <pre class="hub-code" data-copy>${esc(unixSetup)}</pre>
-            <pre class="hub-code" data-copy>${esc(unixRun)}</pre>
-          </div>
+      <div class="hub-section">
+        <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
+        <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
+        <div class="os-tabs" role="tablist">
+          <button type="button" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
+          <button type="button" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
         </div>
+        <div id="os-panel-win" ${isWin ? "" : "hidden"}>
+          <p>Windows 如无 <code>python</code> 命令可改用 <code>py -3</code>；开启代理访问局域网或 Tailscale 时建议加 <code>--set-no-proxy</code>。</p>
+          <pre class="hub-code" data-copy>${esc(winSetup)}</pre>
+          <pre class="hub-code" data-copy>${esc(winRun)}</pre>
+        </div>
+        <div id="os-panel-unix" ${isWin ? "hidden" : ""}>
+          <pre class="hub-code" data-copy>${esc(unixSetup)}</pre>
+          <pre class="hub-code" data-copy>${esc(unixRun)}</pre>
+        </div>
+      </div>
 
-        <div class="hub-section">
-          <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
-          <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
-          <ul style="margin:4px 0;padding-left:18px;font-size:12.5px;color:var(--ink-soft)">
-            <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
-            <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
-            <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
-            <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
-          </ul>
-        </div>
-      `,
-      footHtml: `<button type="button" class="btn btn-primary" id="m-hub-close">知道了</button>`,
-      onOpen: () => {
-        $("#m-hub-close").onclick = () => closeModal();
-        document.querySelectorAll(".os-tabs button").forEach(btn => btn.onclick = () => {
-          const os = btn.dataset.os;
-          document.querySelectorAll(".os-tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.os === os));
-          $("#os-panel-win").hidden = os !== "win";
-          $("#os-panel-unix").hidden = os !== "unix";
-        });
-        $("#btn-test-embed").onclick = async () => {
-          const btn = $("#btn-test-embed"), out = $("#embed-test-res");
-          btn.disabled = true; out.textContent = "测试中…";
-          try {
-            const res = await send("POST", "api/embeddings/test", {});
-            out.style.color = "var(--ok)";
-            out.textContent = `正常 · ${res.dimensions} 维 · ${res.latency_ms}ms`;
-          } catch (ex) {
-            out.style.color = "var(--danger)";
-            out.textContent = ex.message;
-          } finally {
-            btn.disabled = false;
-          }
-        };
-      },
+      <div class="hub-section">
+        <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
+        <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
+        <ul style="margin:4px 0;padding-left:18px;font-size:12.5px;color:var(--ink-soft)">
+          <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
+          <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
+          <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
+          <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
+        </ul>
+      </div>
+    `;
+
+    container.querySelectorAll(".os-tabs button").forEach(btn => btn.onclick = () => {
+      const os = btn.dataset.os;
+      container.querySelectorAll(".os-tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.os === os));
+      $("#os-panel-win").hidden = os !== "win";
+      $("#os-panel-unix").hidden = os !== "unix";
     });
   } catch (ex) {
-    openModal({title: "Agent 接入中心", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
+    container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
   }
+}
+
+function openSettingsModal(initialTab = "general") {
+  settingsTab = LIVE ? initialTab : "general";
+  const renderTab = () => {
+    openModal({
+      title: "设置",
+      bodyHtml: `${settingsTabsHtml(settingsTab)}<div id="settings-panel"></div>`,
+      footHtml: `<button type="button" class="btn btn-ghost" id="m-settings-close">关闭</button>`,
+      onOpen: () => {
+        $("#m-settings-close").onclick = () => closeModal();
+        $("#modal-body").querySelectorAll("[data-stab]").forEach(btn => btn.onclick = () => {
+          settingsTab = btn.dataset.stab;
+          renderTab();
+        });
+        const panel = $("#settings-panel");
+        if (settingsTab === "schedule") renderSettingsSchedule(panel);
+        else if (settingsTab === "projects") renderSettingsProjects(panel);
+        else if (settingsTab === "agent") renderSettingsAgent(panel);
+        else renderSettingsGeneral(panel);
+      },
+    });
+  };
+  renderTab();
 }
 
 // ---- Session Inspector Modal ----
@@ -1072,93 +1494,7 @@ async function inspectSession(sid) {
   }
 }
 
-// ---- Project Management & Reassignment Modals ----
-function openProjectsModal() {
-  const active = PROJECTS_LIST.filter(p => !p.archived);
-  const archived = PROJECTS_LIST.filter(p => p.archived);
-  const rowHtml = p => `
-    <div class="proj-row${p.archived ? " is-archived" : ""}">
-      <div class="proj-info">
-        <div class="proj-name">
-          <span>${esc(p.name)}</span>
-          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
-          ${p.custom ? `<span class="chip">自定义</span>` : ""}
-        </div>
-        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
-      </div>
-      <div class="proj-ops">
-        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
-        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
-        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
-      </div>
-    </div>
-  `;
-
-  openModal({
-    title: "项目管理",
-    bodyHtml: `
-      <form id="proj-create-form" class="proj-form">
-        <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
-        <input id="proj-new-note" type="text" placeholder="备注（可选）">
-        <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
-      </form>
-      <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
-      <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div style="color:var(--muted);font-size:12.5px;padding:6px 0">暂无活跃项目</div>'}</div>
-      ${archived.length ? `
-        <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
-        <div class="proj-list">${archived.map(rowHtml).join("")}</div>
-      ` : ""}
-    `,
-    footHtml: `<button type="button" class="btn btn-ghost" id="m-proj-close">关闭</button>`,
-    onOpen: () => {
-      $("#m-proj-close").onclick = () => closeModal();
-      $("#proj-create-form").onsubmit = async e => {
-        e.preventDefault();
-        const name = $("#proj-new-name").value.trim();
-        const note = $("#proj-new-note").value.trim();
-        if (!name) return;
-        try {
-          await send("POST", "api/projects", {name, note});
-          await refreshReport();
-          toast(`项目「${name}」已创建`, "ok");
-          openProjectsModal();
-        } catch (ex) { toast("创建失败：" + ex.message, "error"); }
-      };
-      $("#modal-body").querySelectorAll("[data-proj-filter]").forEach(btn => btn.onclick = () => {
-        $("#area").value = btn.dataset.projFilter;
-        closeModal();
-        render();
-      });
-      $("#modal-body").querySelectorAll("[data-proj-archive]").forEach(btn => btn.onclick = async () => {
-        const name = btn.dataset.projArchive;
-        const arch = btn.dataset.nextArch === "1";
-        btn.disabled = true;
-        try {
-          await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
-          await refreshReport();
-          toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
-          openProjectsModal();
-        } catch (ex) {
-          btn.disabled = false;
-          toast("操作失败：" + ex.message, "error");
-        }
-      });
-      $("#modal-body").querySelectorAll("[data-proj-delete]").forEach(btn => btn.onclick = async () => {
-        const name = btn.dataset.projDelete;
-        btn.disabled = true;
-        try {
-          await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
-          await refreshReport();
-          toast(`已删除空项目「${name}」`, "ok");
-          openProjectsModal();
-        } catch (ex) {
-          btn.disabled = false;
-          toast("删除失败：" + ex.message, "error");
-        }
-      });
-    },
-  });
-}
+// ---- Project Reassignment Modal ----
 
 function openAssignProjectModal({kind, id, title, currentProject, autoProject}) {
   const activeNames = PROJECTS_LIST.filter(p => !p.archived).map(p => p.name);
@@ -1329,27 +1665,17 @@ function initJobs() {
     dismissBtn.onclick = () => { banner.hidden = true; logEl.hidden = true; };
     document.querySelectorAll("#jobs button[data-job]").forEach(b =>
       b.addEventListener("click", () => startJobKind(b.dataset.job)));
-    $("#btn-projects")?.addEventListener("click", openProjectsModal);
-    $("#btn-agent-hub").addEventListener("click", openAgentHub);
   }
 
   apiFetch("api/health").then(h => {
     HEALTH_INFO = h;
     analysisReady = h.analysis_configured !== false;
-    const pill = $("#embed-pill");
-    if (h.embed_configured) {
-      pill.textContent = `向量：${h.embed_model}`;
-      pill.className = "status-pill";
-      pill.hidden = false;
-    } else {
-      pill.textContent = "向量服务未配置";
-      pill.className = "status-pill warn";
-      pill.hidden = false;
-    }
+    const badge = $("#settings-badge");
+    if (badge) badge.hidden = Boolean(h.embed_configured);
     const runBtn = document.querySelector('[data-job="run"]');
     if (!analysisReady && runBtn) {
       runBtn.disabled = true;
-      runBtn.title = "未配置服务端分析 API 密钥；可使用「Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
+      runBtn.title = "未配置服务端分析 API 密钥；可在「设置 → Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
     }
     if (h.job) follow(h.job.id);
     else apiFetch("api/jobs").then(jobs => { if (jobs[0]?.status === "failed") follow(jobs[0].id); }).catch(() => {});
@@ -1371,8 +1697,6 @@ function show(v) {
   for (const k of Object.keys(renderers)) $("#view-" + k).hidden = k !== v;
   $("#filters").hidden = v === "habits";
   $("#sort").hidden = v !== "aji";
-  const stageSel = $("#stage");
-  if (stageSel) stageSel.hidden = v !== "sessions";
   const dt = $("#density-toggle");
   if (dt) dt.hidden = v !== "aji";
   try { localStorage.setItem("kifu-view", v); } catch (e) {}
@@ -1384,7 +1708,7 @@ function wireEventsOnce() {
   appWired = true;
   document.querySelectorAll(".tabs button, .mobile-nav button").forEach(b =>
     b.addEventListener("click", () => { show(b.dataset.view); scrollTo({top: 0, behavior: "smooth"}); }));
-  ["#q", "#area", "#tool", "#stage", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
+  ["#q", "#area", "#tool", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
   document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
     applyDensity(b.dataset.density);
     if (density === "full" && drawerAnchor) closeIdeaDrawer();
@@ -1393,11 +1717,80 @@ function wireEventsOnce() {
   $("#btn-filter-toggle")?.addEventListener("click", () => {
     $("#filters-controls").classList.toggle("is-open");
   });
-  $("#btn-mobile-menu")?.addEventListener("click", openMobileMenu);
+  $("#btn-settings")?.addEventListener("click", () => openSettingsModal("general"));
   $("#drawer-close")?.addEventListener("click", closeIdeaDrawer);
   $("#drawer-backdrop")?.addEventListener("click", closeIdeaDrawer);
   $("#drawer-prev")?.addEventListener("click", () => stepDrawer(-1));
   $("#drawer-next")?.addEventListener("click", () => stepDrawer(1));
+
+  // Timeline: mouse wheel zooms anchored at cursor (Shift+wheel or trackpad pans horizontally), drag pans horizontally
+  const tlScroll = $("#tl-scroll");
+  if (tlScroll) {
+    let dragging = false, startX = 0, startLeft = 0, moved = false;
+    tlScroll.addEventListener("mousedown", e => {
+      if (e.button !== 0 || tlScroll.scrollWidth <= tlScroll.clientWidth + 2) return;
+      if (e.target.closest(".lane-name, .tl-axis-corner, button, input")) return;
+      dragging = true; moved = false;
+      startX = e.clientX;
+      startLeft = tlScroll.scrollLeft;
+    });
+    window.addEventListener("mousemove", e => {
+      if (!dragging) return;
+      const dx = e.clientX - startX;
+      if (!moved && Math.abs(dx) > 5) {
+        moved = true;
+        tlScroll.classList.add("is-dragging");
+      }
+      if (moved) tlScroll.scrollLeft = startLeft - dx;
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      tlScroll.classList.remove("is-dragging");
+      if (moved) {
+        tlSuppressClick = true;
+        setTimeout(() => { tlSuppressClick = false; }, 60);
+      }
+    };
+    window.addEventListener("mouseup", endDrag);
+    tlScroll.addEventListener("wheel", e => {
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return; // native horizontal trackpad swipe
+      if (e.shiftKey) {
+        if (tlScroll.scrollWidth > tlScroll.clientWidth + 2) {
+          e.preventDefault();
+          tlScroll.scrollLeft += e.deltaY * 1.15;
+        }
+        return;
+      }
+      const nextZoom = e.deltaY < 0
+        ? Math.min(8, +(tlZoom * 1.25).toFixed(2))
+        : (tlZoom / 1.25 <= 1.08 ? 1 : +(tlZoom / 1.25).toFixed(2));
+      if (nextZoom === tlZoom) return; // at boundary (e.g. already fit & scrolling down) -> let page scroll naturally
+      e.preventDefault();
+      tlZoom = nextZoom;
+      renderTimeline({clientX: e.clientX});
+    }, {passive: false});
+  }
+  $("#tl-pan-left")?.addEventListener("click", () => {
+    const s = $("#tl-scroll");
+    if (s) s.scrollBy({left: -Math.round(s.clientWidth * 0.6), behavior: "smooth"});
+  });
+  $("#tl-pan-right")?.addEventListener("click", () => {
+    const s = $("#tl-scroll");
+    if (s) s.scrollBy({left: Math.round(s.clientWidth * 0.6), behavior: "smooth"});
+  });
+  $("#tl-zoom-in")?.addEventListener("click", () => {
+    tlZoom = Math.min(8, +(tlZoom * 1.6).toFixed(2));
+    renderTimeline(true);
+  });
+  $("#tl-zoom-out")?.addEventListener("click", () => {
+    tlZoom = tlZoom / 1.6 <= 1.15 ? 1 : +(tlZoom / 1.6).toFixed(2);
+    renderTimeline(true);
+  });
+  $("#tl-zoom-fit")?.addEventListener("click", () => {
+    tlZoom = 1;
+    renderTimeline(false);
+  });
 
   document.addEventListener("pointermove", e => {
     const el = e.target.closest("[data-tip]");
@@ -1411,6 +1804,20 @@ function wireEventsOnce() {
   document.addEventListener("focusout", e => { if (e.target.closest("[data-tip]")) hideTip(); });
 
   document.addEventListener("click", async e => {
+    const menuToggle = e.target.closest("[data-card-menu-toggle]");
+    if (menuToggle) {
+      const wrap = menuToggle.closest(".card-menu-wrap");
+      const menu = wrap?.querySelector(".card-menu");
+      if (!menu) return;
+      const willOpen = menu.hidden;
+      closeCardMenus(wrap);
+      menu.hidden = !willOpen;
+      menuToggle.setAttribute("aria-expanded", String(willOpen));
+      wrap.closest(".card")?.classList.toggle("is-menu-open", willOpen);
+      return;
+    }
+    if (!e.target.closest(".card-menu-wrap")) closeCardMenus();
+
     const copyEl = e.target.closest("code.cmd, [data-copy]");
     if (copyEl) {
       navigator.clipboard?.writeText(copyEl.textContent);
@@ -1419,7 +1826,7 @@ function wireEventsOnce() {
     }
     const jumpStage = e.target.closest("[data-jump-stage]");
     if (jumpStage) {
-      if ($("#stage")) $("#stage").value = jumpStage.dataset.jumpStage;
+      sessionStage = jumpStage.dataset.jumpStage || "";
       show("sessions");
       scrollTo({top: 0, behavior: "smooth"});
       return;
@@ -1427,13 +1834,65 @@ function wireEventsOnce() {
     const setStage = e.target.closest("[data-set-stage]");
     if (setStage) {
       const next = setStage.dataset.setStage;
-      if ($("#stage")) $("#stage").value = $("#stage").value === next ? "" : next;
+      sessionStage = (next && sessionStage === next) ? "" : next;
       renderSessions();
       updateFilterBadge();
       return;
     }
+    const openSettingsBtn = e.target.closest("[data-open-settings]");
+    if (openSettingsBtn) { openSettingsModal(openSettingsBtn.dataset.openSettings || "general"); return; }
+
     const inspectBtn = e.target.closest("[data-inspect-session]");
     if (inspectBtn) { inspectSession(inspectBtn.dataset.inspectSession); return; }
+
+    const markSessBtn = e.target.closest("[data-mark-session]");
+    if (markSessBtn) {
+      markSessBtn.disabled = true;
+      const sid = markSessBtn.dataset.markSession;
+      const state = markSessBtn.dataset.sessionState || "archived";
+      try {
+        await send("PUT", `api/sessions/${encodeURIComponent(sid)}/mark`, {state});
+        await refreshReport();
+        toast(state === "archived" ? "已归档该会话" : "已恢复该会话", "ok");
+      } catch (ex) {
+        markSessBtn.disabled = false;
+        toast("操作失败：" + ex.message, "error");
+      }
+      return;
+    }
+
+    const reanaBtn = e.target.closest("[data-reanalyze-session]");
+    if (reanaBtn) {
+      reanaBtn.disabled = true;
+      const sid = reanaBtn.dataset.reanalyzeSession;
+      try {
+        await send("POST", `api/sessions/${encodeURIComponent(sid)}/reanalyze`, {});
+        await refreshReport();
+        toast("已重置为待提炼，可点击顶部「分析」或由 Agent Skill 重新提炼", "ok");
+      } catch (ex) {
+        reanaBtn.disabled = false;
+        toast("重置失败：" + ex.message, "error");
+      }
+      return;
+    }
+
+    const batchArchBtn = e.target.closest("[data-archive-no-threads]");
+    if (batchArchBtn) {
+      const ids = batchArchBtn.dataset.archiveNoThreads.split(",").filter(Boolean);
+      const ok = await confirmDialog("批量归档无线索会话", `确定将当前筛选出的 ${ids.length} 条无线索会话全部归档吗？（之后仍可在「已归档」中随时恢复）`, "确认归档");
+      if (!ok) return;
+      batchArchBtn.disabled = true;
+      try {
+        const res = await send("POST", "api/sessions/archive-no-threads", {session_ids: ids});
+        if (sessionStage === "no_threads") sessionStage = "";
+        await refreshReport();
+        toast(`已归档 ${res.archived} 条无线索会话`, "ok");
+      } catch (ex) {
+        batchArchBtn.disabled = false;
+        toast("批量归档失败：" + ex.message, "error");
+      }
+      return;
+    }
 
     const assignSessBtn = e.target.closest("[data-assign-session-project]");
     if (assignSessBtn) {
@@ -1451,6 +1910,7 @@ function wireEventsOnce() {
 
     const assignLineBtn = e.target.closest("[data-assign-line-project]");
     if (assignLineBtn) {
+      closeCardMenus();
       const l = DATA.lines.find(x => x.anchor === assignLineBtn.dataset.assignLineProject);
       if (!l) return;
       openAssignProjectModal({
@@ -1465,6 +1925,7 @@ function wireEventsOnce() {
 
     const edit = e.target.closest("button[data-rename], button[data-merge], button[data-detach]");
     if (edit) {
+      closeCardMenus();
       const l = DATA.lines.find(x => x.anchor === edit.dataset.anchor || x.anchor === edit.dataset.rename || x.anchor === edit.dataset.merge);
       if (!l) return;
       if (edit.dataset.rename) openRenameModal(l);
@@ -1483,34 +1944,22 @@ function wireEventsOnce() {
 
     const mk = e.target.closest("button.mk");
     if (mk) {
+      closeCardMenus();
       mk.disabled = true;
-      try {
-        const updated = await send("PUT", `api/lines/${encodeURIComponent(mk.dataset.anchor)}/mark`, {state: mk.dataset.mark});
-        const l = DATA.lines.find(x => x.anchor === updated.anchor);
-        if (l) l.mark = updated.mark;
-        render();
-        if (drawerAnchor === updated.anchor && l) openIdeaDrawer(l.anchor);
-        toast(mk.dataset.mark === "open" ? "已撤销标记" : `已标记为${label(mk.dataset.mark)}`, "ok");
-      } catch (ex) {
-        mk.disabled = false;
-        toast("保存失败：" + ex.message, "error");
-      }
+      const ok = await setLineMark(mk.dataset.anchor, mk.dataset.mark);
+      if (!ok) mk.disabled = false;
       return;
     }
 
-    // Open Right Slide-Over Detail Drawer when clicking a compact card or its "详情" button
-    const drawerBtn = e.target.closest("button[data-open-drawer]");
-    if (drawerBtn) {
-      openIdeaDrawer(drawerBtn.dataset.openDrawer);
-      return;
-    }
+    // Open Right Slide-Over Detail Drawer when clicking anywhere on a compact card (excluding buttons/menus)
     const compactCard = e.target.closest(".card.is-compact[data-open-drawer]");
-    if (compactCard && !e.target.closest("button, a, summary, input, select")) {
+    if (compactCard && !e.target.closest(".card-menu-wrap, button, a, summary, input, select")) {
       openIdeaDrawer(compactCard.dataset.openDrawer);
       return;
     }
 
     // Timeline bar / label text or session idea chip -> open Right Slide-Over Detail Drawer directly
+    if (tlSuppressClick && e.target.closest("#tl-scroll")) return;
     const hit = e.target.closest("[data-line]");
     if (!hit || e.target.closest(".card")) return;
     const l = lineById[hit.dataset.line];
@@ -1531,7 +1980,6 @@ async function refreshReport() {
 
 async function bootApp() {
   $("#app-shell").hidden = false;
-  $("#btn-logout").hidden = !AUTH_REQUIRED;
   if (LIVE) {
     $("#stats").innerHTML = '<span class="kpi-pill">正在加载…</span>';
     DATA = await apiFetch("api/report");

@@ -155,7 +155,9 @@ def embed_texts(texts, batch=32):
                     if attempt == 0 and r.status_code in {429, 500, 502, 503, 504}:
                         time.sleep(2)
                         continue
-                    r.raise_for_status()
+                    if r.is_error:
+                        from .analyze import http_error_summary
+                        raise httpx.HTTPStatusError(http_error_summary(r), request=r.request, response=r)
                     data = r.json().get("data")
                     if not isinstance(data, list) or len(data) != len(chunk):
                         raise ValueError("embeddings response missing data items")

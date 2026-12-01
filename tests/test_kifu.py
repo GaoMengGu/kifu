@@ -319,8 +319,8 @@ def client(store, monkeypatch):
     from kifu import api
     started = []
     # Endpoints that start jobs record the request instead of spawning `kifu …` processes.
-    monkeypatch.setattr(api, "_start", lambda kind: started.append(kind) or {"id": f"job{len(started)}", "kind": kind,
-                                                                              "status": "running", "started": "now"})
+    monkeypatch.setattr(api, "_start", lambda kind, **_kw: started.append(kind) or {"id": f"job{len(started)}", "kind": kind,
+                                                                                    "status": "running", "started": "now"})
     c = TestClient(api.app, base_url="http://127.0.0.1:8765")
     c.started = started
     return c
@@ -329,7 +329,11 @@ def client(store, monkeypatch):
 def test_password_protects_reads_writes_and_keeps_origin_checks(client, monkeypatch):
     from kifu import auth
     auth.reset_rate_limits()
-    monkeypatch.setenv("KIFU_AUTH_PASSWORD", "local-test-password")
+    # Legacy KIFU_AUTH_PASSWORD is no longer supported.
+    monkeypatch.setenv("KIFU_AUTH_PASSWORD", "ignored-legacy-password")
+    assert auth.auth_required() is False
+    monkeypatch.delenv("KIFU_AUTH_PASSWORD", raising=False)
+    monkeypatch.setenv("KIFU_AUTH_KEY", "local-test-password")
     monkeypatch.setenv("KIFU_AUTH_USER", "kifu")
     # The SPA shell and auth bootstrap stay public so the browser renders the key login screen (no Basic popup).
     assert client.get("/").status_code == 200
@@ -1286,3 +1290,91 @@ def test_report_pipeline_status_tracks_embed_analyze_and_link(store):
     if by_id[sids[1]]["pipeline"]["threads"] > 0:
         assert by_id[sids[1]]["pipeline"]["stage"] == "pending_link"
         assert data2["stats"]["pipeline"]["sessions_pending_link"] >= 1
+
+
+def test_http_error_summary_extracts_upstream_message():
+    import httpx
+    req = httpx.Request("POST", "http://gateway.local/v1/chat/completions")
+    r_json = httpx.Response(
+        403,
+        request=req,
+        json={"error": {"type": "permission_error", "message": "key may not use model X"}},
+    )
+    msg = analyze.http_error_summary(r_json)
+    assert "HTTP 403 Forbidden" in msg and "permission_error" in msg and "key may not use model X" in msg
+
+    r_text = httpx.Response(502, request=req, text="bad\n  gateway   upstream")
+    msg2 = analyze.http_error_summary(r_text)
+    assert "HTTP 502" in msg2 and "bad gateway upstream" in msg2
+
+
+def test_schedule_api_and_tick(client, store):
+    from kifu import api
+    _, con = store
+
+    sc0 = client.get("/api/schedule").json()
+    assert sc0["enabled"] is False and sc0["next_run"] is None
+
+    # Invalid daily_time rejected
+    assert client.put("/api/schedule", json={
+        "enabled": True, "mode": "daily", "daily_time": "25:99", "kind": "pull"
+    }).status_code == 422
+
+    # Save interval schedule
+    sc1 = client.put("/api/schedule", json={
+        "enabled": True, "mode": "interval", "interval_minutes": 60, "daily_time": "03:00", "kind": "pull"
+    }).json()
+    assert sc1["enabled"] is True and sc1["interval_minutes"] == 60 and sc1["next_run"] is not None
+
+    # Run-now triggers the configured kind
+    r = client.post("/api/schedule/run-now", json={})
+    assert r.status_code == 202 and client.started[-1] == "pull"
+
+    # Tick before due does not trigger; tick after 61 minutes triggers once
+    now = dt.datetime.now(dt.UTC)
+    before_n = len(client.started)
+    assert api._schedule_tick(con, now_utc=now + dt.timedelta(minutes=10)) is None
+    assert len(client.started) == before_n
+    assert api._schedule_tick(con, now_utc=now + dt.timedelta(minutes=65)) is not None
+    assert len(client.started) == before_n + 1
+
+    # Daily mode fires once after today's slot and then advances to tomorrow
+    saved_at = dt.datetime(2026, 6, 1, 1, 0, tzinfo=dt.UTC).isoformat(timespec="seconds")
+    con.execute(
+        "INSERT OR REPLACE INTO settings(key, value, updated) VALUES ('schedule', ?, ?)",
+        (json.dumps({"enabled": True, "mode": "daily", "daily_time": "03:00", "kind": "pull",
+                     "last_run": None, "updated": saved_at}), saved_at),
+    )
+    con.commit()
+    after_slot = dt.datetime(2026, 6, 1, 3, 5, tzinfo=dt.UTC)
+    assert api._schedule_tick(con, now_utc=after_slot) is not None
+    assert api._schedule_tick(con, now_utc=after_slot + dt.timedelta(minutes=5)) is None
+
+
+def test_session_mark_reanalyze_and_batch_archive_no_threads(client, store):
+    _, con = store
+    sid = one(con, "SELECT id FROM sessions WHERE automated=0 LIMIT 1")
+    # Remove its threads while keeping it analyzed -> becomes a no_threads session
+    con.execute("DELETE FROM threads WHERE session_id=?", (sid,))
+    con.commit()
+
+    rep = client.get("/api/report").json()
+    s0 = next(x for x in rep["sessions"] if x["id"] == sid)
+    assert s0["pipeline"]["stage"] == "no_threads"
+    assert rep["stats"]["pipeline"]["sessions_no_threads"] >= 1
+
+    # Single archive & restore
+    archived = client.put(f"/api/sessions/{sid}/mark", json={"state": "archived"}).json()
+    assert archived["pipeline"]["stage"] == "archived" and archived["mark"]["state"] == "archived"
+    restored = client.put(f"/api/sessions/{sid}/mark", json={"state": "open"}).json()
+    assert restored["pipeline"]["stage"] == "no_threads" and restored["mark"] is None
+
+    # Batch archive all no-thread sessions
+    batch = client.post("/api/sessions/archive-no-threads", json={"session_ids": [sid]}).json()
+    assert batch["archived"] == 1
+    rep2 = client.get("/api/report").json()
+    assert next(x for x in rep2["sessions"] if x["id"] == sid)["pipeline"]["stage"] == "archived"
+
+    # Reanalyze resets both analyzed and session_marks -> back to pending_analyze / pending_embed
+    reana = client.post(f"/api/sessions/{sid}/reanalyze", json={}).json()
+    assert reana["mark"] is None and reana["pipeline"]["stage"] in ("pending_analyze", "pending_embed")

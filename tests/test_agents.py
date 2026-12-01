@@ -413,7 +413,7 @@ def test_skill_config_priority_and_sqlite_uri_with_spaces(tmp_path, monkeypatch,
     spec.loader.exec_module(mod)
 
     cfg_file = str(tmp_path / "my config" / "config.json")
-    for var in ("KIFU_URL", "KIFU_API_KEY", "KIFU_INGEST_KEY", "KIFU_AUTH_KEY", "KIFU_MANAGEMENT_KEY", "KIFU_AUTH_PASSWORD", "KIFU_NO_PROXY"):
+    for var in ("KIFU_URL", "KIFU_API_KEY", "KIFU_INGEST_KEY", "KIFU_AUTH_KEY", "KIFU_MANAGEMENT_KEY", "KIFU_NO_PROXY"):
         monkeypatch.delenv(var, raising=False)
 
     # Save persistent config via CLI subcommand.

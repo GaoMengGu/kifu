@@ -161,7 +161,8 @@ def take(con_factory, backend=None, workers=None, only=None, log=print):
                 out = {"notes": []}                 # recorded as read, like a refused analysis
             except Exception as exc:  # its sessions stay pending: the next run asks again
                 failed += 1
-                log(f"  {done}/{len(parts)} FAILED {str(exc)[:200]}")
+                msg = " ".join(str(exc).split())[:360]
+                log(f"  {done}/{len(parts)} FAILED {msg}")
                 for b in batch:
                     waiting.pop(b["session"], None)
                     found.pop(b["session"], None)

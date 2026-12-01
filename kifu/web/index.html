@@ -23,7 +23,7 @@
       </div>
       <div>
         <div class="auth-title">Kifu</div>
-        <div class="auth-subtitle">棋谱 · 编程会话想法与工作流控制台</div>
+        <div class="auth-subtitle">棋谱 · AI 会话归档与想法回顾</div>
       </div>
     </div>
 
@@ -52,7 +52,7 @@
     </form>
 
     <div class="auth-foot">
-      <span>密钥配置于环境变量 <code>KIFU_AUTH_KEY</code>（兼容旧版 <code>KIFU_AUTH_PASSWORD</code>）</span>
+      <span>密钥配置于环境变量 <code>KIFU_AUTH_KEY</code></span>
       <span>支持 Agent Skill 通过 <code>Authorization: Bearer</code> 接入</span>
     </div>
   </div>
@@ -77,25 +77,19 @@
       </div>
 
       <div class="topbar-actions">
-        <span id="embed-pill" class="status-pill desktop-only" hidden title="外部向量化服务状态"></span>
+        <button type="button" id="pipeline-pill" class="status-pill is-clickable desktop-only" hidden title="会话同步、提炼与汇总进度"></button>
         <div class="action-group desktop-only" id="jobs" hidden>
           <button class="btn btn-ghost btn-sm" data-job="pull" title="同步归档日志并扫描入库，不调用模型">同步</button>
           <button class="btn btn-ghost btn-sm" data-job="link" title="仅使用向量化重新聚类并汇总想法（无需服务端大模型 API）">汇总</button>
           <button class="btn btn-primary btn-sm" data-job="run" title="同步、向量化并调用服务端大模型分析与核实">分析</button>
-          <button class="btn btn-ghost btn-sm" id="btn-projects" type="button" title="新建项目、归档项目与查看各项目状态">项目管理</button>
-          <button class="btn btn-accent-soft btn-sm" id="btn-agent-hub" type="button" title="查看 Windows / macOS / Linux Agent Skill 接入与自主提炼方式">Agent 接入</button>
         </div>
-        <button class="icon-btn" id="btn-theme" type="button" title="切换浅色/深色主题" aria-label="切换主题">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        <button class="btn btn-ghost btn-sm" id="btn-settings" type="button" title="设置：向量模型状态、定时整理、项目管理、Agent 接入与外观">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
           </svg>
-        </button>
-        <button class="btn btn-ghost btn-sm desktop-only" id="btn-logout" type="button" hidden title="清除登录会话">退出</button>
-        <button class="icon-btn mobile-only" id="btn-mobile-menu" type="button" aria-label="打开操作菜单" title="同步、汇总、分析与接入设置">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <circle cx="12" cy="5" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="19" r="1.4" fill="currentColor"/>
-          </svg>
+          <span>设置</span>
+          <span id="settings-badge" class="badge-dot" hidden></span>
         </button>
       </div>
     </div>
@@ -141,15 +135,6 @@
         <div class="filters-controls" id="filters-controls">
           <select id="area" aria-label="按项目筛选"><option value="">全部项目</option></select>
           <select id="tool" aria-label="按工具筛选" hidden><option value="">全部工具</option></select>
-          <select id="stage" aria-label="按处理状态筛选" hidden>
-            <option value="">全部状态</option>
-            <option value="linked">已汇总</option>
-            <option value="pending_link">待汇总</option>
-            <option value="pending_analyze">待提炼</option>
-            <option value="pending_embed">待向量化</option>
-            <option value="no_threads">已提炼·无线索</option>
-            <option value="refused">已拒答</option>
-          </select>
           <select id="sort" aria-label="排序方式">
             <option value="score">按潜力分</option>
             <option value="recent">按最近活跃</option>
@@ -172,14 +157,24 @@
     <main>
       <section id="view-aji"></section>
       <section id="view-timeline" hidden>
-        <div class="legend-strip" aria-label="状态图例">
-          <span class="chip"><span class="stone s-shipped"></span>已交付</span>
-          <span class="chip"><span class="stone s-started"></span>已开始</span>
-          <span class="chip"><span class="stone s-proposed"></span>已提出</span>
-          <span class="chip"><span class="stone s-parked"></span>暂缓</span>
-          <span class="chip"><span class="stone s-dropped"></span>已放弃</span>
+        <div class="tl-toolbar">
+          <div class="legend-strip" aria-label="状态图例">
+            <span class="chip"><span class="stone s-shipped"></span>已交付</span>
+            <span class="chip"><span class="stone s-started"></span>已开始</span>
+            <span class="chip"><span class="stone s-proposed"></span>已提出</span>
+            <span class="chip"><span class="stone s-parked"></span>暂缓</span>
+            <span class="chip"><span class="stone s-dropped"></span>已放弃</span>
+          </div>
+          <div class="tl-controls" aria-label="时间线平移与缩放">
+            <span class="tl-hint desktop-only">滚轮缩放 · 拖动平移</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-pan-left" title="向左平移时间线">←</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-pan-right" title="向右平移时间线">→</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-out" title="缩小时间跨度">−</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-fit" title="一屏完整适配（无需横向滚动）">适配</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-in" title="放大时间跨度">+</button>
+          </div>
         </div>
-        <div class="tl-scroll"><div class="tl" id="tl"></div></div>
+        <div class="tl-scroll" id="tl-scroll"><div class="tl" id="tl"></div></div>
         <div id="detail"></div>
       </section>
       <section id="view-sessions" hidden></section>

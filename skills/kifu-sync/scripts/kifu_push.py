@@ -125,7 +125,7 @@ def _env_key(arg: str | None, cfg: dict | None = None) -> str:
     cfg = _load_config() if cfg is None else cfg
     for val in (arg, os.environ.get("KIFU_API_KEY"), os.environ.get("KIFU_INGEST_KEY"),
                 os.environ.get("KIFU_AUTH_KEY"), os.environ.get("KIFU_MANAGEMENT_KEY"),
-                os.environ.get("KIFU_AUTH_PASSWORD"), cfg.get("key")):
+                cfg.get("key")):
         if val and str(val).strip():
             return str(val).strip()
     return ""
@@ -758,7 +758,7 @@ def cmd_config(args):
     eff_key = _env_key(args.key, cfg)
     key_source = ("cli" if args.key else
                   "env" if any(os.environ.get(v) for v in ("KIFU_API_KEY", "KIFU_INGEST_KEY", "KIFU_AUTH_KEY",
-                                                           "KIFU_MANAGEMENT_KEY", "KIFU_AUTH_PASSWORD")) else
+                                                           "KIFU_MANAGEMENT_KEY")) else
                   "config" if cfg.get("key") else "none")
     print(json.dumps({
         "config_path": cfg_path,

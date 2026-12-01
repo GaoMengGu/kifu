@@ -3,7 +3,7 @@ name: kifu
 services:
   app:
     build: .
-    image: kifu:local
+    image: ${KIFU_IMAGE:-ghcr.io/gaomenggu/kifu:latest}
     restart: unless-stopped
     env_file: .env
     ports:
