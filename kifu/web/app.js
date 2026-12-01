@@ -279,17 +279,19 @@ function activity(c) {
   return `<div class="activity">${head}${parts.join(" · ")}${c.note ? `<br>${esc(c.note)}` : ""}</div>`;
 }
 
-function card(l, forceFull = false) {
+function card(l, forceFull = false, extraCls = "") {
   const isFull = forceFull || density === "full" || expandedCards.has(l.anchor);
   const quiet = st.now ? days(l.last, st.now) : 0;
   const markUI = !LIVE ? "" : l.mark
     ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}">撤销</button>`
     : `<button class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}">完成</button><button class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}">忽略</button>`;
-  const editUI = (!LIVE || !isFull) ? "" : `<button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button><button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
+  // Keep 展开 / 收起 pinned at the exact same rightmost slot in card-head so cursor never needs to move.
+  const toggleBtn = (!forceFull && density === "compact")
+    ? `<button type="button" class="btn btn-ghost btn-xs" data-toggle-card="${esc(l.anchor)}">${isFull ? "收起" : "展开"}</button>` : "";
   const toolsHtml = (l.tools || []).map(toolChip).join("");
+  const cls = ["card", isFull && !forceFull ? "is-expanded" : "", l.mark ? "is-marked" : "", extraCls].filter(Boolean).join(" ");
 
   if (!isFull) {
-    // 紧凑卡片模式：1080p 双栏单屏可同时浏览 4–6 个想法
     const settled = new Set((l.check && l.check.settled) || []);
     const openLoose = l.loose.filter(x => !settled.has(x));
     const shownLoose = (openLoose.length ? openLoose : l.loose).slice(0, 2);
@@ -297,36 +299,38 @@ function card(l, forceFull = false) {
     const bodyText = l.verdict || l.summary || "";
     const extraTags = [
       l.check?.likely_done ? `<span class="chip done-ish">可能已完成</span>` : "",
-      (l.promises || []).some(p => p.open) ? `<span class="chip">待履约承诺</span>` : "",
+      (l.promises || []).some(p => p.open) ? `<span class="chip">待履约</span>` : "",
       (l.decisions || []).length ? `<span class="chip">${l.decisions.length} 决策</span>` : "",
     ].filter(Boolean).join("");
 
-    return `<article class="card${l.mark ? " is-marked" : ""}" data-line="${l.id}" data-status="${esc(l.status)}">
+    return `<article class="${cls}" data-line="${l.id}" data-status="${esc(l.status)}">
       <div class="card-head">
-        <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span></h3>
-        <div class="card-actions">${markUI}</div>
+        <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span class="clamp-2">${esc(l.title)}</span></h3>
+        <div class="card-actions">${markUI}${toggleBtn}</div>
       </div>
-      <div class="meta">
-        <span class="chip">${label(l.status)}</span>
-        ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
-        ${toolsHtml}
-        <span>${fmt(l.last)} · 沉寂 ${quiet} 天</span>
-        ${effortChip(l.effort)}
-        ${l.score ? `<span class="score-badge">Aji ${l.score}</span>` : ""}
-        ${extraTags}
-      </div>
-      ${bodyText ? `<div class="summary clamp-2">${esc(bodyText)}</div>` : ""}
-      ${shownLoose.length ? `<ul class="loose">${shownLoose.map(x => `<li${settled.has(x) ? ' class="settled"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
-      ${moreCount ? `<div class="loose-more">+ 还有 ${moreCount} 项未完成</div>` : ""}
-      ${l.next ? `<div class="next clamp-1" title="${esc(l.next)}"><b>下一步：</b>${esc(l.next)}</div>` : ""}
-      <div class="card-foot">
-        <span>${l.n_sessions} 次会话 · ${l.threads.length} 条线索</span>
-        <button type="button" class="btn btn-ghost btn-xs" data-toggle-card="${esc(l.anchor)}">展开详情</button>
+      <div class="card-body">
+        <div class="meta">
+          <span class="chip">${label(l.status)}</span>
+          ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
+          ${toolsHtml}
+          <span>${fmt(l.last)} · 沉寂 ${quiet} 天</span>
+          ${effortChip(l.effort)}
+          ${l.score ? `<span class="score-badge">Aji ${l.score}</span>` : ""}
+          ${extraTags}
+        </div>
+        ${bodyText ? `<div class="summary clamp-2">${esc(bodyText)}</div>` : ""}
+        ${shownLoose.length ? `<ul class="loose">${shownLoose.map(x => `<li${settled.has(x) ? ' class="settled"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
+        ${moreCount ? `<div class="loose-more">+ 还有 ${moreCount} 项未完成</div>` : ""}
+        ${l.next ? `<div class="next clamp-1" title="${esc(l.next)}"><b>下一步：</b>${esc(l.next)}</div>` : ""}
+        <div class="card-foot">
+          <span>${l.n_sessions} 次会话 · ${l.threads.length} 条线索</span>
+          <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
+        </div>
       </div>
     </article>`;
   }
 
-  // 完整详情卡片模式
+  // 完整详情卡片模式（原地单栏展开，右上角操作按钮顺序与坐标保持不变）
   const trail = l.threads.map(t => {
     const s = sessById[t.session] || {};
     return `<li><span class="when">${fmt(t.first)}</span><div>
@@ -338,88 +342,144 @@ function card(l, forceFull = false) {
       ${LIVE && l.threads.length > 1 ? `<button class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
   }).join("");
   const firstQuote = l.threads[0]?.quote;
-  const collapseBtn = (!forceFull && density === "compact")
-    ? `<button type="button" class="btn btn-ghost btn-xs" data-toggle-card="${esc(l.anchor)}">收起</button>` : "";
+  const editBar = LIVE ? `<div class="card-edit-bar">
+    <button class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}">重命名</button>
+    <button class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">与其他想法合并…</button>
+  </div>` : "";
 
-  return `<article class="card is-expanded${l.mark ? " is-marked" : ""}" data-line="${l.id}" data-status="${esc(l.status)}">
+  return `<article class="${cls}" data-line="${l.id}" data-status="${esc(l.status)}">
     <div class="card-head">
       <h3><span class="stone s-${l.status}" title="${label(l.status)}"></span><span>${esc(l.title)}</span></h3>
-      <div class="card-actions">${editUI}${markUI}${collapseBtn}</div>
+      <div class="card-actions">${markUI}${toggleBtn}</div>
     </div>
     ${l.analyzed_title ? `<div class="renamed">已重命名 · 原分析名称：“${esc(l.analyzed_title)}”</div>` : ""}
-    <div class="meta">
-      <span class="chip">${label(l.status)}</span>
-      ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
-      ${toolsHtml}
-      <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
-      <span>${l.n_sessions} 次会话</span>
-      ${(l.journey || []).length ? `<span class="chip" title="跨工具流转">${esc(l.journey.map(j => j.tool).join(" → "))}</span>` : ""}
-      ${effortChip(l.effort)}
-      <span>已沉寂 ${quiet} 天</span>
-      ${l.score ? `<span class="score-badge"${l.calibration ? ` title="${esc(l.calibration.reason)}"` : ""}>Aji ${l.score}${l.calibration ? ` (×${l.calibration.factor})` : ""}</span>` : ""}
+    <div class="card-body">
+      <div class="meta">
+        <span class="chip">${label(l.status)}</span>
+        ${l.areas.length ? `<span class="chip">${l.areas.map(esc).join(", ")}</span>` : ""}
+        ${toolsHtml}
+        <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
+        <span>${l.n_sessions} 次会话</span>
+        ${(l.journey || []).length ? `<span class="chip" title="跨工具流转">${esc(l.journey.map(j => j.tool).join(" → "))}</span>` : ""}
+        ${effortChip(l.effort)}
+        <span>已沉寂 ${quiet} 天</span>
+        ${l.score ? `<span class="score-badge"${l.calibration ? ` title="${esc(l.calibration.reason)}"` : ""}>Aji ${l.score}${l.calibration ? ` (×${l.calibration.factor})` : ""}</span>` : ""}
+      </div>
+      ${l.verdict ? `<div class="verdict">${esc(l.verdict)}</div>` : ""}
+      ${l.summary ? `<div class="summary">${esc(l.summary)}</div>` : ""}
+      ${firstQuote ? `<div class="quote">“${esc(firstQuote)}”</div>` : ""}
+      ${activity(l.check)}
+      ${l.loose.length ? `<ul class="loose">${l.loose.map(x => `<li${l.check && l.check.settled.includes(x) ? ' class="settled" title="后续提交可能已解决"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
+      ${l.next ? `<div class="next"><b>下一步：</b>${esc(l.next)}</div>` : ""}
+      ${(l.promises || []).filter(p => p.open).length ? `<div class="promised"><b>助手曾承诺后续处理：</b><ul>${l.promises.filter(p => p.open).map(p => `<li title="${esc(p.quote)}">${esc(p.text)}</li>`).join("")}</ul></div>` : ""}
+      ${(l.decisions || []).length ? `<details class="decisions"><summary>期间的 ${l.decisions.length} 项决策</summary><ul>${l.decisions.map(d => `<li><b>${esc(d.text)}</b>${d.because ? `；原因：${esc(d.because)}` : ""}<div class="quote">“${esc(d.quote)}” · ${fmt(d.ts)}</div></li>`).join("")}</ul></details>` : ""}
+      <details ${forceFull || expandedCards.has(l.anchor) ? "open" : ""}><summary>查看 ${l.threads.length} 条会话线索</summary>
+        <ul class="trail">${trail}</ul></details>
+      ${editBar}
     </div>
-    ${l.verdict ? `<div class="verdict">${esc(l.verdict)}</div>` : ""}
-    ${l.summary ? `<div class="summary">${esc(l.summary)}</div>` : ""}
-    ${firstQuote ? `<div class="quote">“${esc(firstQuote)}”</div>` : ""}
-    ${activity(l.check)}
-    ${l.loose.length ? `<ul class="loose">${l.loose.map(x => `<li${l.check && l.check.settled.includes(x) ? ' class="settled" title="后续提交可能已解决"' : ""}>${esc(x)}</li>`).join("")}</ul>` : ""}
-    ${l.next ? `<div class="next"><b>下一步：</b>${esc(l.next)}</div>` : ""}
-    ${(l.promises || []).filter(p => p.open).length ? `<div class="promised"><b>助手曾承诺后续处理：</b><ul>${l.promises.filter(p => p.open).map(p => `<li title="${esc(p.quote)}">${esc(p.text)}</li>`).join("")}</ul></div>` : ""}
-    ${(l.decisions || []).length ? `<details class="decisions"><summary>期间的 ${l.decisions.length} 项决策</summary><ul>${l.decisions.map(d => `<li><b>${esc(d.text)}</b>${d.because ? `；原因：${esc(d.because)}` : ""}<div class="quote">“${esc(d.quote)}” · ${fmt(d.ts)}</div></li>`).join("")}</ul></details>` : ""}
-    <details ${forceFull || expandedCards.has(l.anchor) ? "open" : ""}><summary>查看 ${l.threads.length} 条会话线索</summary>
-      <ul class="trail">${trail}</ul></details>
   </article>`;
 }
 
 function renderAji() {
-  const open = sortLines(DATA.lines.filter(l => l.score > 0 && visible(l) && (!l.mark || $("#marked").checked)));
+  const open = sortLines(DATA.lines.filter(l => l.score > 0 && visible(l) && (!l.mark || $("#marked").checked))).slice(0, 200);
   const gridCls = density === "full" ? "aji-grid is-full" : "aji-grid";
-  $("#view-aji").innerHTML = open.length
-    ? `<div class="${gridCls}">${open.slice(0, 200).map(l => card(l)).join("")}</div>`
-    : `<div class="empty">
-         <div>暂无匹配的待继续想法。</div>
-         ${LIVE ? `<div class="empty-actions">
-           <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步</button>
-           <button class="btn btn-accent-soft" onclick="document.getElementById('btn-agent-hub')?.click()">通过 Agent Skill 接入与提炼</button>
-         </div>` : ""}
-       </div>`;
+  if (!open.length) {
+    $("#view-aji").innerHTML = `<div class="empty">
+      <div>暂无匹配的待继续想法。</div>
+      ${LIVE ? `<div class="empty-actions">
+        <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步</button>
+        <button class="btn btn-accent-soft" onclick="document.getElementById('btn-agent-hub')?.click()">通过 Agent Skill 接入与提炼</button>
+      </div>` : ""}
+    </div>`;
+    return;
+  }
+  const html = open.map((l, idx) => {
+    // In 2-column compact mode, if this card's row partner is expanded, keep this card at natural height.
+    let extra = "";
+    if (density === "compact" && !expandedCards.has(l.anchor)) {
+      const peer = open[idx % 2 === 0 ? idx + 1 : idx - 1];
+      if (peer && expandedCards.has(peer.anchor)) extra = "is-row-peer";
+    }
+    return card(l, false, extra);
+  }).join("");
+  $("#view-aji").innerHTML = `<div class="${gridCls}">${html}</div>`;
+}
+
+// Accurate visual width for CJK (~12.5px) vs ASCII (~6.8px) so timeline labels never overlap.
+function visualWidth(str) {
+  let w = 0;
+  for (const ch of str) w += ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+  return w;
+}
+function clipLabel(str, maxPx = 220) {
+  let out = "", w = 0;
+  for (const ch of str) {
+    const cw = ch.codePointAt(0) > 0x2e7f ? 12.6 : 6.8;
+    if (w + cw > maxPx) return out + "…";
+    out += ch; w += cw;
+  }
+  return out;
 }
 
 function renderTimeline() {
   const shown = DATA.lines.filter(visible);
   if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; return; }
-  const t0 = new Date(DATA.sessions[0].started).getTime();
-  const t1 = new Date(st.now).getTime() + 864e5;
-  const pxPerDay = 14, W = Math.max(900, Math.ceil((t1 - t0) / 864e5) * pxPerDay + 260);
-  const x = ts => 110 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay;
-  let html = `<div class="tl-axis" style="width:${W}px">`;
-  const d = new Date(t0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  for (; d.getTime() < t1; d.setDate(d.getDate() + 7))
-    if (d.getTime() >= t0 - 7 * 864e5) html += `<div class="tl-tick" style="left:${Math.max(110, x(d))}px">${fmt(d)}</div>`;
-  html += `</div>`;
+  if (!shown.length) { $("#tl").innerHTML = '<div class="empty">暂无匹配的记录。</div>'; $("#tl").style.width = ""; return; }
+
+  // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas (no empty dead space on left!).
+  const minTs = Math.min(...shown.map(l => new Date(l.first).getTime()));
+  const maxTs = Math.max(...shown.map(l => new Date(l.last).getTime()));
+  const spanDays = Math.max(1, (maxTs - minTs) / 864e5);
+  const padDays = Math.min(2, Math.max(0.5, spanDays * 0.05));
+  const t0 = minTs - padDays * 864e5;
+  const t1 = maxTs + padDays * 864e5;
+  const totalDays = Math.max(1, (t1 - t0) / 864e5);
+
+  const scrollEl = document.querySelector(".tl-scroll");
+  const availW = Math.max(520, (scrollEl?.clientWidth || 1100) - 142);
+  // Auto-scale pxPerDay: fit neatly inside viewport when short; expand comfortably when spanning months.
+  const pxPerDay = Math.max(14, Math.min(80, (availW - 240) / totalDays));
+  const trackW = Math.max(availW, Math.ceil(totalDays * pxPerDay) + 260);
+  const x = ts => 14 + (new Date(ts).getTime() - t0) / 864e5 * pxPerDay;
+
+  // Dynamic tick interval so axis dates stay crisp and never collide.
+  const tickDays = totalDays <= 14 ? 1 : totalDays <= 35 ? 3 : totalDays <= 120 ? 7 : 14;
+  let ticks = "";
+  const d = new Date(t0);
+  d.setHours(0, 0, 0, 0);
+  for (; d.getTime() <= t1; d.setDate(d.getDate() + tickDays)) {
+    const px = x(d);
+    if (px >= 4 && px <= trackW - 44) ticks += `<div class="tl-tick" style="left:${px}px">${fmt(d)}</div>`;
+  }
+  let html = `<div class="tl-axis-row"><div class="tl-axis-corner">项目 / 泳道</div><div class="tl-axis" style="width:${trackW}px">${ticks}</div></div>`;
+
   const byArea = {};
   for (const l of shown) (byArea[projectOf(l)] ||= []).push(l);
   const order = Object.keys(byArea).sort((a, b) => byArea[b].length - byArea[a].length);
+
   for (const area of order) {
     const rows = [];
     const items = byArea[area].sort((a, b) => a.first.localeCompare(b.first));
     let bars = "";
     for (const l of items) {
       const x0 = x(l.first), x1 = Math.max(x0 + 10, x(l.last));
-      const labelEnd = x1 + 16 + Math.min(l.title.length, 48) * 6.2;
-      let r = rows.findIndex(end => end < x0 - 6);
+      const lbl = clipLabel(l.title, 220);
+      const labelEnd = x1 + 14 + visualWidth(lbl) + 18;
+      let r = rows.findIndex(end => end < x0 - 10);
       if (r < 0) { r = rows.length; rows.push(0); }
       rows[r] = labelEnd;
       const color = `var(--${l.status})`;
       const dots = [...new Set(l.threads.map(t => t.first.slice(0, 10)))]
-        .map(dd => `<span class="dot stone s-${l.status}" style="left:${x(dd + "T12:00") - x0}px"></span>`).join("");
-      bars += `<div class="bar" data-line="${l.id}" style="left:${x0}px;width:${x1 - x0}px;top:${32 + r * 24}px" title="${esc(l.title)}">
-        <span class="rail" style="background:${color}"></span>${dots}<span class="lbl">${esc(l.title.slice(0, 48))}</span></div>`;
+        .map(dd => `<span class="dot stone s-${l.status}" style="left:${Math.max(0, Math.min(x1 - x0, x(dd + "T12:00:00Z") - x0))}px"></span>`).join("");
+      bars += `<div class="bar" data-line="${l.id}" style="left:${x0}px;width:${x1 - x0}px;top:${7 + r * 22}px" title="${esc(l.title)} (${fmt(l.first)} → ${fmt(l.last)})">
+        <span class="rail" style="background:${color}"></span>${dots}<span class="lbl">${esc(lbl)}</span></div>`;
     }
-    html += `<div class="lane" style="width:${W}px;height:${44 + rows.length * 24}px"><span class="lane-name">${esc(area)}</span>${bars}</div>`;
+    const laneH = Math.max(32, 14 + rows.length * 22);
+    html += `<div class="lane"><div class="lane-name" title="${esc(area)}"><span>${esc(area)}</span><span class="lane-cnt">${items.length}</span></div><div class="lane-track" style="width:${trackW}px;height:${laneH}px">${bars}</div></div>`;
   }
-  $("#tl").innerHTML = shown.length ? html : `<div class="empty">暂无匹配的记录。</div>`;
-  $("#tl").style.width = W + "px";
+  $("#tl").innerHTML = html;
+  $("#tl").style.width = (trackW + 138) + "px";
+  if (scrollEl && trackW > availW) scrollEl.scrollLeft = scrollEl.scrollWidth;
 }
 
 function renderSessions() {
@@ -579,62 +639,97 @@ function hbars(title, note, rows, total) {
   return chart(title, note, `<div class="plot">${svg}</div>`, table(["", "数量", "%"], rows.map(([l, v]) => [l, v, pct(v, total)])));
 }
 
+let habitsTab = "overview";
+
 function renderHabits() {
   if (!H.n_prompts) { $("#view-habits").innerHTML = '<div class="empty">点击「同步」后即可查看使用习惯。</div>'; return; }
   Object.keys(lineSpecs).forEach(k => delete lineSpecs[k]);
   const S = H.summary, fw = H.focus.by_week, lw = H.latency.by_week;
   const qo = H.questions.outcomes, qTotal = S.questions_asked;
   const num = v => v == null ? "–" : Math.round(v * 10) / 10;
-  let html = `<div class="tiles">
-    ${tile("连续专注时长", `${num(S.focus_minutes.recent)} 分钟`, `最近 4 周中位数 · 最初 4 周为 ${num(S.focus_minutes.first)} 分钟`)}
-    ${tile("回复间隔", `${num(S.reply_minutes.recent)} 分钟`, `最近 4 周中位数 · 最初 4 周为 ${num(S.reply_minutes.first)} 分钟`)}
-    ${tile("简短确认占比", `${S.go_on_pct.recent}%`, `最近 4 周 · 最初 4 周为 ${S.go_on_pct.first}%`)}
-    ${tile("被落下的问题", `${S.questions_left_pct}%`, `${qTotal} 次以问题结尾的回复中，有 ${S.questions_left} 次被落下`)}
-    ${tile("采纳推荐", `${S.recommendation_taken_pct}%`, `${S.recommendation_taken} / ${S.recommendation_offered} · ${S.dialogs_dismissed_pct}% 对话被关闭`)}
-    ${S.queued_pct ? tile("助手工作期间补充提问", `${S.queued_pct.recent}%`, `最近 4 周占比 · 最初 4 周为 ${S.queued_pct.first}%`) : ""}
-  </div>`;
-  html += heatmap() + modeColumns();
-  html += `<div class="grid2">`;
-  html += lineChart("每周连续专注时长", "切换话题、暂停超过 45 分钟或会话结束前，在同一话题上的分钟数中位数。",
-    fw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1");
-  html += lineChart("每周回复间隔", "助手回复结束至下次提问的分钟数中位数；排除超过 45 分钟的间隔。",
-    lw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1");
-  html += `</div><div class="grid2">`;
-  const order = ["answered", "go on", "answered later", "switched topic", "session ended"];
-  html += hbars("助手提问之后", "你下一条消息的去向。", order.filter(k => qo[k]).map(k => [label(k), qo[k]]), qTotal);
-  const dist = H.focus.distribution;
-  html += hbars("专注时长分布", "同一话题至少两次提问的连续时长（分钟）。", dist.map(d => [d.bucket + " 分钟", d.n]), dist.reduce((a, d) => a + d.n, 0));
-  html += `</div>`;
   const left = H.questions.left_behind.slice(0, 20);
-  html += chart("被落下的问题", "最近以问题结尾、但下一次提问切换了话题或会话已结束的回复。",
-    `<ul class="left">${left.map(x => { const s = sessById[x.session] || {};
-      return `<li><span class="q">“${esc(x.question)}”</span><div class="n">${fmt(x.ts)} · ${esc(s.project || "")} · ${x.outcome === "session ended" ? "会话结束" : "下一条：" + esc(x.next)} · ${cmdChip(resumeCmd(x.session))}</div></li>`; }).join("")}</ul>`);
-  html += `<div class="grid2">`;
-  html += chart("最长专注片段", "在同一件事上停留最久的片段。",
-    `<ul class="left">${H.focus.longest.slice(0, 8).map(x => `<li>${Math.round(x.minutes / 6) / 10} 小时 · ${x.prompts} 条提问<div class="n">${fmt(x.start)} · ${esc((sessById[x.session] || {}).project || "")} · “${esc(x.prompt)}”</div></li>`).join("")}</ul>`);
-  html += chart("切换最频繁的日子", "30 分钟内在不同会话之间切换的次数。",
-    `<div class="tablewrap"><table class="data"><tr><th>日期</th><th>切换次数</th><th>会话</th><th>提问</th></tr>${H.juggling.busiest.map(d =>
-      `<tr><td>${fmt(d.day + "T12:00:00Z")}</td><td>${d.switches}</td><td>${d.sessions}</td><td>${d.prompts}</td></tr>`).join("")}</table></div>`);
-  html += `</div>`;
   const eff = st.effort;
-  if (eff && eff.by_outcome.some(b => b.minutes)) {
-    const total = eff.by_outcome.reduce((a, b) => a + b.minutes, 0);
-    html += `<div class="grid2">`;
-    html += chart("时间花在了哪里", "按想法最终状态统计活跃时长与输出 token。",
-      `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>时长</th><th>占比</th><th>输出 token</th></tr>${eff.by_outcome.map(b =>
-        `<tr><td>${label(b.outcome)}</td><td>${b.ideas}</td><td>${hours(b.minutes)}</td><td>${pct(b.minutes, total)}%</td><td>${tokens(b.tokens_out)}</td></tr>`).join("")}</table></div>`);
-    html += chart("投入较多但尚未完成", "耗时较多，却已放弃、忽略、暂缓或沉寂的想法。",
-      `<ul class="left">${eff.unfinished.slice(0, 8).map(x => `<li>${hours(x.minutes)}${x.tokens_out ? " · " + tokens(x.tokens_out) + " tokens" : ""} · “${esc(x.title)}”<div class="n">${label(x.outcome)} · 最近 ${fmt(x.last)}</div></li>`).join("")}</ul>`);
+  const moves = st.handoffs || [];
+
+  let html = `<div class="habits-bar">
+    <div class="habits-tabs" role="tablist">
+      <button type="button" data-htab="overview" aria-selected="${habitsTab === "overview"}">核心概览与图表</button>
+      <button type="button" data-htab="details" aria-selected="${habitsTab === "details"}">遗留问题与明细 (${left.length})</button>
+    </div>
+    <span class="habits-meta">共 ${H.n_prompts} 条提问 · 时区：${esc(H.timezone || APP_TZ || "本地")}</span>
+  </div>`;
+
+  // Top 6 compact KPI tiles always visible
+  html += `<div class="tiles">
+    ${tile("连续专注时长", `${num(S.focus_minutes.recent)} 分钟`, `近 4 周中位数 · 初期 ${num(S.focus_minutes.first)} 分钟`)}
+    ${tile("回复间隔", `${num(S.reply_minutes.recent)} 分钟`, `近 4 周中位数 · 初期 ${num(S.reply_minutes.first)} 分钟`)}
+    ${tile("简短确认占比", `${S.go_on_pct.recent}%`, `近 4 周 · 初期 ${S.go_on_pct.first}%`)}
+    ${tile("被落下的问题", `${S.questions_left_pct}%`, `${S.questions_left} / ${qTotal} 次助手提问`)}
+    ${tile("采纳推荐", `${S.recommendation_taken_pct}%`, `${S.recommendation_taken}/${S.recommendation_offered} · ${S.dialogs_dismissed_pct}% 关闭`)}
+    ${S.queued_pct ? tile("工作期间补充提问", `${S.queued_pct.recent}%`, `近 4 周 · 初期 ${S.queued_pct.first}%`) : ""}
+  </div>`;
+
+  if (habitsTab === "overview") {
+    // 2-column compact Bento charts (fits cleanly without sprawling across 5 screens)
+    html += `<div class="bento-2">${heatmap()}${modeColumns()}</div>`;
+    html += `<div class="bento-2">
+      ${lineChart("每周连续专注时长", "同一话题连续专注分钟数中位数（排除 >45 分钟停顿）。",
+        fw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1")}
+      ${lineChart("每周回复间隔", "助手回复结束到下次提问的分钟数中位数。",
+        lw.map(x => ({label: wk(x.week), y: x.median_minutes, n: x.n})), "分钟", "--s1")}
+    </div>`;
+
+    const order = ["answered", "go on", "answered later", "switched topic", "session ended"];
+    const dist = H.focus.distribution;
+    html += `<div class="bento-2">
+      ${hbars("助手提问之后", "你下一条消息的去向。", order.filter(k => qo[k]).map(k => [label(k), qo[k]]), qTotal)}
+      ${hbars("专注时长分布", "同一话题连续 2 次以上提问的时长分布（分钟）。", dist.map(d => [d.bucket + " 分钟", d.n]), dist.reduce((a, d) => a + d.n, 0))}
+    </div>`;
+
+    const effortCard = (eff && eff.by_outcome.some(b => b.minutes))
+      ? (() => {
+        const total = eff.by_outcome.reduce((a, b) => a + b.minutes, 0);
+        return chart("时间花在了哪里", "按想法最终状态统计活跃时长与输出 token。",
+          `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>时长</th><th>占比</th><th>输出 token</th></tr>${eff.by_outcome.map(b =>
+            `<tr><td>${label(b.outcome)}</td><td>${b.ideas}</td><td>${hours(b.minutes)}</td><td>${pct(b.minutes, total)}%</td><td>${tokens(b.tokens_out)}</td></tr>`).join("")}</table></div>`);
+      })()
+      : "";
+    const lifeCard = chart("想法生命周期", `${H.ideas.n} 个想法，其中 ${H.ideas.multi_session} 个跨会话持续演化。`,
+      `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>首末间隔（天）</th><th>当天完成</th></tr>${H.ideas.by_status.map(r =>
+        `<tr><td><span class="stone s-${r.status}"></span> ${label(r.status)}</td><td>${r.n}</td><td>${r.median_days}</td><td>${pct(r.same_day, r.n)}%</td></tr>`).join("")}</table></div>`);
+    html += `<div class="bento-2">${effortCard || lifeCard}${effortCard ? lifeCard : ""}</div>`;
+
+    if (moves.length) {
+      html += chart("跨工具延续的想法", "从一个 Agent 工具流转到另一个工具继续的想法。",
+        `<div class="tablewrap"><table class="data"><tr><th>来源 → 去向</th><th>想法</th><th>已交付</th><th>待继续</th><th>最近</th></tr>${moves.map(p =>
+          `<tr><td>${esc(p.from)} → ${esc(p.to)}</td><td>${p.ideas}</td><td>${p.shipped}</td><td>${p.open}</td><td>${p.examples.slice(0, 2).map(e => `${fmt(e.at)} “${esc(e.title)}”`).join("<br>")}</td></tr>`).join("")}</table></div>`);
+    }
+  } else {
+    // Tab 2: Detailed lists grouped cleanly in 2-column Bento
+    html += `<div class="bento-2">`;
+    html += chart("被落下的问题", "以问题结尾、但下一次提问切换了话题或会话已结束的回复。",
+      left.length
+        ? `<ul class="left">${left.map(x => { const s = sessById[x.session] || {};
+          return `<li><span class="q">“${esc(x.question)}”</span><div class="n">${fmt(x.ts)} · ${esc(s.project || "")} · ${x.outcome === "session ended" ? "会话结束" : "下一条：" + esc(x.next)} · ${cmdChip(resumeCmd(x.session))}</div></li>`; }).join("")}</ul>`
+        : '<div class="empty">暂无被落下的问题</div>');
+    html += chart("最长专注片段", "在同一件事上连续停留最久的片段。",
+      `<ul class="left">${H.focus.longest.slice(0, 10).map(x => `<li><b>${Math.round(x.minutes / 6) / 10} 小时</b> · ${x.prompts} 条提问<div class="n">${fmt(x.start)} · ${esc((sessById[x.session] || {}).project || "")} · “${esc(x.prompt)}”</div></li>`).join("")}</ul>`);
+    html += `</div><div class="bento-2">`;
+    html += chart("切换最频繁的日子", "30 分钟内在不同会话之间切换的次数。",
+      `<div class="tablewrap"><table class="data"><tr><th>日期</th><th>切换次数</th><th>会话</th><th>提问</th></tr>${H.juggling.busiest.map(d =>
+        `<tr><td>${fmt(d.day + "T12:00:00Z")}</td><td>${d.switches}</td><td>${d.sessions}</td><td>${d.prompts}</td></tr>`).join("")}</table></div>`);
+    html += (eff && eff.unfinished.length)
+      ? chart("投入较多但尚未完成", "耗时较多，却已放弃、忽略、暂缓或沉寂的想法。",
+        `<ul class="left">${eff.unfinished.slice(0, 10).map(x => `<li><b>${hours(x.minutes)}</b>${x.tokens_out ? " · " + tokens(x.tokens_out) + " tokens" : ""} · “${esc(x.title)}”<div class="n">${label(x.outcome)} · 最近 ${fmt(x.last)}</div></li>`).join("")}</ul>`)
+      : chart("投入较多但尚未完成", "耗时较多但未完成的想法。", '<div class="empty">暂无记录</div>');
     html += `</div>`;
   }
-  const moves = st.handoffs || [];
-  if (moves.length) html += chart("跨工具延续的想法", "从一个 Agent 工具流转到另一个工具继续的想法。",
-    `<div class="tablewrap"><table class="data"><tr><th>来源 → 去向</th><th>想法</th><th>已交付</th><th>待继续</th><th>最近</th></tr>${moves.map(p =>
-      `<tr><td>${esc(p.from)} → ${esc(p.to)}</td><td>${p.ideas}</td><td>${p.shipped}</td><td>${p.open}</td><td>${p.examples.slice(0, 2).map(e => `${fmt(e.at)} “${esc(e.title)}”`).join("<br>")}</td></tr>`).join("")}</table></div>`);
-  html += chart("想法持续了多久", `${H.ideas.n} 个想法，其中 ${H.ideas.multi_session} 个跨会话持续演化。`,
-    `<div class="tablewrap"><table class="data"><tr><th>状态</th><th>想法</th><th>首末间隔中位数（天）</th><th>一天内完成</th></tr>${H.ideas.by_status.map(r =>
-      `<tr><td><span class="stone s-${r.status}"></span> ${label(r.status)}</td><td>${r.n}</td><td>${r.median_days}</td><td>${pct(r.same_day, r.n)}%</td></tr>`).join("")}</table></div>`);
+
   $("#view-habits").innerHTML = html;
+  $("#view-habits").querySelectorAll("[data-htab]").forEach(btn => btn.onclick = () => {
+    habitsTab = btn.dataset.htab;
+    renderHabits();
+  });
   wireLines();
 }
 
