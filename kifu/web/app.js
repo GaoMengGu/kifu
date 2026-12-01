@@ -113,6 +113,9 @@ document.addEventListener("keydown", e => {
     } else if (k === "r") {
       e.preventDefault();
       openRenameModal(l);
+    } else if (k === "m") {
+      e.preventDefault();
+      openMergeModal(l);
     }
   }
 });
@@ -206,6 +209,7 @@ if (LIVE) {
 // ---- Main App State & Rendering ----
 let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), ARCHIVED_PROJECTS = new Set(), PROJECTS_LIST = [], H = {};
 let view = "aji";
+let sessionStage = "";
 let density = (() => { try { return localStorage.getItem("kifu-density") || "compact"; } catch (e) { return "compact"; } })();
 let drawerAnchor = null;
 let currentIdeaOrder = [];
@@ -252,34 +256,63 @@ function syncIndexes() {
   }
 }
 
+function pipelineSummaryText(pipe) {
+  if (!pipe || !pipe.sessions_total) return {text: "", warn: false, tip: "", targetStage: ""};
+  const pendingAnalyze = pipe.sessions_pending_analyze || 0;
+  const pendingLink = pipe.sessions_pending_link || 0;
+  const tip = [
+    `已同步 ${pipe.sessions_total}`,
+    `已向量化 ${pipe.sessions_embedded}/${pipe.sessions_total}`,
+    `已提炼 ${pipe.sessions_analyzed}/${pipe.sessions_total}`,
+    `已汇总 ${pipe.sessions_linked}`,
+    pendingAnalyze ? `待提炼 ${pendingAnalyze}（可点击「分析」或 Agent Skill 自主提炼）` : "",
+    pendingLink ? `待汇总 ${pendingLink}（可点击「汇总」）` : "",
+    pipe.latest_sync ? `最近同步 ${fmtDateTime(pipe.latest_sync)}` : "",
+  ].filter(Boolean).join(" · ");
+
+  if (pendingAnalyze > 0 && pendingLink > 0) {
+    return {text: `待提炼 ${pendingAnalyze} · 待汇总 ${pendingLink}`, warn: true, tip, targetStage: "pending_analyze"};
+  }
+  if (pendingAnalyze > 0) {
+    return {text: `待提炼 ${pendingAnalyze} / ${pipe.sessions_total}`, warn: true, tip, targetStage: "pending_analyze"};
+  }
+  if (pendingLink > 0) {
+    return {text: `待汇总 ${pendingLink} 条`, warn: true, tip, targetStage: "pending_link"};
+  }
+  return {text: `会话已处理 ${pipe.sessions_total}`, warn: false, tip, targetStage: ""};
+}
+
+function renderPipelinePill() {
+  const pill = $("#pipeline-pill");
+  if (!pill) return;
+  const info = pipelineSummaryText(st.pipeline);
+  if (!info.text) { pill.hidden = true; return; }
+  pill.textContent = info.text;
+  pill.className = `status-pill is-clickable desktop-only${info.warn ? " warn" : ""}`;
+  pill.title = `${info.tip}（点击跳转到会话记录）`;
+  pill.dataset.jumpStage = info.targetStage;
+  pill.hidden = false;
+}
+
 function renderStats() {
+  renderPipelinePill();
   const open = DATA.lines.filter(l => l.score > 0 && !l.mark && !l.archived);
   const marked = DATA.lines.filter(l => l.mark).length;
   const loose = open.reduce((a, l) => a + l.loose.length, 0);
-  const pipe = st.pipeline || null;
-  const sessTip = pipe
-    ? `已同步 ${pipe.sessions_total} · 已向量化 ${pipe.sessions_embedded} · 已提炼 ${pipe.sessions_analyzed} · 已汇总 ${pipe.sessions_linked}${pipe.latest_sync ? ` · 最近同步 ${fmtDateTime(pipe.latest_sync)}` : ""}`
-    : "";
-
   const parts = [
     `<span class="kpi-pill is-highlight"><b>${open.length}</b>待继续</span>`,
     `<span class="kpi-pill"><b>${loose}</b>未完成</span>`,
     `<span class="kpi-pill"><b>${st.lines || 0}</b>想法</span>`,
-    `<span class="kpi-pill" title="${esc(sessTip)}"><b>${st.sessions || 0}</b>会话</span>`,
+    `<span class="kpi-pill"><b>${st.sessions || 0}</b>会话</span>`,
     `<span class="kpi-pill"><b>${st.turns || 0}</b>提问</span>`,
   ];
-  if (pipe && pipe.sessions_pending_analyze > 0) {
-    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_analyze" title="点击查看待提炼的会话（可用「分析」或 Agent Skill 自主提炼）"><b>${pipe.sessions_pending_analyze}</b>待提炼</button>`);
-  } else if (pipe && pipe.sessions_pending_link > 0) {
-    parts.push(`<button type="button" class="kpi-pill is-warn is-clickable" data-jump-stage="pending_link" title="点击查看待汇总的会话（可点击顶部「汇总」）"><b>${pipe.sessions_pending_link}</b>待汇总</button>`);
-  }
   if (marked) parts.push(`<span class="kpi-pill"><b>${marked}</b>已标记</span>`);
   $("#stats").innerHTML = parts.join("");
 }
 
 function updateFilterBadge() {
   const active = Boolean(
-    $("#area").value || $("#tool").value || (view === "sessions" && $("#stage")?.value) ||
+    $("#area").value || $("#tool").value || (view === "sessions" && sessionStage) ||
     $("#minor").checked || $("#marked").checked || $("#show-archived")?.checked || $("#sort").value !== "score"
   );
   const dot = $("#filter-badge");
@@ -513,7 +546,7 @@ function openIdeaDrawer(anchor, orderedAnchors = null) {
     actionsEl.innerHTML = `${markButtonsHtml(l, true)}
       <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}" title="调整项目归属 (P)">调整项目<kbd>P</kbd></button>
       <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}" title="重命名想法 (R)">重命名<kbd>R</kbd></button>
-      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}">合并…</button>`;
+      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}" title="与其他想法合并 (M)">合并…<kbd>M</kbd></button>`;
     actionsEl.hidden = false;
   } else {
     actionsEl.hidden = true;
@@ -581,17 +614,27 @@ function clipLabel(str, maxPx = 210) {
 }
 
 let tlZoom = 1;
+let tlLastTrackW = 0;
 let tlSuppressClick = false;
 
-function renderTimeline(keepScrollRatio = false) {
+function renderTimeline(zoomAnchor = null) {
   const shown = DATA.lines.filter(visible);
   const scrollEl = $("#tl-scroll");
   if (!DATA.sessions.length) { $("#tl").innerHTML = '<div class="empty">还没有会话，请先点击「同步」或通过 Agent Skill 推送。</div>'; $("#tl").style.width = ""; return; }
   if (!shown.length) { $("#tl").innerHTML = '<div class="empty">暂无匹配的记录。</div>'; $("#tl").style.width = ""; return; }
 
-  const prevScrollRatio = (keepScrollRatio && scrollEl && scrollEl.scrollWidth > scrollEl.clientWidth)
-    ? (scrollEl.scrollLeft + scrollEl.clientWidth / 2) / scrollEl.scrollWidth
-    : null;
+  let anchorOffsetX = null;
+  let anchorTrackRatio = null;
+  if (zoomAnchor && scrollEl && tlLastTrackW > 0) {
+    if (typeof zoomAnchor === "object" && zoomAnchor.clientX != null) {
+      const rect = scrollEl.getBoundingClientRect();
+      anchorOffsetX = Math.max(138, Math.min(rect.width, zoomAnchor.clientX - rect.left));
+    } else {
+      anchorOffsetX = 138 + Math.max(0, scrollEl.clientWidth - 138) / 2;
+    }
+    const prevTrackX = scrollEl.scrollLeft + anchorOffsetX - 138;
+    anchorTrackRatio = Math.max(0, Math.min(1, prevTrackX / tlLastTrackW));
+  }
 
   // Fit timeline window dynamically to the CURRENTLY visible/filtered ideas.
   const minTs = Math.min(...shown.map(l => new Date(l.first).getTime()));
@@ -639,6 +682,7 @@ function renderTimeline(keepScrollRatio = false) {
 
   // Exact track width guarantees zero horizontal overflow outside the table border!
   const trackW = Math.max(availW, Math.ceil(maxContentRight) + 24);
+  tlLastTrackW = trackW;
   const niceSteps = [1, 2, 3, 7, 14, 30, 60];
   const minDaysPerTick = 68 / Math.max(pxPerDay, 0.5);
   const tickDays = niceSteps.find(s => s >= minDaysPerTick) || 60;
@@ -662,12 +706,10 @@ function renderTimeline(keepScrollRatio = false) {
   const pannable = trackW > availW + 4;
   if (scrollEl) {
     scrollEl.classList.toggle("is-pannable", pannable);
-    if (prevScrollRatio != null && pannable) {
-      scrollEl.scrollLeft = Math.max(0, Math.round(prevScrollRatio * scrollEl.scrollWidth - scrollEl.clientWidth / 2));
-    } else if (!pannable) {
+    if (!pannable) {
       scrollEl.scrollLeft = 0;
-    } else if (keepScrollRatio) {
-      scrollEl.scrollLeft = scrollEl.scrollWidth;
+    } else if (anchorTrackRatio != null && anchorOffsetX != null) {
+      scrollEl.scrollLeft = Math.max(0, Math.round(anchorTrackRatio * trackW + 138 - anchorOffsetX));
     }
   }
   const fitBtn = $("#tl-zoom-fit"), outBtn = $("#tl-zoom-out"), inBtn = $("#tl-zoom-in");
@@ -693,7 +735,7 @@ function pipeBadge(p) {
 
 function renderSessions() {
   const q = $("#q").value.trim().toLowerCase(), area = $("#area").value, tool = $("#tool").value;
-  const stage = $("#stage")?.value || "";
+  const stage = sessionStage;
   const showArchived = Boolean($("#show-archived")?.checked);
   const ideasBySession = {};
   for (const l of DATA.lines) {
@@ -701,34 +743,46 @@ function renderSessions() {
     for (const t of l.threads) (ideasBySession[t.session] ||= []).push([l, t]);
   }
 
-  // Pipeline summary bar at top of sessions view
-  const pipe = st.pipeline || null;
-  let barHtml = "";
-  if (pipe) {
-    const btnCls = (target, warn = false) =>
-      `pipe-stat is-btn${stage === target ? " is-active" : (warn ? " is-warn" : "")}`;
-    barHtml = `<div class="pipeline-bar">
-      <div class="pipeline-metrics">
-        <button type="button" class="${btnCls("")}" data-set-stage="">已同步 <b>${pipe.sessions_total}</b></button>
-        <span class="pipe-stat" title="已全部完成外部向量化的会话数">已向量化 <b>${pipe.sessions_embedded}/${pipe.sessions_total}</b></span>
-        <span class="pipe-stat" title="已由服务端大模型或 Agent Skill 完成提炼的会话数">已提炼 <b>${pipe.sessions_analyzed}/${pipe.sessions_total}</b></span>
-        <button type="button" class="${btnCls("linked")}" data-set-stage="linked">已汇总 <b>${pipe.sessions_linked}</b></button>
-        ${pipe.sessions_pending_analyze ? `<button type="button" class="${btnCls("pending_analyze", true)}" data-set-stage="pending_analyze" title="点击筛选尚未提炼的会话">待提炼 <b>${pipe.sessions_pending_analyze}</b></button>` : ""}
-        ${pipe.sessions_pending_link ? `<button type="button" class="${btnCls("pending_link", true)}" data-set-stage="pending_link" title="已提炼但尚未聚类汇总的会话（可点击顶部「汇总」）">待汇总 <b>${pipe.sessions_pending_link}</b></button>` : ""}
-      </div>
-      <div class="pipeline-sync-time">${pipe.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
-    </div>`;
-  }
-
-  const byDay = new Map();
+  // First pass: filter by area/tool/archived/search so every stage filter pill shows exact matching counts.
+  const baseMatched = [];
+  const stageCounts = {linked: 0, pending_link: 0, pending_analyze: 0, pending_embed: 0, no_threads: 0, refused: 0};
   for (const s of [...DATA.sessions].reverse()) {
     if (!area && !showArchived && ARCHIVED_PROJECTS.has(s.area)) continue;
     if (area && s.area !== area) continue;
     if (tool && s.tool !== tool) continue;
-    if (stage && (s.pipeline?.stage || "") !== stage) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();
     if (q && !q.split(/\s+/).every(w => hay.includes(w))) continue;
+    const stg = s.pipeline?.stage || "pending_analyze";
+    if (stg in stageCounts) stageCounts[stg] += 1;
+    baseMatched.push([s, ideas, stg]);
+  }
+
+  // Uniform clickable stage filter bar (every single chip filters consistently!)
+  const pipe = st.pipeline || null;
+  const stageDefs = [
+    ["", "全部", baseMatched.length, false, true],
+    ["linked", "已汇总", stageCounts.linked, false, true],
+    ["pending_link", "待汇总", stageCounts.pending_link, true, false],
+    ["pending_analyze", "待提炼", stageCounts.pending_analyze, true, false],
+    ["pending_embed", "待向量化", stageCounts.pending_embed, true, false],
+    ["no_threads", "无线索", stageCounts.no_threads, false, false],
+    ["refused", "已拒答", stageCounts.refused, true, false],
+  ];
+  const filterBtns = stageDefs
+    .filter(([key, , cnt, , always]) => always || cnt > 0 || stage === key)
+    .map(([key, name, cnt, warn]) => {
+      const cls = `pipe-stat is-btn${stage === key ? " is-active" : (warn && cnt > 0 ? " is-warn" : "")}`;
+      return `<button type="button" class="${cls}" data-set-stage="${esc(key)}">${esc(name)} <b>${cnt}</b></button>`;
+    }).join("");
+  const barHtml = `<div class="pipeline-bar">
+    <div class="pipeline-metrics" role="group" aria-label="按会话处理状态筛选">${filterBtns}</div>
+    <div class="pipeline-sync-time">${pipe?.latest_sync ? `最近同步：${esc(fmtDateTime(pipe.latest_sync))}` : "等待同步"}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</div>
+  </div>`;
+
+  const byDay = new Map();
+  for (const [s, ideas, stg] of baseMatched) {
+    if (stage && stg !== stage) continue;
     const day = fmtDay(s.started);
     if (!byDay.has(day)) byDay.set(day, []);
     byDay.get(day).push([s, ideas]);
@@ -983,10 +1037,14 @@ const hideTip = () => { $("#tip").hidden = true; };
 function openMobileMenu() {
   const analysisReady = HEALTH_INFO?.analysis_configured !== false;
   const embedLabel = HEALTH_INFO?.embed_configured ? `向量服务：${HEALTH_INFO.embed_model}` : "向量服务未配置";
+  const pipeInfo = pipelineSummaryText(st.pipeline);
   openModal({
     title: "控制台操作",
     bodyHtml: `
-      <div style="margin-bottom:12px;font-size:12.5px;color:var(--muted)">${esc(embedLabel)}</div>
+      <div style="margin-bottom:12px;font-size:12.5px;color:var(--muted);display:flex;flex-direction:column;gap:4px">
+        <div>${esc(embedLabel)}</div>
+        ${pipeInfo.text ? `<div style="color:${pipeInfo.warn ? "var(--started)" : "var(--ok)"}">处理状态：${esc(pipeInfo.text)}（${esc(pipeInfo.tip)}）</div>` : ""}
+      </div>
       <div class="sheet-actions">
         ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-pull">同步 — 拉取并扫描会话（不调模型）</button>` : ""}
         ${LIVE ? `<button type="button" class="btn btn-ghost" id="ms-link">汇总 — 重新向量聚类（免大模型 API）</button>` : ""}
@@ -1461,8 +1519,6 @@ function show(v) {
   for (const k of Object.keys(renderers)) $("#view-" + k).hidden = k !== v;
   $("#filters").hidden = v === "habits";
   $("#sort").hidden = v !== "aji";
-  const stageSel = $("#stage");
-  if (stageSel) stageSel.hidden = v !== "sessions";
   const dt = $("#density-toggle");
   if (dt) dt.hidden = v !== "aji";
   try { localStorage.setItem("kifu-view", v); } catch (e) {}
@@ -1474,7 +1530,7 @@ function wireEventsOnce() {
   appWired = true;
   document.querySelectorAll(".tabs button, .mobile-nav button").forEach(b =>
     b.addEventListener("click", () => { show(b.dataset.view); scrollTo({top: 0, behavior: "smooth"}); }));
-  ["#q", "#area", "#tool", "#stage", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
+  ["#q", "#area", "#tool", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
   document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
     applyDensity(b.dataset.density);
     if (density === "full" && drawerAnchor) closeIdeaDrawer();
@@ -1489,7 +1545,7 @@ function wireEventsOnce() {
   $("#drawer-prev")?.addEventListener("click", () => stepDrawer(-1));
   $("#drawer-next")?.addEventListener("click", () => stepDrawer(1));
 
-  // Timeline mouse drag-to-pan, mouse-wheel horizontal scroll, and pan/zoom toolbar buttons
+  // Timeline: mouse wheel zooms anchored at cursor (Shift+wheel or trackpad pans horizontally), drag pans horizontally
   const tlScroll = $("#tl-scroll");
   if (tlScroll) {
     let dragging = false, startX = 0, startLeft = 0, moved = false;
@@ -1520,14 +1576,21 @@ function wireEventsOnce() {
     };
     window.addEventListener("mouseup", endDrag);
     tlScroll.addEventListener("wheel", e => {
-      if (tlScroll.scrollWidth <= tlScroll.clientWidth + 2) return;
-      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return; // native horizontal trackpad scroll
-      const atLeft = tlScroll.scrollLeft <= 0;
-      const atRight = tlScroll.scrollLeft + tlScroll.clientWidth >= tlScroll.scrollWidth - 1;
-      if (e.shiftKey || (e.deltaY > 0 && !atRight) || (e.deltaY < 0 && !atLeft)) {
-        e.preventDefault();
-        tlScroll.scrollLeft += e.deltaY * 1.15;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return; // native horizontal trackpad swipe
+      if (e.shiftKey) {
+        if (tlScroll.scrollWidth > tlScroll.clientWidth + 2) {
+          e.preventDefault();
+          tlScroll.scrollLeft += e.deltaY * 1.15;
+        }
+        return;
       }
+      const nextZoom = e.deltaY < 0
+        ? Math.min(8, +(tlZoom * 1.25).toFixed(2))
+        : (tlZoom / 1.25 <= 1.08 ? 1 : +(tlZoom / 1.25).toFixed(2));
+      if (nextZoom === tlZoom) return; // at boundary (e.g. already fit & scrolling down) -> let page scroll naturally
+      e.preventDefault();
+      tlZoom = nextZoom;
+      renderTimeline({clientX: e.clientX});
     }, {passive: false});
   }
   $("#tl-pan-left")?.addEventListener("click", () => {
@@ -1585,7 +1648,7 @@ function wireEventsOnce() {
     }
     const jumpStage = e.target.closest("[data-jump-stage]");
     if (jumpStage) {
-      if ($("#stage")) $("#stage").value = jumpStage.dataset.jumpStage;
+      sessionStage = jumpStage.dataset.jumpStage || "";
       show("sessions");
       scrollTo({top: 0, behavior: "smooth"});
       return;
@@ -1593,7 +1656,7 @@ function wireEventsOnce() {
     const setStage = e.target.closest("[data-set-stage]");
     if (setStage) {
       const next = setStage.dataset.setStage;
-      if ($("#stage")) $("#stage").value = $("#stage").value === next ? "" : next;
+      sessionStage = (next && sessionStage === next) ? "" : next;
       renderSessions();
       updateFilterBadge();
       return;

@@ -260,6 +260,7 @@ code {
   gap: 6px;
   padding: 3px 9px;
   border-radius: 999px;
+  font: inherit;
   font-size: 11.5px;
   background: var(--chip);
   color: var(--muted);
@@ -270,7 +271,14 @@ code {
   white-space: nowrap;
 }
 .status-pill::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex: none; }
+.status-pill.warn {
+  color: var(--started);
+  border-color: color-mix(in srgb, var(--started) 45%, var(--line));
+  background: color-mix(in srgb, var(--started) 11%, transparent);
+}
 .status-pill.warn::before { background: var(--started); }
+.status-pill.is-clickable { cursor: pointer; transition: border-color .15s, background .15s; }
+.status-pill.is-clickable:hover { border-color: var(--accent); color: var(--accent); }
 
 .wrap { max-width: 1380px; margin: 0 auto; padding: 12px 20px 56px; }
 

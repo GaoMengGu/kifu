@@ -78,6 +78,7 @@
 
       <div class="topbar-actions">
         <span id="embed-pill" class="status-pill desktop-only" hidden title="外部向量化服务状态"></span>
+        <button type="button" id="pipeline-pill" class="status-pill is-clickable desktop-only" hidden title="会话同步、提炼与汇总进度"></button>
         <div class="action-group desktop-only" id="jobs" hidden>
           <button class="btn btn-ghost btn-sm" data-job="pull" title="同步归档日志并扫描入库，不调用模型">同步</button>
           <button class="btn btn-ghost btn-sm" data-job="link" title="仅使用向量化重新聚类并汇总想法（无需服务端大模型 API）">汇总</button>
@@ -141,15 +142,6 @@
         <div class="filters-controls" id="filters-controls">
           <select id="area" aria-label="按项目筛选"><option value="">全部项目</option></select>
           <select id="tool" aria-label="按工具筛选" hidden><option value="">全部工具</option></select>
-          <select id="stage" aria-label="按处理状态筛选" hidden>
-            <option value="">全部状态</option>
-            <option value="linked">已汇总</option>
-            <option value="pending_link">待汇总</option>
-            <option value="pending_analyze">待提炼</option>
-            <option value="pending_embed">待向量化</option>
-            <option value="no_threads">已提炼·无线索</option>
-            <option value="refused">已拒答</option>
-          </select>
           <select id="sort" aria-label="排序方式">
             <option value="score">按潜力分</option>
             <option value="recent">按最近活跃</option>
@@ -181,7 +173,7 @@
             <span class="chip"><span class="stone s-dropped"></span>已放弃</span>
           </div>
           <div class="tl-controls" aria-label="时间线平移与缩放">
-            <span class="tl-hint desktop-only">拖动或滚轮左右平移</span>
+            <span class="tl-hint desktop-only">滚轮缩放 · 拖动平移</span>
             <button type="button" class="btn btn-ghost btn-xs" id="tl-pan-left" title="向左平移时间线">←</button>
             <button type="button" class="btn btn-ghost btn-xs" id="tl-pan-right" title="向右平移时间线">→</button>
             <button type="button" class="btn btn-ghost btn-xs" id="tl-zoom-out" title="缩小时间跨度">−</button>
