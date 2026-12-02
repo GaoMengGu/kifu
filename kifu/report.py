@@ -235,12 +235,15 @@ def collect(con, habits_data=None):
     }
 
     archived_set = {p["name"] for p in projects if p["archived"]}
+    known_proj_set = {p["name"] for p in projects}
     active_areas = sorted(
         ({a for l in lines if l["score"] > 0 for a in l["areas"] if is_project(a)}
          | {p["name"] for p in projects if not p["archived"]})
         - archived_set
     )
     other_areas = sorted(other_areas - set(active_areas) - archived_set)
+    unassigned_ideas = sum(1 for l in lines if not any(a in known_proj_set for a in l["areas"]))
+    unassigned_sessions = sum(1 for s in sess if s["area"] not in known_proj_set)
     now_ended = con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0]
     stats = {
         "sessions": len(sess),
@@ -253,6 +256,8 @@ def collect(con, habits_data=None):
         "areas": active_areas,
         "archived_areas": sorted(p["name"] for p in projects if p["archived"]),
         "other_areas": other_areas,
+        "unassigned_ideas": unassigned_ideas,
+        "unassigned_sessions": unassigned_sessions,
         "tools": sorted({t for l in lines if l["score"] > 0 for t in l["tools"]}),
         "handoffs": handoffs(lines),
         "effort": effort_by_outcome(lines, now_ended),

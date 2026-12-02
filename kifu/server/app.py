@@ -23,6 +23,12 @@ from .routers import (
     jobs as jobs_router,
 )
 from .routers import (
+    mcp_http as mcp_http_router,
+)
+from .routers import (
+    oauth as oauth_router,
+)
+from .routers import (
     projects as projects_router,
 )
 from .routers import (
@@ -46,6 +52,8 @@ SECURITY_HEADERS = {
     ),
 }
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+# Non-cookie endpoints that authenticate via OAuth tokens / PKCE / Bearer keys rather than ambient cookies.
+NON_COOKIE_CSRF_EXEMPT = {"/mcp", "/oauth/register", "/oauth/token"}
 
 
 def _with_security_headers(response: Response) -> Response:
@@ -97,9 +105,14 @@ def create_app() -> FastAPI:
         if _hostname(request.headers.get("host", "")) not in allowed:
             return _with_security_headers(JSONResponse({"detail": "host not allowed"}, status_code=421))
         origin = request.headers.get("origin")
-        if request.method not in ("GET", "HEAD", "OPTIONS") and origin and _hostname(origin) not in allowed:
-            return _with_security_headers(JSONResponse({"detail": "cross-origin request refused"}, status_code=403))
         path = request.url.path
+        if (
+            request.method not in ("GET", "HEAD", "OPTIONS")
+            and origin
+            and path not in NON_COOKIE_CSRF_EXEMPT
+            and _hostname(origin) not in allowed
+        ):
+            return _with_security_headers(JSONResponse({"detail": "cross-origin request refused"}, status_code=403))
         if path.startswith("/api/ingest/"):
             cl = request.headers.get("content-length")
             if cl and cl.isdigit() and int(cl) > MAX_INGEST_BYTES:
@@ -128,6 +141,8 @@ def create_app() -> FastAPI:
     application.include_router(sessions_router.router)
     application.include_router(ingest_router.router)
     application.include_router(jobs_router.router)
+    application.include_router(oauth_router.router)
+    application.include_router(mcp_http_router.router)
     return application
 
 

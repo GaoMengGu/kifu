@@ -370,6 +370,8 @@ def is_project(area):
     import fnmatch
     if not area:
         return False
+    if area.startswith("/") or re.match(r"^[A-Za-z]:(?:/|$)", area):
+        return False
     cfg = config.get()
     roots = {
         re.sub(r"^(?:~|/(?:home|Users)/[^/]+|[A-Za-z]:/Users/[^/]+)/?", "", r.replace("\\", "/")).strip("/")
@@ -391,7 +393,11 @@ def moved(path):
 
 
 def area_of(project):
-    """Top-level project: tidepool/web/frontend -> tidepool."""
+    """Top-level project: tidepool/web/frontend -> tidepool; raw absolute paths stay intact."""
+    if not project:
+        return "?"
+    if project.startswith("/") or re.match(r"^[A-Za-z]:/", project):
+        return project
     return project.split("/")[0]
 
 

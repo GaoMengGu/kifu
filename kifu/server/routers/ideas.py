@@ -36,6 +36,7 @@ def lines(
     offset: int = Query(0, ge=0),
 ):
     data, sessions_by_id, _ = payload_with_meta()
+    known_projects = {p["name"] for p in data.get("projects") or []}
     items = domain.filter_lines(
         data["lines"],
         status=set(status.split(",")) if status else None,
@@ -44,6 +45,7 @@ def lines(
         marked=marked,
         area=area,
         tool=tool,
+        known_projects=known_projects,
     )
     if q:
         with managed_con() as c:

@@ -28,11 +28,10 @@ Kifu 能够汇聚来自多台设备（Linux / macOS / Windows）上 **Claude Cod
    - 提取纯标准库 `kifu/parsers/`，并通过 `scripts/build_skill_push.py` 自动打包生成零依赖单文件 [skills/kifu-sync/scripts/kifu_push.py](skills/kifu-sync/scripts/kifu_push.py)（含 `--check` CI 零漂移校验与文件解析/`zstd` 解压前置 `mtime` 过滤）。
 3. **零 Node 构建模块化 Web UI、指纹缓存与严格 CSP**
    - 前端按职责拆分为 `kifu/web/js/`（`00-core.js` 至 `09-jobs-boot.js`）10 个模块；Live 服务模式下自动生成带内容指纹的 `/assets/styles.<hash>.css` 与 `/assets/app.<hash>.js`（`immutable` 强缓存），首页 HTML 仅 **`~12KB`** 并启用严格 `script-src 'self'` CSP；`kifu report` 则内联导出带交互沙箱的独立单文件离线 HTML。
-   - 「和纸玄石」视觉体系（CSS `light-dark()` 自动适配浅色/深色/跟随系统）；提供右侧滑出详情抽屉与单键快捷键（`←/→/D/X/P/R/M/Esc`）、时间线滚轮缩放与 `Shift+滚轮`/拖拽横向移动、支持 `~`/`?` 未归类项目筛选、后台定时整理调度、项目管理与归档、以及 4 页签「设置中心」。
-4. **多设备、多 Agent 协同采集、自主提炼与跨端汇总（免服务端大模型 API）**
-   - 提供零第三方依赖的通用 Agent Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)** 与开放 `/api/ingest/*` HTTP 管线。
-   - 支持 **Mac / Windows（含 `D:\` 等非用户盘目录）/ Linux** 多台设备分别采集 8 款 Agent 日志推送至同一 Kifu 服务端：自动按 `project_roots` 统一项目名、UUID 自动去重、非 UUID 短 ID 自动按主机名防撞、Gemini 自动跨工具恢复 `projectHash`。
-   - 任意一台设备上的 **Antigravity、Claude Code、Codex、Gemini CLI、DSH** 均可拉取全库待提炼会话由 Agent 自身完成提炼与跨设备聚类归纳，零额外大模型 API 费用即可自动汇总上墙。
+   - 「和纸玄石」视觉体系（CSS `light-dark()` 自动适配浅色/深色/跟随系统）；提供右侧滑出详情抽屉与单键快捷键（`←/→/D/X/P/R/M/Esc`）、时间线滚轮缩放与 `Shift+滚轮`/拖拽横向移动、精简项目筛选（自动将未识别目录统一收拢到 **`未归类项目`** 分类供用户筛选与一键归类）、后台定时整理调度、项目管理与归档、以及 4 页签「设置中心」。
+4. **Remote MCP（支持 Google Gemini 网页/Windows 桌面端）+ 多设备协同采集（免服务端大模型 API）**
+   - 内置 **Streamable HTTP MCP（`POST /mcp`）** 与零依赖单用户 **OAuth 2.1 + PKCE (`S256`) + 动态客户端注册（DCR）**，提供 11 个工具覆盖想法查询、待分析会话提炼与跨会话聚类归纳，可直接接入 **Google Gemini 网页版 / Windows 官方桌面端**、Claude、Cursor 与 Antigravity，用现有订阅即可完成全部 AI 分析与汇总，零额外付费大模型 API。
+   - 配套零第三方依赖的通用 Agent Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)** 负责在 **Mac / Windows（含 `D:\` 等非用户盘目录）/ Linux** 多台设备上增量采集 8 款 Agent 本地日志并推送至同一 Kifu 服务端（自动按 `project_roots` 统一项目名、UUID 自动去重、非 UUID 短 ID 自动按主机名防撞、Gemini 自动跨工具恢复 `projectHash`）。
 5. **访问密钥登录门户与容器安全加固**
    - 美观的访问密钥登录页，签发带随机 nonce 的 HMAC-SHA256 `HttpOnly` 会话 Cookie（反代 HTTPS 自动加 `Secure`、支持登出单端/全端吊销与单 IP 防爆破限流）；API 支持 `Authorization: Bearer`、`X-Management-Key`、`X-API-Key` 与最小权限独立推送密钥 `KIFU_INGEST_KEY`。
    - 容器采用非 root 独立用户 `kifu (1000:1000)`、多架构 SHA-256 校验锁文件（`pip --require-hashes`）、内置 `openssh-client` 与 `HEALTHCHECK`，Compose 默认开启 `cap_drop: [ALL]`、`no-new-privileges:true` 与 `tmpfs: [/tmp]`。
@@ -55,7 +54,8 @@ Kifu 能够汇聚来自多台设备（Linux / macOS / Windows）上 **Claude Cod
 ![使用习惯](docs/habits.png)
 
 ### 深度集成与研发工具
-- **Claude Code 原生集成（`kifu install claude`）**：会话启动自动提示当前项目未完成想法、**Déjà vu** 相似旧想法提醒、会话结束自动入队增量分析，以及内置 stdio **MCP Server**（`kifu_ideas`、`kifu_idea`、`kifu_brief`、`kifu_decisions`、`kifu_why`、`kifu_mark`）。
+- **远程 & 本地双模 MCP Server（11 个工具）**：同时支持 **Streamable HTTP（`POST /mcp`）** 与 **stdio（`kifu mcp`）**。除查询类工具（`kifu_ideas`、`kifu_idea`、`kifu_brief`、`kifu_decisions`、`kifu_why`、`kifu_mark`）外，内置完整提炼与汇总工具集（`kifu_ingest_status`、`kifu_pull_pending`、`kifu_push_analysis`、`kifu_pull_links`、`kifu_push_links`），使 Gemini / Claude / Cursor / Antigravity 直接充当 Kifu 的分析与汇总大脑。
+- **Claude Code 原生集成（`kifu install claude`）**：会话启动自动提示当前项目未完成想法、**Déjà vu** 相似旧想法提醒、会话结束自动入队增量分析，以及本地 stdio MCP 注册。
 - **意图溯源（`kifu blame file:line`）**：类似 `git blame`，直接追溯写出某行代码的 AI 会话、用户原始提示词与所属想法。
 - **决策与承诺（`kifu decisions` / `kifu promises`）**：提取架构选型背后的原因，以及助手曾承诺「稍后再做」却遗忘的事项。
 - **规则沉淀与记忆体检（`kifu rules` / `kifu memory-check`）**：从反复纠正中归纳可写入 `CLAUDE.md` 的中英文规则建议，并检查失效路径与孤立记忆文件。
@@ -128,9 +128,58 @@ KIFU_CONFIG=/tmp/kifu-demo/config.toml kifu serve
 
 ---
 
+## 远程 MCP 与 Google Gemini 接入（免付费大模型 API）
+
+Kifu 采用 **「`kifu_push.py` 管多设备本地日志采集 + Remote MCP 管 AI 提炼、汇总与查询」** 的最佳分工架构：
+
+### 1. 接入 Google Gemini（网页版 & Windows 官方桌面端）
+
+Google Gemini 网页版与 Windows 官方桌面端共享云端 **Connected Apps（自定义 MCP 应用）**，不支持本地 `stdio`，需通过公网 HTTPS 访问 Kifu 的 `/mcp` 端点：
+
+1. 将 Kifu 通过 HTTPS 反向代理（Nginx / Caddy / Cloudflare Tunnel / Tailscale Funnel）映射到你的公网域名（如 `https://kifu.example.com`），并在 `deploy/config.toml` 的 `allowed_hosts` 中加入 `kifu.example.com`（若反代重写了外网地址，可选设置 `KIFU_PUBLIC_URL=https://kifu.example.com`）。
+2. 确保 `.env` 已配置强随机 `KIFU_AUTH_KEY`（Kifu 内置的 OAuth 2.1 + PKCE + 动态客户端注册会复用该密钥完成单人授权，全端退出登录或更换密钥时已签发 Token 立即失效）。
+3. 打开 **Gemini 网页版或 Windows 桌面端 → Settings → Connected Apps → Add a custom app**，填入 MCP Server URL：
+   ```text
+   https://kifu.example.com/mcp
+   ```
+4. Gemini 会自动发现 `/.well-known/oauth-protected-resource` 与 `/.well-known/oauth-authorization-server` 并跳转至 Kifu 授权页；输入你的 `KIFU_AUTH_KEY` 点击「授权连接」即可。
+5. 授权完成后，直接对 Gemini 说：
+   > *「检查一下 Kifu 里有哪些待提炼的会话，帮我分批提炼想法、决策与未完成事项并提交，然后把需要跨会话合并的聚类也归纳一下。」*
+
+### 2. 接入 Cursor / Antigravity / Claude / Open WebUI 等 MCP 客户端
+
+支持 Bearer Header 的 MCP 客户端无需走 OAuth 弹窗，可直接配置：
+
+```json
+{
+  "mcpServers": {
+    "kifu": {
+      "url": "http://你的Kifu服务地址:18765/mcp",
+      "headers": {
+        "Authorization": "Bearer 你的 KIFU_AUTH_KEY 或 KIFU_INGEST_KEY"
+      }
+    }
+  }
+}
+```
+
+### 3. 内置 11 个 MCP 工具一览
+
+| 分组 | 工具名 | 说明 |
+| --- | --- | --- |
+| **提炼与汇总** | `kifu_ingest_status` | 查看各工具会话量、待提炼会话数、待汇总簇数与目标语言 |
+| **提炼与汇总** | `kifu_pull_pending` | 按批拉取未分析会话摘要（推荐 `limit=3..5`） |
+| **提炼与汇总** | `kifu_push_analysis` | 提交 AI 提炼的 `threads` / `decisions` / `promises` 并自动向量化上墙 |
+| **提炼与汇总** | `kifu_pull_links` | 拉取跨设备/跨会话候选聚类簇 |
+| **提炼与汇总** | `kifu_push_links` | 提交聚类合并结论与判词，持久更新看板 |
+| **查询与复盘** | `kifu_ideas` / `kifu_idea` / `kifu_brief` | 按项目（支持 `__unassigned__`）或关键词检索待继续想法与续聊简报 |
+| **查询与复盘** | `kifu_decisions` / `kifu_why` / `kifu_mark` | 查历史决策与未兑现承诺、追溯代码意图、标记完成/忽略 |
+
+---
+
 ## 多设备、多 Agent 协同同步与自主提炼（`skills/kifu-sync`）
 
-Kifu 提供零第三方依赖的通用 Agent Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)**（仅需 Python 3.11+ 标准库，支持直接复制部署到任意设备），适用于 **Antigravity（反重力 CLI / IDE）、Claude Code、Codex CLI、Gemini CLI、DSH、Cline、Hermes Agent、OpenCode** 等全部 8 款工具：
+由于云端 AI（如 Gemini 网页版/桌面端）无法直接读取你各台电脑硬盘上的本地日志，Kifu 提供零第三方依赖的通用采集与同步 Skill 套件 **[skills/kifu-sync/](skills/kifu-sync/)**（仅需 Python 3.11+ 标准库，支持直接复制部署到任意设备），覆盖 **Antigravity（反重力 CLI / IDE）、Claude Code、Codex CLI、Gemini CLI、DSH、Cline、Hermes Agent、OpenCode** 全部 8 款工具：
 
 ### 典型多设备协同流程
 

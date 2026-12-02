@@ -7,7 +7,7 @@ import threading
 
 from . import config
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _init_lock = threading.Lock()
 
 SCHEMA = """
@@ -114,6 +114,10 @@ CREATE TABLE IF NOT EXISTS settings(
 -- merge: these threads are one idea. detach: this thread is an idea of its own.
 CREATE TABLE IF NOT EXISTS corrections(
   id INTEGER PRIMARY KEY, kind TEXT, keys TEXT, created TEXT);
+
+-- Dynamically registered OAuth 2.1 MCP clients (e.g. Gemini Web/Desktop, Claude Remote MCP).
+CREATE TABLE IF NOT EXISTS oauth_clients(
+  client_id TEXT PRIMARY KEY, client_secret TEXT, client_name TEXT, redirect_uris TEXT, created TEXT);
 """
 
 # Superseded objects from before 1.0.

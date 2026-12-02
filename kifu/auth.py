@@ -25,12 +25,22 @@ SESSION_COOKIE = "kifu_session"
 SESSION_TTL_REMEMBER = 30 * 86400
 SESSION_TTL_EPHEMERAL = 12 * 3600
 
-# Paths reachable before login: the SPA shell and hashed static assets hold no user data.
-PUBLIC_PATHS = {"/", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+# Paths reachable before login: the SPA shell, hashed static assets, OAuth discovery/flows, and /mcp (which sends its own RFC 9728 401 challenge).
+PUBLIC_PATHS = {
+    "/",
+    "/api/health",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/mcp",
+    "/oauth/register",
+    "/oauth/authorize",
+    "/oauth/token",
+}
 
 
 def is_public_path(path: str) -> bool:
-    return path in PUBLIC_PATHS or path.startswith("/assets/")
+    return path in PUBLIC_PATHS or path.startswith("/assets/") or path.startswith("/.well-known/")
 
 _FAIL_WINDOW = 300
 _MAX_FAILS = 10
@@ -69,6 +79,12 @@ def _sign(exp: int, key: str, nonce: str = "", epoch: str = "1") -> str:
         return f"{exp}.{nonce}.{sig}"
     sig = hmac.new(key.encode(), f"kifu-session:{exp}".encode(), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
+
+
+def current_epoch() -> str:
+    """Current session/token revocation epoch (bumped on revoke_all)."""
+    with _session_lock:
+        return _session_epoch
 
 
 def issue_session_token(remember: bool = True) -> tuple[str, int]:

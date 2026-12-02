@@ -1,0 +1,545 @@
+"""Tests for Remote Streamable HTTP MCP (/mcp), OAuth 2.1 + PKCE + DCR, and unified unassigned project filtering."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import urllib.parse
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from kifu import api, auth, config, db, domain, embed, extract, ingest, oauth
+from kifu.server import cache as server_cache
+
+
+def _pkce_pair(verifier: str = "a" * 64) -> tuple[str, str]:
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _setup_env(tmp_path, monkeypatch, *, auth_key="super-secret-kifu-key", ingest_key="ingest-only-key",
+               allowed_hosts=None):
+    db_path = tmp_path / "kifu.db"
+    cfg = config.Config(
+        data_dir=str(tmp_path),
+        backend="none",
+        embed_url="http://mock-embed.local/v1/embeddings",
+        embed_model="mock-embed",
+        language="简体中文",
+        allowed_hosts=list(allowed_hosts or []),
+    )
+    monkeypatch.setattr(config, "get", lambda: cfg)
+    if auth_key is not None:
+        monkeypatch.setenv("KIFU_AUTH_KEY", auth_key)
+    else:
+        monkeypatch.delenv("KIFU_AUTH_KEY", raising=False)
+    if ingest_key is not None:
+        monkeypatch.setenv("KIFU_INGEST_KEY", ingest_key)
+    else:
+        monkeypatch.delenv("KIFU_INGEST_KEY", raising=False)
+    monkeypatch.delenv("KIFU_PUBLIC_URL", raising=False)
+    auth.reset_rate_limits()
+    oauth.reset_state()
+    server_cache.invalidate()
+
+    def fake_embed(texts, **_kw):
+        # Deterministic vectors: "oauth"/"mcp" cluster together; "脚本" vs "正则" stay distinct.
+        out = []
+        for t in texts:
+            low = (t or "").lower()
+            if "oauth" in low or "mcp" in low or "认证" in low:
+                vec = np.array([0.98, 0.14, 0.05, 0.02], dtype=np.float32)
+            elif "正则" in low or "临时目录" in low:
+                vec = np.array([0.05, 0.08, 0.96, 0.12], dtype=np.float32)
+            else:
+                vec = np.array([0.05, 0.95, 0.08, 0.10], dtype=np.float32)
+            out.append(vec / np.linalg.norm(vec))
+        return np.stack(out, axis=0) if out else np.zeros((0, 4), dtype=np.float32)
+
+    monkeypatch.setattr(embed, "embed_texts", fake_embed)
+    return db_path
+
+
+def _rpc(client: TestClient, method: str, params: dict | None = None, *, req_id=1, headers: dict | None = None):
+    body = {"jsonrpc": "2.0", "method": method}
+    if req_id is not None:
+        body["id"] = req_id
+    if params is not None:
+        body["params"] = params
+    return client.post("/mcp", json=body, headers=headers or {})
+
+
+def test_unassigned_project_classification_and_filter(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch, auth_key=None, ingest_key=None)
+
+    assert extract.is_project("kifu") is True
+    assert extract.is_project("~") is False
+    assert extract.is_project("?") is False
+    assert extract.is_project("/tmp/scratch") is False
+    assert extract.is_project("/etc/nginx") is False
+    assert extract.is_project("D:/scratch") is False
+    assert extract.is_project("D:") is False
+    assert extract.area_of("/etc/nginx") == "/etc/nginx"
+    assert extract.area_of("") == "?"
+
+    with db.managed() as con:
+        ing = ingest.ingest_sessions(
+            con,
+            [
+                {
+                    "id": "s-proj",
+                    "tool": "claude",
+                    "cwd": "/home/ada/code/kifu",
+                    "turns": [{"ts": "2026-12-01T10:00:00Z", "prompt": "为 kifu 增加 OAuth 支持", "reply": "好的"}],
+                },
+                {
+                    "id": "s-home",
+                    "tool": "codex",
+                    "cwd": "/home/ada",
+                    "turns": [{"ts": "2026-12-01T11:00:00Z", "prompt": "临时整理一下主机目录脚本", "reply": "已完成"}],
+                },
+                {
+                    "id": "s-tmp",
+                    "tool": "gemini",
+                    "cwd": "/tmp/play",
+                    "turns": [{"ts": "2026-12-01T12:00:00Z", "prompt": "在临时目录测一个正则", "reply": "搞定"}],
+                },
+            ],
+            auto_embed=True,
+        )
+        sid_proj, sid_home, sid_tmp = ing["session_ids"]
+        ingest.ingest_analysis(
+            con,
+            {
+                "analyzer": "agent:test",
+                "analyses": [
+                    {
+                        "session_id": sid_proj,
+                        "threads": [
+                            {
+                                "title": "OAuth 支持",
+                                "kind": "feature",
+                                "status": "started",
+                                "summary": "在 kifu 中增加远程 OAuth。",
+                                "quote": "为 kifu 增加 OAuth 支持",
+                                "loose_ends": ["补测试"],
+                                "next_step": "跑 pytest",
+                            }
+                        ],
+                    },
+                    {
+                        "session_id": sid_home,
+                        "threads": [
+                            {
+                                "title": "家目录脚本整理",
+                                "kind": "chore",
+                                "status": "proposed",
+                                "summary": "整理 ~ 下杂项脚本。",
+                                "quote": "临时整理一下主机目录脚本",
+                                "loose_ends": ["归类脚本"],
+                                "next_step": "建立 bin 目录",
+                            }
+                        ],
+                    },
+                    {
+                        "session_id": sid_tmp,
+                        "threads": [
+                            {
+                                "title": "临时目录正则测试",
+                                "kind": "research",
+                                "status": "proposed",
+                                "summary": "测试一个路径匹配正则。",
+                                "quote": "在临时目录测一个正则",
+                                "loose_ends": ["验证边界"],
+                                "next_step": "写单测",
+                            }
+                        ],
+                    },
+                ],
+            },
+            auto_embed=True,
+            auto_link=True,
+        )
+
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    rep = client.get("/api/report").json()
+    assert rep["stats"]["unassigned_ideas"] == 2
+    assert rep["stats"]["unassigned_sessions"] == 2
+    assert "kifu" in rep["stats"]["areas"]
+
+    unassigned = client.get(f"/api/lines?area={domain.UNASSIGNED_AREA}&open=true").json()
+    titles = {item["title"] for item in unassigned["items"]}
+    assert titles == {"家目录脚本整理", "临时目录正则测试"}
+
+    # Explicit area=~ remains backward compatible
+    home_only = client.get("/api/lines?area=~&open=true").json()
+    assert {item["title"] for item in home_only["items"]} == {"家目录脚本整理"}
+
+    # MCP kifu_ideas supports project="__unassigned__"
+    r = _rpc(client, "tools/call", {"name": "kifu_ideas", "arguments": {"project": domain.UNASSIGNED_AREA}})
+    assert r.status_code == 200
+    payload = json.loads(r.json()["result"]["content"][0]["text"])
+    assert payload["total_open"] == 2
+    assert {i["title"] for i in payload["ideas"]} == {"家目录脚本整理", "临时目录正则测试"}
+
+
+def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch, allowed_hosts=["kifu.example.com"])
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+
+    # 1. Protocol HTTP methods & unauthenticated 401 RFC 9728 challenge
+    assert client.get("/mcp").status_code == 405
+    assert client.delete("/mcp").status_code == 204
+    assert client.options("/mcp").status_code == 204
+
+    unauth = _rpc(client, "initialize", {"protocolVersion": "2025-11-25"})
+    assert unauth.status_code == 401
+    www_auth = unauth.headers.get("www-authenticate", "")
+    assert "resource_metadata=" in www_auth
+    assert "/.well-known/oauth-protected-resource" in www_auth
+
+    # Proxy headers produce https origin in metadata and WWW-Authenticate
+    proxied = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        headers={"Host": "kifu.example.com", "X-Forwarded-Proto": "https"},
+    )
+    assert proxied.status_code == 401
+    assert 'resource_metadata="https://kifu.example.com/.well-known/oauth-protected-resource"' in proxied.headers["www-authenticate"]
+
+    # Cookie-only session MUST NOT authenticate /mcp (CSRF immunity for non-cookie endpoint)
+    login = client.post("/api/auth/login", json={"key": "super-secret-kifu-key"})
+    assert login.status_code == 200
+    cookie_only = _rpc(client, "ping")
+    assert cookie_only.status_code == 401
+
+    # 2. Metadata discovery (RFC 9728 + RFC 8414)
+    pr = client.get("/.well-known/oauth-protected-resource", headers={"Host": "kifu.example.com", "X-Forwarded-Proto": "https"})
+    assert pr.status_code == 200
+    assert pr.json()["resource"] == "https://kifu.example.com/mcp"
+    assert pr.json()["authorization_servers"] == ["https://kifu.example.com"]
+
+    as_meta = client.get("/.well-known/oauth-authorization-server", headers={"Host": "kifu.example.com", "X-Forwarded-Proto": "https"})
+    assert as_meta.status_code == 200
+    meta = as_meta.json()
+    assert meta["authorization_endpoint"] == "https://kifu.example.com/oauth/authorize"
+    assert meta["token_endpoint"] == "https://kifu.example.com/oauth/token"
+    assert meta["registration_endpoint"] == "https://kifu.example.com/oauth/register"
+    assert "S256" in meta["code_challenge_methods_supported"]
+
+    # 3. Dynamic Client Registration (RFC 7591)
+    bad_dcr = client.post("/oauth/register", json={"client_name": "Evil", "redirect_uris": ["http://evil.example/cb"]})
+    assert bad_dcr.status_code == 400
+
+    dcr = client.post(
+        "/oauth/register",
+        json={
+            "client_name": "Google Gemini",
+            "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+            "token_endpoint_auth_method": "none",
+        },
+    )
+    assert dcr.status_code == 201
+    reg = dcr.json()
+    cid = reg["client_id"]
+    assert cid.startswith("kifu_")
+    assert "client_secret" not in reg
+
+    # DB schema upgraded to version 4 and persisted oauth_clients
+    with db.managed() as con:
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert con.execute("SELECT client_name FROM oauth_clients WHERE client_id=?", (cid,)).fetchone()["client_name"] == "Google Gemini"
+
+    # 4. Authorization consent page (GET) & key verification (POST)
+    verifier, challenge = _pkce_pair("gemini-pkce-verifier-" + "x" * 40)
+    auth_qs = {
+        "response_type": "code",
+        "client_id": cid,
+        "redirect_uri": "https://gemini.google.com/oauth/callback",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": "st-123",
+        "resource": "http://127.0.0.1/mcp",
+        "scope": "mcp",
+    }
+    consent = client.get("/oauth/authorize", params=auth_qs)
+    assert consent.status_code == 200
+    assert "Google Gemini" in consent.text
+    assert "<script" not in consent.text.lower()
+
+    # Wrong key -> 401
+    bad_approve = client.post("/oauth/authorize", data={**auth_qs, "key": "wrong-key", "action": "approve"}, follow_redirects=False)
+    assert bad_approve.status_code == 401
+
+    # Deny -> 302 with access_denied
+    denied = client.post("/oauth/authorize", data={**auth_qs, "action": "deny"}, follow_redirects=False)
+    assert denied.status_code == 302
+    assert "error=access_denied" in denied.headers["location"]
+    assert "state=st-123" in denied.headers["location"]
+
+    # Approve with management key -> 302 with code
+    ok_approve = client.post("/oauth/authorize", data={**auth_qs, "key": "super-secret-kifu-key", "action": "approve"}, follow_redirects=False)
+    assert ok_approve.status_code == 302
+    loc = urllib.parse.urlsplit(ok_approve.headers["location"])
+    loc_qs = urllib.parse.parse_qs(loc.query)
+    assert loc_qs["state"] == ["st-123"]
+    code = loc_qs["code"][0]
+
+    # Wrong PKCE verifier -> 400 invalid_grant (and code is single-use, now burned)
+    bad_tok = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": cid,
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "code_verifier": "wrong-verifier-" + "y" * 40,
+        },
+    )
+    assert bad_tok.status_code == 400
+    assert bad_tok.json()["error"] == "invalid_grant"
+
+    # Re-issue code & exchange with valid PKCE verifier
+    ok_approve2 = client.post("/oauth/authorize", data={**auth_qs, "key": "super-secret-kifu-key", "action": "approve"}, follow_redirects=False)
+    code2 = urllib.parse.parse_qs(urllib.parse.urlsplit(ok_approve2.headers["location"]).query)["code"][0]
+    tok_res = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": cid,
+            "code": code2,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "code_verifier": verifier,
+        },
+    )
+    assert tok_res.status_code == 200
+    assert tok_res.headers.get("cache-control") == "no-store"
+    tokens = tok_res.json()
+    access_token = tokens["access_token"]
+    refresh_token = tokens["refresh_token"]
+    assert tokens["token_type"] == "Bearer"
+
+    # 5. Call /mcp with OAuth Bearer token (including cross-origin header from external MCP client)
+    oauth_headers = {"Authorization": f"Bearer {access_token}", "Origin": "https://gemini.google.com"}
+    init = _rpc(client, "initialize", {"protocolVersion": "2025-11-25"}, headers=oauth_headers)
+    assert init.status_code == 200
+    assert init.json()["result"]["serverInfo"]["name"] == "kifu"
+
+    notif = _rpc(client, "notifications/initialized", req_id=None, headers=oauth_headers)
+    assert notif.status_code == 202
+
+    tools_res = _rpc(client, "tools/list", headers=oauth_headers)
+    assert tools_res.status_code == 200
+    tool_names = {t["name"] for t in tools_res.json()["result"]["tools"]}
+    assert {
+        "kifu_ideas",
+        "kifu_idea",
+        "kifu_brief",
+        "kifu_decisions",
+        "kifu_why",
+        "kifu_mark",
+        "kifu_ingest_status",
+        "kifu_pull_pending",
+        "kifu_push_analysis",
+        "kifu_pull_links",
+        "kifu_push_links",
+    }.issubset(tool_names)
+
+    # 6. Refresh token flow
+    refreshed = client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "client_id": cid, "refresh_token": refresh_token},
+    )
+    assert refreshed.status_code == 200
+    new_at = refreshed.json()["access_token"]
+    assert _rpc(client, "ping", headers={"Authorization": f"Bearer {new_at}"}).status_code == 200
+
+    # 7. Revoke all sessions immediately revokes OAuth access & refresh tokens!
+    auth.revoke_session_token(None, revoke_all=True)
+    assert _rpc(client, "ping", headers={"Authorization": f"Bearer {new_at}"}).status_code == 401
+    revoked_ref = client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "client_id": cid, "refresh_token": refresh_token},
+    )
+    assert revoked_ref.status_code == 400
+
+    # 8. Direct Bearer (KIFU_INGEST_KEY) still works without OAuth
+    direct = _rpc(client, "ping", headers={"Authorization": "Bearer ingest-only-key"})
+    assert direct.status_code == 200
+
+
+def test_remote_mcp_distillation_and_consolidation_e2e(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    mcp_headers = {"Authorization": "Bearer ingest-only-key"}
+    web_headers = {"Authorization": "Bearer super-secret-kifu-key"}
+
+    # Seed two sessions on two different devices/tools working on the same idea
+    with db.managed() as con:
+        ing = ingest.ingest_sessions(
+            con,
+            [
+                {
+                    "id": "mac-sess-1",
+                    "tool": "claude",
+                    "host": "macbook-pro",
+                    "cwd": "~/code/kifu",
+                    "turns": [
+                        {
+                            "ts": "2026-12-01T10:00:00Z",
+                            "prompt": "给 Kifu 设计远程 MCP OAuth 2.1 认证，让 Gemini 网页端可以接入",
+                            "reply": "先完成 RFC 9728 和 PKCE 授权码流程草案。",
+                            "files": ["~/code/kifu/kifu/oauth.py"],
+                        }
+                    ],
+                },
+                {
+                    "id": "win-sess-2",
+                    "tool": "antigravity",
+                    "host": "win-pc",
+                    "cwd": "D:/code/kifu",
+                    "turns": [
+                        {
+                            "ts": "2026-12-02T09:00:00Z",
+                            "prompt": "继续完善 Kifu 远程 MCP OAuth 认证，补充 Streamable HTTP /mcp 端点",
+                            "reply": "已完成 /mcp 端点和 11 个工具接入，还差端到端测试。",
+                            "files": ["D:/code/kifu/kifu/server/routers/mcp_http.py"],
+                        }
+                    ],
+                },
+            ],
+            auto_embed=True,
+        )
+    sid_mac, sid_win = ing["session_ids"]
+
+    # Prime /api/report cache BEFORE MCP analysis so we verify cache invalidation works
+    before_report = client.get("/api/report", headers=web_headers).json()
+    assert len(before_report["lines"]) == 0
+
+    # Step 1: kifu_ingest_status
+    st_res = _rpc(client, "tools/call", {"name": "kifu_ingest_status", "arguments": {}}, headers=mcp_headers)
+    assert st_res.status_code == 200
+    st = json.loads(st_res.json()["result"]["content"][0]["text"])
+    assert st["pending_sessions"] == 2
+    assert st["language"] == "简体中文"
+
+    # Step 2: kifu_pull_pending
+    pend_res = _rpc(client, "tools/call", {"name": "kifu_pull_pending", "arguments": {"limit": 5}}, headers=mcp_headers)
+    pend = json.loads(pend_res.json()["result"]["content"][0]["text"])
+    assert pend["total_pending"] == 2
+    assert {s["session_id"] for s in pend["sessions"]} == {sid_mac, sid_win}
+
+    # Step 3: kifu_push_analysis (simulating Gemini distilling both sessions)
+    push_res = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyzer": "agent:gemini",
+                "analyses": [
+                    {
+                        "session_id": sid_mac,
+                        "threads": [
+                            {
+                                "title": "远程 MCP OAuth 2.1 认证设计",
+                                "kind": "idea",
+                                "status": "started",
+                                "summary": "为 Kifu 设计 OAuth 2.1 + PKCE 以便 Gemini 接入。",
+                                "first_move": 1,
+                                "last_move": 1,
+                                "quote": "给 Kifu 设计远程 MCP OAuth 2.1 认证",
+                                "loose_ends": ["实现 /mcp 端点"],
+                                "next_step": "编写 Streamable HTTP 路由",
+                                "keywords": ["mcp", "oauth"],
+                            }
+                        ],
+                        "decisions": [
+                            {
+                                "text": "内置零依赖单用户 OAuth 2.1 而非引入第三方 OAuth 库",
+                                "because": "保持容器轻量并直接复用 KIFU_AUTH_KEY",
+                                "quote": "给 Kifu 设计远程 MCP OAuth 2.1 认证",
+                            }
+                        ],
+                    },
+                    {
+                        "session_id": sid_win,
+                        "threads": [
+                            {
+                                "title": "完善远程 MCP OAuth 与 /mcp 端点",
+                                "kind": "idea",
+                                "status": "partial",
+                                "summary": "实现了 /mcp 与 11 个工具，待补全测试。",
+                                "first_move": 1,
+                                "last_move": 1,
+                                "quote": "继续完善 Kifu 远程 MCP OAuth 认证",
+                                "loose_ends": ["补充 OAuth 与 MCP 端到端测试"],
+                                "next_step": "运行 pytest 验证全流程",
+                                "keywords": ["mcp", "oauth"],
+                            }
+                        ],
+                    },
+                ],
+            },
+        },
+        headers=mcp_headers,
+    )
+    assert push_res.json()["result"]["isError"] is False
+    push_out = json.loads(push_res.json()["result"]["content"][0]["text"])
+    assert push_out["processed"] == 2
+    assert push_out["linked"] is True
+
+    # Report cache MUST have been invalidated immediately
+    mid_report = client.get("/api/report", headers=web_headers).json()
+    assert len(mid_report["lines"]) == 1
+    assert mid_report["lines"][0]["n_sessions"] == 2
+
+    # Step 4: kifu_pull_links
+    links_res = _rpc(client, "tools/call", {"name": "kifu_pull_links", "arguments": {"limit": 10}}, headers=mcp_headers)
+    links_data = json.loads(links_res.json()["result"]["content"][0]["text"])
+    assert links_data["total_pending"] == 1
+    cluster = links_data["clusters"][0]
+    assert {m["host"] for m in cluster["members"]} == {"macbook-pro", "win-pc"}
+
+    # Step 5: kifu_push_links
+    cons_res = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_links",
+            "arguments": {
+                "consolidations": [
+                    {
+                        "input_hash": cluster["input_hash"],
+                        "same_idea": True,
+                        "title": "Kifu 远程 MCP 与 OAuth 2.1 接入",
+                        "summary": "跨 Mac 与 Windows 完成了远程 MCP Streamable HTTP 端点及零依赖 OAuth 2.1 实现。",
+                        "status": "partial",
+                        "loose_ends": ["补充 OAuth 与 MCP 端到端测试"],
+                        "next_step": "运行 pytest 并验证 Gemini 授权连接",
+                        "verdict": "核心协议已就绪，补齐测试即可上线。",
+                    }
+                ]
+            },
+        },
+        headers=mcp_headers,
+    )
+    assert cons_res.json()["result"]["isError"] is False
+    cons_out = json.loads(cons_res.json()["result"]["content"][0]["text"])
+    assert cons_out["applied"] == 1
+
+    # Verify board & kifu_ideas & kifu_decisions immediately reflect consolidated output
+    after_report = client.get("/api/report", headers=web_headers).json()
+    assert after_report["lines"][0]["title"] == "Kifu 远程 MCP 与 OAuth 2.1 接入"
+    assert after_report["lines"][0]["verdict"] == "核心协议已就绪，补齐测试即可上线。"
+
+    ideas_res = _rpc(client, "tools/call", {"name": "kifu_ideas", "arguments": {}}, headers=mcp_headers)
+    ideas_data = json.loads(ideas_res.json()["result"]["content"][0]["text"])
+    assert ideas_data["total_open"] == 1
+    assert ideas_data["ideas"][0]["title"] == "Kifu 远程 MCP 与 OAuth 2.1 接入"
+
+    dec_res = _rpc(client, "tools/call", {"name": "kifu_decisions", "arguments": {"query": "OAuth"}}, headers=mcp_headers)
+    dec_data = json.loads(dec_res.json()["result"]["content"][0]["text"])
+    assert len(dec_data["items"]) == 1
+    assert "零依赖" in dec_data["items"][0]["text"]

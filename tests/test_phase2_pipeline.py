@@ -138,13 +138,15 @@ def test_tilde_project_filterable_and_timeline_shift_wheel_hint(store):
 
         filtered = client.get("/api/lines", params={"area": "~"}).json()
         assert filtered["total"] == 1 and filtered["items"][0]["anchor"] == "sess-tilde:0:abc123"
+        unassigned = client.get("/api/lines", params={"area": "__unassigned__"}).json()
+        assert any(i["anchor"] == "sess-tilde:0:abc123" for i in unassigned["items"])
 
         html = client.get("/").text
         assert "Shift+滚轮" in html
         import re
         m_js = re.search(r'src="(assets/app\.[0-9a-f]+\.js)"', html)
         assert m_js, "Live HTML must link fingerprinted app JS"
-        assert "其他 / 未归类" in client.get("/" + m_js.group(1)).text
+        assert "未归类项目" in client.get("/" + m_js.group(1)).text
 
 
 def test_offline_static_report_render_and_ci_workflow_rules(store, tmp_path):

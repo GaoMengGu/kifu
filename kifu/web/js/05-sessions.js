@@ -25,7 +25,11 @@ function renderSessions() {
   const stageCounts = {linked: 0, pending_link: 0, pending_analyze: 0, pending_embed: 0, no_threads: 0, refused: 0, archived: 0};
   for (const s of [...DATA.sessions].reverse()) {
     if (!area && !showArchived && S.archivedProjects.has(s.area)) continue;
-    if (area && s.area !== area && s.project !== area) continue;
+    if (area === UNASSIGNED_AREA) {
+      if (!isUnassignedSession(s)) continue;
+    } else if (area && s.area !== area && s.project !== area) {
+      continue;
+    }
     if (tool && s.tool !== tool) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();
@@ -84,7 +88,10 @@ function renderSessions() {
     count += items.length;
     html += `<div class="day-group"><div class="day">${day}${S.tz ? ` · ${esc(S.tz)}` : ""}</div>`;
     for (const [s, ideas, stg] of items) {
-      const projTip = s.auto_project ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}` : (s.cwd || s.project);
+      const projDisplay = isKnownProject(s.area) ? `${s.project}${S.archivedProjects.has(s.area) ? " · 归档" : ""}` : "未归类";
+      const projTip = s.auto_project
+        ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}`
+        : (isKnownProject(s.area) ? (s.cwd || s.project) : `未识别为项目（原目录：${s.cwd || s.project || "?"}）`);
       let sessStateBtns = "";
       if (stg === "no_threads" || stg === "refused") {
         sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="archived" title="标记为已归档，不再挂在无线索列表">归档</button>`
@@ -95,7 +102,7 @@ function renderSessions() {
       }
       html += `<div class="srow${stg === "archived" ? " is-archived" : ""}">
         <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
-        <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(s.project)}${S.archivedProjects.has(s.area) ? " · 归档" : ""}</span></span>
+        <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(projDisplay)}</span></span>
         <span class="ttl">
           <span>${esc(s.title || "（未命名）")}</span>
           ${pipeBadge(s.pipeline)}

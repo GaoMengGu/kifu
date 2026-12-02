@@ -1,13 +1,19 @@
 ---
 name: kifu-sync
-description: Collect all local coding-agent sessions across multiple devices (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cline, Hermes, OpenCode, or current conversation), push them to Kifu for redaction and vectorization, distill ideas/loose-ends/decisions/promises using the Agent itself (no paid LLM API required), and consolidate cross-device/cross-agent ideas to the Kifu web dashboard.
+description: Multi-device local session collector and distillation/consolidation workflow for Kifu. Works together with Kifu's Remote MCP (`/mcp`): use `kifu_push.py collect` on each machine to push local coding-agent logs (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cline, Hermes, OpenCode), then distill and consolidate ideas either via Remote MCP tools (Gemini Web/Desktop, Claude, Cursor, Antigravity) or via `kifu_push.py` CLI fallback when running offline/LAN-only.
 ---
 
 # Kifu Multi-Device & Multi-Agent Sync / Distillation Skill
 
-使用本 Skill，任何具备工具调用能力的 AI Agent（**Antigravity 反重力 CLI / IDE**、**Claude Code**、**Codex CLI**、**Gemini CLI**、**DSH** 等）都可以直接作为 Kifu 的「**跨设备会话采集器 + 智能提炼引擎**」，无需 SSH/rsync，也无需在 Kifu 服务端配置付费大模型 API，即可完成：
+本 Skill 与 Kifu 服务端内置的 **远程 MCP（`/mcp`，支持 Streamable HTTP + OAuth 2.1）** 形成**最佳互补分工**：
 
-> **多设备增量采集 8 款 Agent 日志 → 推送至 Kifu 脱敏并局部向量化 → 任意 Agent 拉取并自主提炼线索/未完成项/决策/承诺 → 跨设备/跨工具自动聚类与高质量归纳 → 实时呈现在 Kifu 网页端**
+| 层级 | 负责工具 | 职责 |
+| --- | --- | --- |
+| **本地多设备采集**（不可替代） | 本 Skill 的 `scripts/kifu_push.py collect` | 扫描各台 Windows / macOS / Linux 电脑本地硬盘上的 8 款 Agent 日志，增量推送至 Kifu 服务端脱敏并向量化 |
+| **AI 提炼、汇总与查询**（首选） | **Kifu Remote MCP（`https://<你的域名>/mcp`）** | 供 **Google Gemini（网页版 / Windows 桌面端）**、Claude、Cursor、Antigravity 直接调用 `kifu_pull_pending` / `kifu_push_analysis` / `kifu_pull_links` / `kifu_push_links` 完成提炼与跨端归纳，免付费大模型 API |
+| **纯内网/无 MCP 备选** | 本 Skill 的 `pull-pending` / `push-analysis` / `pull-links` / `push-links` | 当 Kifu 仅在局域网/Tailscale 内运行且当前 Agent 未配置 MCP 时，直接通过脚本完成同等提炼与汇总 |
+
+> **多设备增量采集 8 款 Agent 日志 → 推送至 Kifu 脱敏并局部向量化 → 通过 Remote MCP（Gemini/Claude/IDE）或本机 Agent 拉取提炼线索/未完成项/决策/承诺 → 跨设备/跨工具自动聚类与高质量归纳 → 实时呈现在 Kifu 网页端**
 
 ---
 
@@ -142,9 +148,15 @@ python3 scripts/kifu_push.py push-bundle - <<'EOF'
 EOF
 ```
 
-### 步骤 3：Agent 自主提炼待分析会话（替代服务端大模型 API）
+### 步骤 3：AI 提炼待分析会话（优先使用 Remote MCP，备选 CLI 脚本）
 
-任意一台设备上的 Agent 都可以拉取全库（包含其他设备同步上来的）待提炼会话，按批提炼：
+- **方式 A（推荐，已连接 Kifu Remote MCP 时）**：直接使用 MCP 工具完成提炼与跨会话归纳，无需落盘临时 JSON 文件（适用于 **Gemini 网页版 / Windows 桌面端**、Claude、Cursor、Antigravity）：
+  1. 调用 `kifu_ingest_status` 查看全库 `pending_sessions`、`pending_links` 与目标 `language`；
+  2. 调用 `kifu_pull_pending(limit=3..5)` 拉取待提炼会话摘要；
+  3. 阅读每条 `digest` 按 `references/schema.md` 规范提炼 `threads` / `decisions` / `promises` 后，调用 `kifu_push_analysis(analyzer="agent:<客户端名>", analyses=[...])`；
+  4. 若 `pending_links > 0`，调用 `kifu_pull_links(limit=10)` 并在判断 `same_idea` 与整理判词后调用 `kifu_push_links(consolidations=[...])`。
+
+- **方式 B（纯内网 / 未配置 MCP 时的 CLI 备选）**：任意一台设备上的 Agent 均可拉取全库（包含其他设备同步上来的）待提炼会话，按批提炼：
 
 1. 拉取待提炼会话摘要（已自动跳过网页端手动归档的会话，每次建议 `--limit 5`）：
 

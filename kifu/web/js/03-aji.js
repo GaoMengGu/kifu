@@ -19,7 +19,7 @@ function ideaDetailHtml(l, openTrail = true) {
     ${l.analyzed_project ? `<div class="renamed">已调整项目 · 原归属：“${esc(l.analyzed_project)}”</div>` : ""}
     <div class="meta">
       <span class="chip">${label(l.status)}</span>
-      ${l.areas.length ? `<span class="chip${l.archived ? " is-archived" : ""}">${l.areas.map(esc).join(", ")}${l.archived ? " · 已归档" : ""}</span>` : ""}
+      ${lineProjectChip(l, " · 已归档")}
       ${toolsHtml}
       <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
       <span>${l.n_sessions} 次会话</span>
@@ -115,7 +115,7 @@ function card(l, forceFull = false) {
       <div class="card-body">
         <div class="meta">
           <span class="chip">${label(st)}</span>
-          ${l.areas.length ? `<span class="chip${l.archived ? " is-archived" : ""}">${l.areas.map(esc).join(", ")}${l.archived ? " · 归档" : ""}</span>` : ""}
+          ${lineProjectChip(l, " · 归档")}
           ${toolsHtml}
           <span>${fmt(l.last)} · 沉寂 ${quiet} 天</span>
           ${effortChip(l.effort)}
