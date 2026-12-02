@@ -93,12 +93,28 @@ def invalidate() -> None:
         _cache.pop("etag", None)
 
 
-def cached_index_html() -> tuple[str, str]:
-    paths = [os.path.join(report.WEB_DIR, f) for f in ("index.html", "styles.css", "app.js")]
+def cached_web_bundle() -> dict:
+    paths = report.web_asset_files()
     sig = tuple((p, os.path.getmtime(p)) for p in paths if os.path.exists(p))
     with _html_lock:
         if _html_cache.get("sig") != sig:
-            html = report.render_html()
-            etag = f'"{hashlib.sha256(html.encode()).hexdigest()[:16]}"'
-            _html_cache.update(sig=sig, html=html, etag=etag)
-        return _html_cache["html"], _html_cache["etag"]
+            assets = report.web_assets()
+            css_href = f"assets/styles.{assets['css_hash']}.css"
+            js_src = f"assets/app.{assets['js_hash']}.js"
+            html = report.render_html(external_assets=(css_href, js_src))
+            etag = f'"{hashlib.sha256(html.encode("utf-8")).hexdigest()[:16]}"'
+            _html_cache.update(
+                sig=sig,
+                css=assets["css"],
+                css_hash=assets["css_hash"],
+                js=assets["js"],
+                js_hash=assets["js_hash"],
+                html=html,
+                etag=etag,
+            )
+        return dict(_html_cache)
+
+
+def cached_index_html() -> tuple[str, str]:
+    bundle = cached_web_bundle()
+    return bundle["html"], bundle["etag"]

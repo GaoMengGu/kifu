@@ -25,8 +25,12 @@ SESSION_COOKIE = "kifu_session"
 SESSION_TTL_REMEMBER = 30 * 86400
 SESSION_TTL_EPHEMERAL = 12 * 3600
 
-# Paths reachable before login: the SPA shell itself holds no data; login/status/health bootstrap the UI.
+# Paths reachable before login: the SPA shell and hashed static assets hold no user data.
 PUBLIC_PATHS = {"/", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
+
+def is_public_path(path: str) -> bool:
+    return path in PUBLIC_PATHS or path.startswith("/assets/")
 
 _FAIL_WINDOW = 300
 _MAX_FAILS = 10

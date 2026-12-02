@@ -39,7 +39,11 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; "
+        "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    ),
 }
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
@@ -100,7 +104,7 @@ def create_app() -> FastAPI:
             cl = request.headers.get("content-length")
             if cl and cl.isdigit() and int(cl) > MAX_INGEST_BYTES:
                 return _with_security_headers(JSONResponse({"detail": "ingest payload too large"}, status_code=413))
-        if path not in auth.PUBLIC_PATHS:
+        if not auth.is_public_path(path):
             allow_ingest = path.startswith("/api/ingest/")
             if auth.auth_required():
                 ip = auth.client_ip(request)
