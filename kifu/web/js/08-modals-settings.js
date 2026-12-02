@@ -1,0 +1,629 @@
+// ---- Modal Engine (with onClose & Focus Restore), Settings Center & Entity Dialogs ----
+function openModal({title, bodyHtml, footHtml = "", onOpen = null, onClose = null}) {
+  if (S.modalOnClose) {
+    const prevClose = S.modalOnClose;
+    S.modalOnClose = null;
+    try { prevClose(); } catch (e) {}
+  }
+  const backdrop = $("#modal-backdrop");
+  if (backdrop.hidden && document.activeElement instanceof HTMLElement) {
+    S.modalReturnFocus = document.activeElement;
+  }
+  S.modalOnClose = onClose;
+  $("#modal-title").textContent = title;
+  $("#modal-body").innerHTML = bodyHtml;
+  $("#modal-foot").innerHTML = footHtml;
+  $("#modal-foot").hidden = !footHtml;
+  backdrop.hidden = false;
+  if (onOpen) onOpen();
+}
+
+function closeModal(val = null) {
+  if (S.modalOnClose) {
+    const fn = S.modalOnClose;
+    S.modalOnClose = null;
+    try { fn(); } catch (e) {}
+  }
+  $("#modal-backdrop").hidden = true;
+  if (S.modalResolver) { const r = S.modalResolver; S.modalResolver = null; r(val); }
+  const prevFocus = S.modalReturnFocus;
+  S.modalReturnFocus = null;
+  if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === "function") {
+    prevFocus.focus();
+  }
+}
+
+function confirmDialog(title, message, confirmLabel = "确认") {
+  return new Promise(resolve => {
+    S.modalResolver = resolve;
+    openModal({
+      title,
+      bodyHtml: `<p class="u-dialog-msg">${esc(message)}</p>`,
+      footHtml: `<button type="button" class="btn btn-ghost" id="m-cancel">取消</button>
+                 <button type="button" class="btn btn-primary" id="m-ok">${esc(confirmLabel)}</button>`,
+      onOpen: () => {
+        $("#m-cancel").addEventListener("click", () => closeModal(false));
+        $("#m-ok").addEventListener("click", () => closeModal(true));
+        $("#m-ok").focus();
+      },
+    });
+  });
+}
+
+// ---- Unified Settings Center (General / Schedule / Projects / Agent Hub) ----
+function settingsTabsHtml(active) {
+  const tabs = [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]];
+  return `<div class="settings-tabs" role="tablist">${tabs.map(([id, name]) =>
+    `<button type="button" role="tab" data-stab="${id}" aria-selected="${active === id}">${name}</button>`
+  ).join("")}</div>`;
+}
+
+function renderSettingsGeneral(container) {
+  const theme = currentTheme();
+  const embedOk = Boolean(S.healthInfo?.embed_configured);
+  const analysisReady = S.healthInfo?.analysis_configured !== false;
+  const pipeInfo = pipelineSummaryText(S.stats.pipeline);
+
+  container.innerHTML = `
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <h3>主题外观</h3>
+        <div class="theme-segment" role="group" aria-label="选择主题颜色">
+          <button type="button" data-set-theme="auto" aria-pressed="${theme === "auto"}">跟随系统</button>
+          <button type="button" data-set-theme="light" aria-pressed="${theme === "light"}">浅色</button>
+          <button type="button" data-set-theme="dark" aria-pressed="${theme === "dark"}">深色</button>
+        </div>
+      </div>
+      <div class="settings-desc">偏好保存在当前浏览器本地，立即生效。</div>
+    </div>
+
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <h3>外部向量化服务状态</h3>
+        <span class="status-pill${embedOk ? "" : " warn"}">${embedOk ? (LIVE ? "已配置" : "演示模式") : "未配置"}</span>
+      </div>
+      <div class="u-strong-sm">${esc(S.healthInfo?.embed_model || "未配置向量模型")}</div>
+      <div class="u-break-muted">${esc(S.healthInfo?.embed_endpoint || "请在 .env 或 config.toml 的 [embeddings] 段配置外部向量服务")}</div>
+      <div class="u-row-wrap">
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-test-embed">测试向量连通性</button>
+        <span id="embed-test-res" class="u-muted-sm"></span>
+      </div>
+    </div>
+
+    <div class="settings-card">
+      <div class="settings-card-head">
+        <h3>会话处理进度与快捷任务</h3>
+        ${pipeInfo.text ? `<span class="status-pill${pipeInfo.warn ? " warn" : ""}">${esc(pipeInfo.text)}</span>` : ""}
+      </div>
+      ${pipeInfo.tip ? `<div class="settings-desc">${esc(pipeInfo.tip)}</div>` : ""}
+      <div class="u-row-wrap">
+        <button type="button" class="btn btn-ghost btn-sm" id="st-pull">同步</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="st-link">汇总</button>
+        <button type="button" class="btn btn-primary btn-sm" id="st-run" ${analysisReady ? "" : "disabled"}>分析</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="st-goto-sessions">前往会话记录</button>
+      </div>
+    </div>
+
+    ${LIVE && S.authRequired ? `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>访问密钥会话</h3>
+          <button type="button" class="btn btn-danger btn-sm" id="st-logout">退出登录</button>
+        </div>
+        <div class="settings-desc">当前浏览器已通过 <code>KIFU_AUTH_KEY</code> 验证，退出后需重新输入密钥。</div>
+      </div>
+    ` : ""}
+  `;
+
+  container.querySelectorAll("[data-set-theme]").forEach(btn => btn.addEventListener("click", () => {
+    applyTheme(btn.dataset.setTheme);
+    renderSettingsGeneral(container);
+  }));
+  $("#btn-test-embed")?.addEventListener("click", async () => {
+    const btn = $("#btn-test-embed"), out = $("#embed-test-res");
+    btn.disabled = true; out.className = "u-muted-sm"; out.textContent = "测试中…";
+    try {
+      const res = await send("POST", "api/embeddings/test", {});
+      out.className = "u-muted-sm is-ok";
+      out.textContent = `正常 · ${res.dimensions} 维 · ${res.latency_ms}ms`;
+    } catch (ex) {
+      out.className = "u-muted-sm is-danger";
+      out.textContent = ex.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $("#st-pull")?.addEventListener("click", () => { closeModal(); S.startJobKind("pull"); });
+  $("#st-link")?.addEventListener("click", () => { closeModal(); S.startJobKind("link"); });
+  $("#st-run")?.addEventListener("click", () => { closeModal(); S.startJobKind("run"); });
+  $("#st-goto-sessions")?.addEventListener("click", () => {
+    S.sessionStage = pipeInfo.targetStage || "";
+    closeModal();
+    show("sessions");
+  });
+  $("#st-logout")?.addEventListener("click", async () => {
+    closeModal();
+    try { await fetch("api/auth/logout", {method: "POST"}); } catch (e) {}
+    showAuthGate();
+  });
+}
+
+async function renderSettingsSchedule(container) {
+  container.innerHTML = '<div class="empty">正在读取定时整理配置…</div>';
+  try {
+    const sc = await apiFetch("api/schedule");
+    if (!container.isConnected || S.settingsTab !== "schedule") return;
+    const presetIntervals = [30, 60, 180, 360, 720, 1440];
+    const isCustomInterval = !presetIntervals.includes(Number(sc.interval_minutes));
+    container.innerHTML = `
+      <form id="sched-form" class="settings-card">
+        <div class="settings-card-head">
+          <h3>自动定时同步与整理</h3>
+          <label class="toggle-chip u-toggle-strong">
+            <input type="checkbox" id="sched-enabled" ${sc.enabled ? "checked" : ""}>
+            <span>启用定时任务</span>
+          </label>
+        </div>
+        <div class="settings-desc">服务在后台按计划自动拉取归档、扫描新会话并整理汇总；若此时已有手动任务在运行会自动让行。</div>
+
+        <div class="sched-grid">
+          <div class="sched-field">
+            <label for="sched-kind">整理模式</label>
+            <select id="sched-kind">
+              <option value="pull" ${sc.kind === "pull" ? "selected" : ""}>仅同步（拉取并扫描，不调模型）</option>
+              <option value="sync_link" ${sc.kind === "sync_link" ? "selected" : ""}>同步并汇总（同步 + 向量化 + 聚类，免分析 API）</option>
+              <option value="run" ${sc.kind === "run" ? "selected" : ""} ${sc.analysis_configured ? "" : "disabled"}>全量分析整理（同步 + 大模型分析 + 汇总 + Git 核实）</option>
+            </select>
+          </div>
+
+          <div class="sched-field">
+            <label for="sched-mode">触发方式</label>
+            <select id="sched-mode">
+              <option value="interval" ${sc.mode === "interval" ? "selected" : ""}>按固定间隔循环</option>
+              <option value="daily" ${sc.mode === "daily" ? "selected" : ""}>每天定时执行（${esc(sc.timezone || S.tz || "UTC")}）</option>
+            </select>
+          </div>
+
+          <div class="sched-field" id="sched-interval-wrap" ${sc.mode === "daily" ? "hidden" : ""}>
+            <label for="sched-interval">执行间隔</label>
+            <select id="sched-interval">
+              <option value="30" ${sc.interval_minutes == 30 ? "selected" : ""}>每 30 分钟</option>
+              <option value="60" ${sc.interval_minutes == 60 ? "selected" : ""}>每 1 小时</option>
+              <option value="180" ${sc.interval_minutes == 180 ? "selected" : ""}>每 3 小时（推荐）</option>
+              <option value="360" ${sc.interval_minutes == 360 ? "selected" : ""}>每 6 小时</option>
+              <option value="720" ${sc.interval_minutes == 720 ? "selected" : ""}>每 12 小时</option>
+              <option value="1440" ${sc.interval_minutes == 1440 ? "selected" : ""}>每 24 小时</option>
+              ${isCustomInterval ? `<option value="${sc.interval_minutes}" selected>每 ${sc.interval_minutes} 分钟</option>` : ""}
+            </select>
+          </div>
+
+          <div class="sched-field" id="sched-daily-wrap" ${sc.mode === "daily" ? "" : "hidden"}>
+            <label for="sched-daily-time">每日执行时间（${esc(sc.timezone || S.tz || "UTC")}）</label>
+            <input id="sched-daily-time" type="time" value="${esc(sc.daily_time || "03:00")}" required>
+          </div>
+        </div>
+
+        <div class="sched-status-box">
+          <div><span>当前状态</span><b>${sc.enabled ? "已启用" : "未启用"}</b></div>
+          <div><span>下次预计执行</span><b>${sc.next_run ? esc(fmtDateTime(sc.next_run)) : "—"}</b></div>
+          <div><span>上次自动执行</span><b>${sc.last_run ? `${esc(fmtDateTime(sc.last_run))} (${label(sc.last_status || "done")})` : "尚未运行"}</b></div>
+        </div>
+        ${sc.last_error ? `<div class="auth-error u-mt-8">上次错误：${esc(sc.last_error)}</div>` : ""}
+
+        <div class="sched-actions">
+          <button type="submit" class="btn btn-primary btn-sm" id="sched-save">保存计划</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="sched-run-now">立即试运行一次</button>
+        </div>
+      </form>
+    `;
+
+    const modeSel = $("#sched-mode");
+    modeSel.addEventListener("change", () => {
+      const isDaily = modeSel.value === "daily";
+      $("#sched-interval-wrap").hidden = isDaily;
+      $("#sched-daily-wrap").hidden = !isDaily;
+    });
+
+    $("#sched-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = $("#sched-save");
+      btn.disabled = true;
+      try {
+        const updated = await send("PUT", "api/schedule", {
+          enabled: $("#sched-enabled").checked,
+          mode: $("#sched-mode").value,
+          interval_minutes: Number($("#sched-interval").value || 180),
+          daily_time: $("#sched-daily-time").value || "03:00",
+          kind: $("#sched-kind").value,
+        });
+        if (S.healthInfo) {
+          S.healthInfo.schedule_enabled = updated.enabled;
+          S.healthInfo.schedule_next_run = updated.next_run;
+        }
+        toast(updated.enabled ? "定时整理计划已启用" : "定时整理计划已保存（未启用）", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast("保存失败：" + ex.message, "error");
+      }
+    });
+
+    $("#sched-run-now").addEventListener("click", async () => {
+      try {
+        const j = await send("POST", "api/schedule/run-now", {});
+        closeModal();
+        S.followJob(j.id);
+        toast(`已启动「${label(j.kind)}」任务`, "ok");
+      } catch (ex) { toast("启动失败：" + ex.message, "error"); }
+    });
+  } catch (ex) {
+    if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
+  }
+}
+
+function renderSettingsProjects(container) {
+  const active = S.projectsList.filter(p => !p.archived);
+  const archived = S.projectsList.filter(p => p.archived);
+  const rowHtml = p => `
+    <div class="proj-row${p.archived ? " is-archived" : ""}">
+      <div class="proj-info">
+        <div class="proj-name">
+          <span>${esc(p.name)}</span>
+          ${p.archived ? `<span class="chip is-archived">已归档</span>` : ""}
+          ${p.custom ? `<span class="chip">自定义</span>` : ""}
+        </div>
+        <div class="proj-sub">${p.sessions} 次会话 · ${p.open_ideas} 个待继续 / ${p.total_ideas} 个想法${p.note ? ` · ${esc(p.note)}` : ""}</div>
+      </div>
+      <div class="proj-ops">
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-filter="${esc(p.name)}">查看</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-proj-archive="${esc(p.name)}" data-next-arch="${p.archived ? "0" : "1"}">${p.archived ? "取消归档" : "归档"}</button>
+        ${p.custom && p.sessions === 0 && p.total_ideas === 0 ? `<button type="button" class="btn btn-danger btn-xs" data-proj-delete="${esc(p.name)}">删除</button>` : ""}
+      </div>
+    </div>
+  `;
+
+  container.innerHTML = `
+    <form id="proj-create-form" class="proj-form">
+      <input id="proj-new-name" type="text" placeholder="输入新项目名称（如 kifu、my-app）" required>
+      <input id="proj-new-note" type="text" placeholder="备注（可选）">
+      <button type="submit" class="btn btn-primary btn-sm">新建项目</button>
+    </form>
+    <div class="proj-section-title"><span>活跃项目</span><span>${active.length} 个</span></div>
+    <div class="proj-list">${active.length ? active.map(rowHtml).join("") : '<div class="u-muted-pad">暂无活跃项目</div>'}</div>
+    ${archived.length ? `
+      <div class="proj-section-title"><span>已归档项目（默认在列表中隐藏）</span><span>${archived.length} 个</span></div>
+      <div class="proj-list">${archived.map(rowHtml).join("")}</div>
+    ` : ""}
+  `;
+
+  $("#proj-create-form").addEventListener("submit", async e => {
+    e.preventDefault();
+    const name = $("#proj-new-name").value.trim();
+    const note = $("#proj-new-note").value.trim();
+    if (!name) return;
+    try {
+      await send("POST", "api/projects", {name, note});
+      await refreshReport();
+      toast(`项目「${name}」已创建`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) { toast("创建失败：" + ex.message, "error"); }
+  });
+  container.querySelectorAll("[data-proj-filter]").forEach(btn => btn.addEventListener("click", () => {
+    $("#area").value = btn.dataset.projFilter;
+    closeModal();
+    render();
+  }));
+  container.querySelectorAll("[data-proj-archive]").forEach(btn => btn.addEventListener("click", async () => {
+    const name = btn.dataset.projArchive;
+    const arch = btn.dataset.nextArch === "1";
+    btn.disabled = true;
+    try {
+      await send("PUT", `api/projects/${encodeURIComponent(name)}/archive`, {archived: arch});
+      await refreshReport();
+      toast(arch ? `已归档项目「${name}」` : `已恢复项目「${name}」`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) {
+      btn.disabled = false;
+      toast("操作失败：" + ex.message, "error");
+    }
+  }));
+  container.querySelectorAll("[data-proj-delete]").forEach(btn => btn.addEventListener("click", async () => {
+    const name = btn.dataset.projDelete;
+    btn.disabled = true;
+    try {
+      await apiFetch(`api/projects/${encodeURIComponent(name)}`, {method: "DELETE"});
+      await refreshReport();
+      toast(`已删除空项目「${name}」`, "ok");
+      renderSettingsProjects(container);
+    } catch (ex) {
+      btn.disabled = false;
+      toast("删除失败：" + ex.message, "error");
+    }
+  }));
+}
+
+async function renderSettingsAgent(container) {
+  container.innerHTML = '<div class="empty">正在加载接入状态…</div>';
+  try {
+    const info = await apiFetch("api/ingest/status");
+    if (!container.isConnected || S.settingsTab !== "agent") return;
+    const baseUrl = location.origin;
+    const toolsHtml = info.tools.length
+      ? info.tools.map(t => `<span class="chip chip-tool" data-tool="${esc(t.tool)}">${esc(t.tool)} · ${t.sessions} 次</span>`).join(" ")
+      : '<span class="u-muted-sm">尚未收到会话</span>';
+
+    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，IDE 免重启即生效）
+python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
+
+# 备选 PowerShell 环境变量（当前窗口）：
+$env:KIFU_URL = "${baseUrl}"
+$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"`;
+
+    const winRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
+python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
+
+# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 亲自提炼，免服务端大模型 API）
+python skills\\kifu-sync\\scripts\\kifu_push.py pull-pending --limit 5
+
+# 3. 回传提炼结果并自动聚类展示到网页端
+python skills\\kifu-sync\\scripts\\kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
+
+    const unixSetup = `# 推荐：一次持久化配置（写入 ~/.config/kifu-sync/config.json，权限 600）
+python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>"
+
+# 备选 bash / zsh 环境变量：
+export KIFU_URL="${baseUrl}"
+export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
+
+    const unixRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
+python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
+
+# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 亲自提炼，免服务端大模型 API）
+python3 skills/kifu-sync/scripts/kifu_push.py pull-pending --limit 5
+
+# 3. 回传提炼结果并自动聚类展示到网页端
+python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
+
+    const isWin = /Windows/i.test(navigator.userAgent || "");
+
+    container.innerHTML = `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>Agent 待提炼队列</h3>
+          <span class="u-accent-count">${info.pending_sessions} 条待提炼</span>
+        </div>
+        <div class="u-row-wrap">${toolsHtml}</div>
+      </div>
+
+      <div class="hub-section">
+        <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
+        <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
+        <div class="os-tabs" role="tablist">
+          <button type="button" role="tab" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
+          <button type="button" role="tab" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
+        </div>
+        <div id="os-panel-win" ${isWin ? "" : "hidden"}>
+          <p>Windows 如无 <code>python</code> 命令可改用 <code>py -3</code>；开启代理访问局域网或 Tailscale 时建议加 <code>--set-no-proxy</code>。</p>
+          <pre class="hub-code" data-copy>${esc(winSetup)}</pre>
+          <pre class="hub-code" data-copy>${esc(winRun)}</pre>
+        </div>
+        <div id="os-panel-unix" ${isWin ? "hidden" : ""}>
+          <pre class="hub-code" data-copy>${esc(unixSetup)}</pre>
+          <pre class="hub-code" data-copy>${esc(unixRun)}</pre>
+        </div>
+      </div>
+
+      <div class="hub-section">
+        <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
+        <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
+        <ul class="u-plain-list">
+          <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
+          <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
+          <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
+          <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
+        </ul>
+      </div>
+    `;
+
+    container.querySelectorAll(".os-tabs button").forEach(btn => btn.addEventListener("click", () => {
+      const os = btn.dataset.os;
+      container.querySelectorAll(".os-tabs button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.os === os)));
+      $("#os-panel-win").hidden = os !== "win";
+      $("#os-panel-unix").hidden = os !== "unix";
+    }));
+  } catch (ex) {
+    if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
+  }
+}
+
+function openSettingsModal(initialTab = "general") {
+  S.settingsTab = initialTab || "general";
+  const renderPanel = () => {
+    $("#modal-body").querySelectorAll("[data-stab]").forEach(b =>
+      b.setAttribute("aria-selected", String(b.dataset.stab === S.settingsTab)));
+    const panel = $("#settings-panel");
+    if (!panel) return;
+    if (S.settingsTab === "schedule") renderSettingsSchedule(panel);
+    else if (S.settingsTab === "projects") renderSettingsProjects(panel);
+    else if (S.settingsTab === "agent") renderSettingsAgent(panel);
+    else renderSettingsGeneral(panel);
+  };
+  openModal({
+    title: "设置",
+    bodyHtml: `${settingsTabsHtml(S.settingsTab)}<div id="settings-panel"></div>`,
+    footHtml: `<button type="button" class="btn btn-ghost" id="m-settings-close">关闭</button>`,
+    onOpen: () => {
+      $("#m-settings-close").addEventListener("click", () => closeModal());
+      $("#modal-body").querySelectorAll("[data-stab]").forEach(btn => btn.addEventListener("click", () => {
+        S.settingsTab = btn.dataset.stab;
+        renderPanel();
+      }));
+      renderPanel();
+    },
+  });
+}
+
+// ---- Session Inspector Modal ----
+async function inspectSession(sid) {
+  openModal({title: `会话详情 · ${sid.slice(0, 12)}`, bodyHtml: '<div class="empty">正在读取会话轮次…</div>'});
+  try {
+    const res = await apiFetch(`api/sessions/${encodeURIComponent(sid)}`);
+    const s = res.session;
+    const cached = S.sessById[s.id];
+    const turnsHtml = (res.turns || []).map(t => `
+      <div class="turn-box">
+        <div class="turn-meta">#${t.idx + 1} · ${esc(fmtDateTime(t.ts))}${t.n_tools ? ` · ${t.n_tools} 次工具调用` : ""}</div>
+        <div class="turn-prompt">${esc(t.prompt)}</div>
+        ${t.reply ? `<div class="turn-reply">${esc(t.reply.slice(0, 600))}${t.reply.length > 600 ? "…" : ""}</div>` : ""}
+      </div>
+    `).join("") || '<div class="empty">暂无轮次记录</div>';
+    openModal({
+      title: `${s.title || s.ai_title || "未命名会话"} (${s.tool || "claude"})`,
+      bodyHtml: `<div class="meta u-mt-0">
+        <span class="chip">${esc(cached?.project || s.project || "")}</span>
+        <span class="chip">${esc(s.host || "")}</span>
+        ${cached?.pipeline ? pipeBadge(cached.pipeline) : ""}
+        <span>${esc(fmtDateTime(s.started))}${S.tz ? ` (${esc(S.tz)})` : ""}</span>
+      </div>${turnsHtml}`,
+      footHtml: `<button type="button" class="btn btn-primary" data-close-modal="1">关闭</button>`,
+    });
+  } catch (ex) {
+    openModal({title: "读取失败", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
+  }
+}
+
+// ---- Project Reassignment Modal ----
+function openAssignProjectModal({kind, id, title, currentProject, autoProject}) {
+  const activeNames = S.projectsList.filter(p => !p.archived).map(p => p.name);
+  const chipsHtml = activeNames.map(name =>
+    `<button type="button" class="proj-quick-chip${name === currentProject ? " is-current" : ""}" data-pick-proj="${esc(name)}">${esc(name)}</button>`
+  ).join("");
+  openModal({
+    title: kind === "line" ? "调整想法所属项目" : "调整会话所属项目",
+    bodyHtml: `
+      <div class="u-modal-target">对象：<b>${esc(title)}</b></div>
+      <div class="field">
+        <label for="assign-proj-input">选择现有项目，或直接输入新项目名称（保存时自动创建）</label>
+        <input id="assign-proj-input" class="modal-input" type="text" value="${esc(currentProject || "")}" placeholder="输入项目名称…">
+      </div>
+      ${chipsHtml ? `<div class="proj-quick-chips">${chipsHtml}</div>` : ""}
+      ${autoProject ? `<div class="u-muted-sm">原自动识别归属：<code>${esc(autoProject)}</code></div>` : ""}
+    `,
+    footHtml: `
+      ${autoProject ? `<button type="button" class="btn btn-ghost" id="m-proj-reset">恢复自动归属</button>` : ""}
+      <button type="button" class="btn btn-ghost" id="m-cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="m-save">保存归属</button>
+    `,
+    onOpen: () => {
+      const inp = $("#assign-proj-input");
+      inp.focus(); inp.select();
+      $("#m-cancel").addEventListener("click", () => closeModal());
+      $("#modal-body").querySelectorAll("[data-pick-proj]").forEach(btn => btn.addEventListener("click", () => {
+        inp.value = btn.dataset.pickProj;
+        $("#modal-body").querySelectorAll("[data-pick-proj]").forEach(b => b.classList.toggle("is-current", b === btn));
+      }));
+      const submit = async val => {
+        const url = kind === "line"
+          ? `api/lines/${encodeURIComponent(id)}/project`
+          : `api/sessions/${encodeURIComponent(id)}/project`;
+        try {
+          await send("PUT", url, {project: val});
+          closeModal();
+          await refreshReport();
+          toast(val ? `已归属至「${val}」` : "已恢复自动项目归属", "ok");
+        } catch (ex) { toast("保存失败：" + ex.message, "error"); }
+      };
+      $("#m-save").addEventListener("click", () => submit(inp.value.trim()));
+      $("#m-proj-reset")?.addEventListener("click", () => submit(""));
+      inp.addEventListener("keydown", e => { if (e.key === "Enter") submit(inp.value.trim()); });
+    },
+  });
+}
+
+// ---- Rename & Merge Modals ----
+function openRenameModal(l) {
+  openModal({
+    title: "重命名想法",
+    bodyHtml: `
+      <div class="field">
+        <label for="rename-input">想法名称（留空则恢复模型分析的原名）</label>
+        <input id="rename-input" class="modal-input" type="text" value="${esc(l.title)}">
+      </div>
+    `,
+    footHtml: `<button type="button" class="btn btn-ghost" id="m-cancel">取消</button>
+               <button type="button" class="btn btn-primary" id="m-save">保存</button>`,
+    onOpen: () => {
+      const inp = $("#rename-input");
+      inp.focus(); inp.select();
+      $("#m-cancel").addEventListener("click", () => closeModal());
+      const save = async () => {
+        try {
+          const updated = await send("PUT", `api/lines/${encodeURIComponent(l.anchor)}/title`, {title: inp.value});
+          Object.assign(l, {title: updated.title, analyzed_title: updated.analyzed_title});
+          closeModal(); render();
+          if (S.drawerAnchor === l.anchor) openIdeaDrawer(l.anchor);
+          toast("名称已更新", "ok");
+        } catch (ex) { toast("保存失败：" + ex.message, "error"); }
+      };
+      $("#m-save").addEventListener("click", save);
+      inp.addEventListener("keydown", e => { if (e.key === "Enter") save(); });
+    },
+  });
+}
+
+function openMergeModal(l) {
+  let timer = null;
+  let ctrl = null;
+  let seq = 0;
+  openModal({
+    title: `合并想法：“${l.title}”`,
+    bodyHtml: `
+      <div class="field">
+        <label for="merge-q">输入目标想法的关键词进行搜索</label>
+        <input id="merge-q" class="modal-input" type="search" placeholder="输入关键词搜索要合并的目标想法…">
+      </div>
+      <div id="merge-results" class="merge-list"></div>
+    `,
+    footHtml: `<button type="button" class="btn btn-ghost" id="m-cancel">关闭</button>`,
+    onClose: () => {
+      clearTimeout(timer);
+      if (ctrl) { ctrl.abort(); ctrl = null; }
+    },
+    onOpen: () => {
+      $("#m-cancel").addEventListener("click", () => closeModal());
+      const inp = $("#merge-q"), box = $("#merge-results");
+      inp.focus();
+      const search = async () => {
+        const q = inp.value.trim();
+        if (ctrl) { ctrl.abort(); ctrl = null; }
+        if (!q) { box.innerHTML = ""; return; }
+        const reqId = ++seq;
+        ctrl = new AbortController();
+        try {
+          const found = await apiFetch(`api/lines?q=${encodeURIComponent(q)}&limit=8`, {signal: ctrl.signal});
+          if (reqId !== seq || !box.isConnected) return;
+          const items = (found.items || []).filter(x => x.anchor !== l.anchor);
+          box.innerHTML = items.length
+            ? items.map(t => `<button type="button" class="merge-item" data-into="${esc(t.anchor)}">
+                <div class="merge-item-title"><span class="stone s-${safeStatus(t.status)}"></span>${esc(t.title)}</div>
+                <div class="merge-item-sub">${esc(t.project)} · ${label(t.status)} · ${t.n_sessions} 次会话</div>
+              </button>`).join("")
+            : '<div class="u-muted-pad">没有找到其他匹配的想法。</div>';
+          box.querySelectorAll(".merge-item").forEach(btn => btn.addEventListener("click", async () => {
+            try {
+              const res = await send("POST", `api/lines/${encodeURIComponent(l.anchor)}/merge`, {into: btn.dataset.into});
+              closeModal();
+              if (res.job) S.followJob(res.job.id);
+              else await refreshReport();
+              toast("已提交合并，正在重新汇总…", "ok");
+            } catch (ex) { toast("合并失败：" + ex.message, "error"); }
+          }));
+        } catch (ex) {
+          if (ex.name === "AbortError" || reqId !== seq || !box.isConnected) return;
+          box.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
+        }
+      };
+      inp.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(search, 220); });
+    },
+  });
+}

@@ -37,7 +37,7 @@ Upstream = "https://github.com/gweber/kifu"
 include = ["kifu*"]
 
 [tool.setuptools.package-data]
-kifu = ["report.html", "web/*"]
+kifu = ["web/*", "web/js/*"]
 
 [tool.ruff]
 line-length = 120

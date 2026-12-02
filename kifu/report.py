@@ -1,5 +1,6 @@
 """Stage 5: the data behind the web app, and a static self-contained export of it."""
 import datetime as dt
+import hashlib
 import json
 import os
 import shlex
@@ -9,8 +10,20 @@ from . import analyze, config, habits, notes, verify
 from .extract import area_of, is_project
 from .link import thread_key
 
-TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "report.html")
 WEB_DIR = os.path.join(os.path.dirname(__file__), "web")
+JS_DIR = os.path.join(WEB_DIR, "js")
+JS_MODULES = (
+    "00-core.js",
+    "01-api.js",
+    "02-format.js",
+    "03-aji.js",
+    "04-timeline.js",
+    "05-sessions.js",
+    "06-habits.js",
+    "07-drawer.js",
+    "08-modals-settings.js",
+    "09-jobs-boot.js",
+)
 
 
 def _session_pipeline(s, move_stats, analyzed_map, thread_stats, sess_marks=None):
@@ -459,30 +472,71 @@ def _activity(check):
                                   "missing_files")}
 
 
-def render_html(data_json: str | None = None) -> str:
-    """Assemble the web UI HTML. Inlines kifu/web/ assets so static exports stay single-file."""
-    index_path = os.path.join(WEB_DIR, "index.html")
-    if os.path.isfile(index_path):
-        with open(index_path, encoding="utf-8") as fh:
-            html = fh.read()
-        css_path = os.path.join(WEB_DIR, "styles.css")
-        js_path = os.path.join(WEB_DIR, "app.js")
-        if os.path.isfile(css_path):
-            with open(css_path, encoding="utf-8") as fh:
-                html = html.replace("/*__KIFU_CSS__*/", fh.read(), 1)
-        if os.path.isfile(js_path):
-            with open(js_path, encoding="utf-8") as fh:
-                html = html.replace("/*__KIFU_JS__*/", fh.read(), 1)
-    else:
-        with open(TEMPLATE_PATH, encoding="utf-8") as fh:
-            html = fh.read()
+def web_asset_files() -> list[str]:
+    """Return all web template/CSS/JS source file paths in deterministic order."""
+    return [
+        os.path.join(WEB_DIR, "index.html"),
+        os.path.join(WEB_DIR, "styles.css"),
+        *[os.path.join(JS_DIR, name) for name in JS_MODULES],
+    ]
+
+
+def assemble_css() -> str:
+    with open(os.path.join(WEB_DIR, "styles.css"), encoding="utf-8") as fh:
+        return fh.read()
+
+
+def assemble_js() -> str:
+    """Concatenate ordered zero-build JS modules inside one top-level async IIFE."""
+    parts = ["(async () => {"]
+    for name in JS_MODULES:
+        with open(os.path.join(JS_DIR, name), encoding="utf-8") as fh:
+            parts.append(f"/* ==== {name} ==== */\n{fh.read().rstrip()}")
+    parts.append("})();\n")
+    return "\n\n".join(parts)
+
+
+def web_assets() -> dict[str, str]:
+    """Assemble CSS/JS bundles and compute short SHA-256 content fingerprints."""
+    css = assemble_css()
+    js = assemble_js()
+    return {
+        "css": css,
+        "css_hash": hashlib.sha256(css.encode("utf-8")).hexdigest()[:12],
+        "js": js,
+        "js_hash": hashlib.sha256(js.encode("utf-8")).hexdigest()[:12],
+    }
+
+
+def render_html(
+    data_json: str | None = None,
+    *,
+    external_assets: tuple[str, str] | None = None,
+) -> str:
+    """Assemble the web UI HTML.
+
+    - Live server mode (`external_assets=(css_href, js_src)`): links fingerprinted
+      `/assets/*` files so HTML stays ~11KB and satisfies strict `script-src 'self'` CSP.
+    - Offline export mode (`data_json` provided or `external_assets=None`): inlines CSS
+      and assembled JS into a standalone single-file HTML document.
+    """
+    with open(os.path.join(WEB_DIR, "index.html"), encoding="utf-8") as fh:
+        html = fh.read()
+    if external_assets is not None and data_json is None:
+        css_href, js_src = external_assets
+        html = html.replace("<style>\n/*__KIFU_CSS__*/\n</style>", f'<link rel="stylesheet" href="{css_href}">', 1)
+        html = html.replace("<script>\n/*__KIFU_JS__*/\n</script>", f'<script src="{js_src}" defer></script>', 1)
+        return html
+    html = html.replace("/*__KIFU_CSS__*/", assemble_css(), 1)
+    html = html.replace("/*__KIFU_JS__*/", assemble_js(), 1)
     if data_json is not None:
-        html = html.replace("/*__KIFU_DATA__*/null", data_json, 1)
+        safe_json = data_json.replace("</", "<\\/")
+        html = html.replace("/*__KIFU_DATA__*/null", safe_json, 1)
     return html
 
 
 def render(con, out_path):
-    data = json.dumps(collect(con), ensure_ascii=False).replace("</", "<\\/")
+    data = json.dumps(collect(con), ensure_ascii=False)
     html = render_html(data)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:

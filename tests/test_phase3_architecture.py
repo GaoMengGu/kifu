@@ -45,7 +45,7 @@ def test_unified_chinese_project_description_matches_readme():
 
 
 def test_offline_demo_sandbox_exposes_full_interactive_ui():
-    app_js = (REPO / "kifu" / "web" / "app.js").read_text(encoding="utf-8")
+    app_js = report.assemble_js()
     assert "function demoApi(" in app_js
     assert "if (!LIVE) return demoApi(url, opts);" in app_js
     # Interactive controls must no longer be stripped out in offline Demo mode.

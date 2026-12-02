@@ -7,7 +7,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response
 
 from ... import auth, config, embed
-from ..cache import cached_index_html
+from ..cache import cached_index_html, cached_web_bundle
 from ..deps import etag_matches, managed_con
 from ..jobs import current_job_summary
 from ..scheduler import load_schedule
@@ -22,6 +22,30 @@ def index(request: Request):
     if etag_matches(request, etag):
         return Response(status_code=304, headers=headers)
     return HTMLResponse(content=html, headers=headers)
+
+
+@router.get("/assets/styles.{digest}.css", include_in_schema=False)
+def asset_css(digest: str, request: Request):
+    bundle = cached_web_bundle()
+    if digest != bundle["css_hash"]:
+        raise HTTPException(404, "asset not found")
+    etag = f'"{digest}"'
+    headers = {"ETag": etag, "Cache-Control": "public, max-age=31536000, immutable"}
+    if etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=bundle["css"], media_type="text/css; charset=utf-8", headers=headers)
+
+
+@router.get("/assets/app.{digest}.js", include_in_schema=False)
+def asset_js(digest: str, request: Request):
+    bundle = cached_web_bundle()
+    if digest != bundle["js_hash"]:
+        raise HTTPException(404, "asset not found")
+    etag = f'"{digest}"'
+    headers = {"ETag": etag, "Cache-Control": "public, max-age=31536000, immutable"}
+    if etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=bundle["js"], media_type="application/javascript; charset=utf-8", headers=headers)
 
 
 @router.get("/api/auth/status", summary="Check whether access-key authentication is enabled and active")
