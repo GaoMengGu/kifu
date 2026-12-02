@@ -228,7 +228,7 @@ if (LIVE) {
 }
 
 // ---- Main App State & Rendering ----
-let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), ARCHIVED_PROJECTS = new Set(), PROJECTS_LIST = [], H = {};
+let sessById = {}, lineById = {}, st = {}, PROJECTS = new Set(), ARCHIVED_PROJECTS = new Set(), OTHER_AREAS = new Set(), PROJECTS_LIST = [], H = {};
 let view = "aji";
 let sessionStage = "";
 let density = (() => { try { return localStorage.getItem("kifu-density") || "compact"; } catch (e) { return "compact"; } })();
@@ -250,14 +250,27 @@ function syncIndexes() {
   PROJECTS_LIST = DATA.projects || [];
   PROJECTS = new Set(st.areas || []);
   ARCHIVED_PROJECTS = new Set(st.archived_areas || []);
+  OTHER_AREAS = new Set(st.other_areas || []);
+  for (const l of DATA.lines || []) {
+    for (const a of l.areas || []) {
+      if (a && !PROJECTS.has(a) && !ARCHIVED_PROJECTS.has(a)) OTHER_AREAS.add(a);
+    }
+  }
+  for (const s of DATA.sessions || []) {
+    if (s.area && !PROJECTS.has(s.area) && !ARCHIVED_PROJECTS.has(s.area)) OTHER_AREAS.add(s.area);
+  }
 
+  const areaLabel = a => a === "~" ? "~（主目录 / 未归类）" : a === "?" ? "?（未知目录）" : a;
   const areaSel = $("#area"), curArea = areaSel.value;
   const activeOpts = [...PROJECTS].map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
+  const otherOpts = OTHER_AREAS.size
+    ? `<optgroup label="其他 / 未归类">${[...OTHER_AREAS].sort().map(a => `<option value="${esc(a)}">${esc(areaLabel(a))}</option>`).join("")}</optgroup>`
+    : "";
   const archivedOpts = ARCHIVED_PROJECTS.size
     ? `<optgroup label="已归档项目">${[...ARCHIVED_PROJECTS].map(a => `<option value="${esc(a)}">${esc(a)}（已归档）</option>`).join("")}</optgroup>`
     : "";
-  areaSel.innerHTML = '<option value="">全部项目</option>' + activeOpts + archivedOpts;
-  if (PROJECTS.has(curArea) || ARCHIVED_PROJECTS.has(curArea)) areaSel.value = curArea;
+  areaSel.innerHTML = '<option value="">全部项目</option>' + activeOpts + otherOpts + archivedOpts;
+  if (PROJECTS.has(curArea) || OTHER_AREAS.has(curArea) || ARCHIVED_PROJECTS.has(curArea)) areaSel.value = curArea;
 
   const archWrap = $("#archived-toggle-wrap");
   if (archWrap) {
@@ -346,7 +359,7 @@ function visible(l) {
   const q = $("#q").value.trim().toLowerCase();
   const area = $("#area").value, tool = $("#tool").value;
   if (!area && !$("#show-archived")?.checked && l.archived) return false;
-  if (area && !l.areas.includes(area)) return false;
+  if (area && !l.areas.includes(area) && l.project !== area) return false;
   if (tool && !(l.tools || []).includes(tool)) return false;
   if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) return false;
   if (!q) return true;
@@ -769,7 +782,7 @@ function renderSessions() {
   const stageCounts = {linked: 0, pending_link: 0, pending_analyze: 0, pending_embed: 0, no_threads: 0, refused: 0, archived: 0};
   for (const s of [...DATA.sessions].reverse()) {
     if (!area && !showArchived && ARCHIVED_PROJECTS.has(s.area)) continue;
-    if (area && s.area !== area) continue;
+    if (area && s.area !== area && s.project !== area) continue;
     if (tool && s.tool !== tool) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();

@@ -60,16 +60,21 @@ def compute(con):
     threads = collections.defaultdict(list)
     for th in con.execute("SELECT id, session_id, first_turn, last_turn, kind, status, title FROM threads"):
         threads[th["session_id"]].append(th)
-    vectors = _move_vectors(con)
+    by_session = collections.defaultdict(list)
+    for t in turns:
+        by_session[t["session_id"]].append(t)
+    # Only load move vectors for sessions that have turns not covered by analyzed threads.
+    needed_sessions = {
+        sid for sid, ts_ in by_session.items()
+        if any(thread_of(threads[sid], t["idx"]) is None for t in ts_)
+    }
+    vectors = _move_vectors(con, needed_sessions)
 
     now = dt.datetime.now(config.get().tz).astimezone(config.get().tz)
     out = {"generated": now.isoformat(timespec="minutes"), "timezone": config.get().timezone or str(now.tzinfo),
            "n_prompts": len(turns)}
     out["rhythm"] = rhythm(turns)
     out["weeks"] = weeks(con, turns, sessions)
-    by_session = collections.defaultdict(list)
-    for t in turns:
-        by_session[t["session_id"]].append(t)
     out["focus"] = focus(by_session, threads, vectors)
     out["latency"] = latency(by_session)
     out["juggling"] = juggling(turns)
@@ -156,12 +161,25 @@ def weeks(con, turns, sessions):
     return result
 
 
-def _move_vectors(con):
+def _move_vectors(con, session_ids=None):
     """(session_id, turn idx) -> normalized vector of the move containing that turn."""
     out = {}
-    for m in con.execute("SELECT m.session_id, m.first_idx, m.last_idx, v.vec FROM moves m JOIN vectors v ON v.text_hash=m.text_hash"):
+    if session_ids is not None:
+        if not session_ids:
+            return out
+        ids = sorted(session_ids)
+        rows = []
+        for i in range(0, len(ids), 400):
+            batch = ids[i:i + 400]
+            ph = ",".join("?" * len(batch))
+            rows.extend(con.execute(
+                f"SELECT m.session_id, m.first_idx, m.last_idx, v.vec FROM moves m JOIN vectors v ON v.text_hash=m.text_hash "
+                f"WHERE m.session_id IN ({ph})", batch))
+    else:
+        rows = con.execute("SELECT m.session_id, m.first_idx, m.last_idx, v.vec FROM moves m JOIN vectors v ON v.text_hash=m.text_hash")
+    for m in rows:
         v = np.frombuffer(m["vec"], dtype=np.float32)
-        norm = np.linalg.norm(v)
+        norm = float(np.linalg.norm(v))
         if norm > 0:
             v = v / norm
         for i in range(m["first_idx"], m["last_idx"] + 1):
@@ -186,7 +204,7 @@ def _same_topic(sid, a, b, session_threads, vectors):
     if ta is not None and tb is not None:
         return ta["id"] == tb["id"]
     va, vb = vectors.get((sid, a["idx"])), vectors.get((sid, b["idx"]))
-    if va is None or vb is None:
+    if va is None or vb is None or va.shape != vb.shape:
         return True
     return float(va @ vb) >= SWITCH_SIM
 

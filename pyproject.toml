@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kifu"
-version = "0.4.1"
-description = "Find the ideas you left behind in your coding-agent sessions (Claude Code, Codex, Gemini CLI, Cline, Hermes, OpenCode): loose ends, where each idea moved, and how you work."
+version = "0.0.1"
+description = "棋谱（Kifu）：AI 编程会话归档、未完成想法追踪、多 Agent 汇总与工作习惯分析控制台（支持 Claude Code、Codex、Gemini CLI、Antigravity、Cline、Hermes、OpenCode、DSH）。"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Taro" }]
@@ -19,10 +19,10 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Topic :: Software Development",
 ]
-dependencies = ["httpx>=0.27", "numpy>=1.26", "scikit-learn>=1.4"]
+dependencies = ["httpx>=0.27", "numpy>=1.26"]
 
 [project.optional-dependencies]
-web = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+web = ["fastapi>=0.110", "uvicorn>=0.29", "httptools>=0.6"]
 dev = ["pytest>=8", "fastapi>=0.110", "uvicorn>=0.29", "ruff>=0.5"]
 
 [project.scripts]

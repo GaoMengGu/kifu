@@ -5,6 +5,8 @@ A move is one substantive prompt plus the short confirmations that follow it
 the analyzer reads; their embeddings let `habits` tell a topic switch from a
 follow-up when no analyzed thread covers a turn.
 """
+import collections
+import datetime as dt
 import hashlib
 import re
 import time
@@ -19,6 +21,7 @@ CREATE TABLE IF NOT EXISTS moves(
   id INTEGER PRIMARY KEY, session_id TEXT, first_idx INT, last_idx INT, ts_first TEXT, ts_last TEXT,
   prompts TEXT, reply_tail TEXT, n_writes INT, n_commits INT, text_hash TEXT);
 CREATE INDEX IF NOT EXISTS moves_session_idx ON moves(session_id, first_idx);
+CREATE TABLE IF NOT EXISTS moved_sessions(session_id TEXT PRIMARY KEY, digest_hash TEXT);
 CREATE TABLE IF NOT EXISTS vectors(text_hash TEXT PRIMARY KEY, vec BLOB);
 """
 
@@ -62,25 +65,82 @@ def move_text(prompts, reply_tail):
     return f"{prompts[:2000]}\n---\n{reply_tail[-900:]}"
 
 
+def record_signature(con, dim: int) -> None:
+    """Persist the active embedding model & vector dimension so model switches are detected safely."""
+    if dim <= 0:
+        return
+    sig = f"{config.get().embed_model}:{dim}"
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    try:
+        con.execute("INSERT OR REPLACE INTO settings(key, value, updated) VALUES ('embed_signature', ?, ?)", (sig, now))
+    except Exception:
+        pass
+
+
+def dominant_dim(con, vecs: list[np.ndarray]) -> int:
+    """Pick the active vector dimension (prefers recorded embed_signature when present, else majority)."""
+    if not vecs:
+        return 0
+    counts = collections.Counter(v.shape[0] for v in vecs if v.ndim == 1 and v.shape[0] > 0)
+    if not counts:
+        return 0
+    try:
+        row = con.execute("SELECT value FROM settings WHERE key='embed_signature'").fetchone()
+        if row and row["value"] and ":" in row["value"]:
+            rec_dim = int(row["value"].rsplit(":", 1)[1])
+            if rec_dim in counts:
+                return rec_dim
+    except Exception:
+        pass
+    return counts.most_common(1)[0][0]
+
+
 def build_moves(con, session_ids=None):
     if con.execute("PRAGMA user_version").fetchone()[0] == 0:
         con.executescript(SCHEMA)
     if session_ids is None:
-        con.execute("DELETE FROM moves")
-        sessions = [r["id"] for r in con.execute("SELECT id FROM sessions WHERE automated=0 ORDER BY started")]
-        ev_rows = con.execute("SELECT session_id, turn_idx, kind FROM evidence "
-                              "WHERE turn_idx IS NOT NULL AND kind IN ('write','commit')")
+        all_sessions = {
+            r["id"]: r["digest_hash"] or ""
+            for r in con.execute("SELECT id, digest_hash FROM sessions WHERE automated=0 ORDER BY started")
+        }
+        tracked = {r["session_id"]: r["digest_hash"] or "" for r in con.execute("SELECT session_id, digest_hash FROM moved_sessions")}
+        have_moves = {r["session_id"] for r in con.execute("SELECT DISTINCT session_id FROM moves")}
+        # Remove moves for deleted or now-automated sessions.
+        stale_ids = [sid for sid in (set(tracked) | have_moves) if sid not in all_sessions]
+        if stale_ids:
+            ph = ",".join("?" * len(stale_ids))
+            con.execute(f"DELETE FROM moves WHERE session_id IN ({ph})", stale_ids)
+            con.execute(f"DELETE FROM moved_sessions WHERE session_id IN ({ph})", stale_ids)
+        # Incrementally rebuild only sessions whose digest changed or whose moves were cleared/missing.
+        dirty = [
+            sid for sid, dig in all_sessions.items()
+            if tracked.get(sid) != dig or (sid not in have_moves and sid not in tracked)
+        ]
+        if not dirty:
+            if stale_ids:
+                con.commit()
+            return con.execute("SELECT COUNT(*) FROM moves").fetchone()[0]
+        ph = ",".join("?" * len(dirty))
+        con.execute(f"DELETE FROM moves WHERE session_id IN ({ph})", dirty)
+        sessions = dirty
+        digests = {sid: all_sessions[sid] for sid in dirty}
+        ev_rows = con.execute(
+            f"SELECT session_id, turn_idx, kind FROM evidence "
+            f"WHERE turn_idx IS NOT NULL AND kind IN ('write','commit') AND session_id IN ({ph})", dirty)
     else:
         ids = list(dict.fromkeys(session_ids))
         if not ids:
             return 0
-        placeholders = ",".join("?" * len(ids))
-        con.execute(f"DELETE FROM moves WHERE session_id IN ({placeholders})", ids)
-        sessions = [r["id"] for r in con.execute(
-            f"SELECT id FROM sessions WHERE automated=0 AND id IN ({placeholders}) ORDER BY started", ids)]
+        ph = ",".join("?" * len(ids))
+        con.execute(f"DELETE FROM moves WHERE session_id IN ({ph})", ids)
+        con.execute(f"DELETE FROM moved_sessions WHERE session_id IN ({ph})", ids)
+        rows = con.execute(
+            f"SELECT id, digest_hash FROM sessions WHERE automated=0 AND id IN ({ph}) ORDER BY started", ids).fetchall()
+        sessions = [r["id"] for r in rows]
+        digests = {r["id"]: r["digest_hash"] or "" for r in rows}
         ev_rows = con.execute(
             f"SELECT session_id, turn_idx, kind FROM evidence "
-            f"WHERE turn_idx IS NOT NULL AND kind IN ('write','commit') AND session_id IN ({placeholders})", ids)
+            f"WHERE turn_idx IS NOT NULL AND kind IN ('write','commit') AND session_id IN ({ph})", ids)
     evidence = {}
     for e in ev_rows:
         evidence.setdefault((e["session_id"], e["turn_idx"]), []).append(e["kind"])
@@ -109,8 +169,9 @@ def build_moves(con, session_ids=None):
         if cur:
             _insert_move(con, cur)
             n += 1
+        con.execute("INSERT OR REPLACE INTO moved_sessions(session_id, digest_hash) VALUES (?,?)", (sid, digests[sid]))
     con.commit()
-    return n
+    return con.execute("SELECT COUNT(*) FROM moves").fetchone()[0] if session_ids is None else n
 
 
 def _insert_move(con, m):
@@ -127,7 +188,17 @@ def _insert_move(con, m):
 embedder = None
 
 
-def embed_texts(texts, batch=32):
+def _retry_delay(resp, default: float = 2.0) -> float:
+    raw = resp.headers.get("retry-after") if getattr(resp, "headers", None) else None
+    if raw:
+        try:
+            return max(0.5, min(30.0, float(raw)))
+        except ValueError:
+            pass
+    return default
+
+
+def embed_texts(texts, batch=32, client=None):
     """Vectors from any user-deployed OpenAI-compatible /v1/embeddings endpoint (Ollama, vLLM, LiteLLM, OpenAI, etc.)."""
     if not texts:
         return np.zeros((0, 0), dtype=np.float32)
@@ -145,15 +216,18 @@ def embed_texts(texts, batch=32):
     out = []
     api_key = cfg.embed_api_key_value()
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    with httpx.Client(timeout=120, headers=headers) as client:
+    owns_client = client is None
+    if owns_client:
+        client = httpx.Client(timeout=120, headers=headers)
+    try:
         for i in range(0, len(texts), batch):
             chunk = texts[i:i + batch]
             last_exc = None
             for attempt in range(2):
                 try:
-                    r = client.post(cfg.embed_url, json={"model": cfg.embed_model, "input": chunk})
+                    r = client.post(cfg.embed_url, json={"model": cfg.embed_model, "input": chunk}, headers=headers)
                     if attempt == 0 and r.status_code in {429, 500, 502, 503, 504}:
-                        time.sleep(2)
+                        time.sleep(_retry_delay(r, 2.0))
                         continue
                     if r.is_error:
                         from .analyze import http_error_summary
@@ -175,6 +249,9 @@ def embed_texts(texts, batch=32):
                     f"外部向量化接口 {cfg.embed_url} (model={cfg.embed_model}) 调用失败：{last_exc}；"
                     f"请检查自行部署的向量服务地址、模型名与密钥（{config.default_path()} 或 KIFU_EMBED_* 环境变量）。"
                 ) from last_exc
+    finally:
+        if owns_client:
+            client.close()
     return np.asarray(out, dtype=np.float32)
 
 
@@ -187,15 +264,37 @@ def probe():
             "model": config.get().embed_model}
 
 
-def embed_moves(con, log=print):
-    missing = con.execute("""SELECT m.text_hash, m.prompts, m.reply_tail FROM moves m
-                             LEFT JOIN vectors v ON v.text_hash=m.text_hash WHERE v.text_hash IS NULL
-                             GROUP BY m.text_hash""").fetchall()
+def embed_moves(con, log=print, session_ids=None):
+    if session_ids is not None:
+        ids = list(dict.fromkeys(session_ids))
+        if not ids:
+            return 0
+        ph = ",".join("?" * len(ids))
+        missing = con.execute(
+            f"""SELECT m.text_hash, m.prompts, m.reply_tail FROM moves m
+                LEFT JOIN vectors v ON v.text_hash=m.text_hash
+                WHERE v.text_hash IS NULL AND m.session_id IN ({ph})
+                GROUP BY m.text_hash""", ids).fetchall()
+    else:
+        missing = con.execute("""SELECT m.text_hash, m.prompts, m.reply_tail FROM moves m
+                                 LEFT JOIN vectors v ON v.text_hash=m.text_hash WHERE v.text_hash IS NULL
+                                 GROUP BY m.text_hash""").fetchall()
     log(f"embedding {len(missing)} new moves")
-    for i in range(0, len(missing), 256):
-        chunk = missing[i:i + 256]
-        vecs = embed_texts([move_text(r["prompts"], r["reply_tail"]) for r in chunk])
-        con.executemany("INSERT OR REPLACE INTO vectors VALUES (?,?)",
-                        [(r["text_hash"], v.tobytes()) for r, v in zip(chunk, vecs)])
+    if missing:
+        cfg = config.get()
+        api_key = cfg.embed_api_key_value()
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        with httpx.Client(timeout=120, headers=headers) as client:
+            for i in range(0, len(missing), 256):
+                chunk = missing[i:i + 256]
+                vecs = embed_texts([move_text(r["prompts"], r["reply_tail"]) for r in chunk], client=client)
+                if vecs.ndim == 2 and vecs.shape[0]:
+                    record_signature(con, int(vecs.shape[1]))
+                con.executemany("INSERT OR REPLACE INTO vectors VALUES (?,?)",
+                                [(r["text_hash"], v.tobytes()) for r, v in zip(chunk, vecs)])
+                con.commit()
+    if session_ids is None:
+        # Prune unreferenced orphan vectors left behind after moves were rebuilt or sessions removed.
+        con.execute("DELETE FROM vectors WHERE text_hash NOT IN (SELECT DISTINCT text_hash FROM moves)")
         con.commit()
     return len(missing)
