@@ -278,8 +278,13 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
     assert "error=access_denied" in denied.headers["location"]
     assert "state=st-123" in denied.headers["location"]
 
-    # Approve with management key -> 302 with code
-    ok_approve = client.post("/oauth/authorize", data={**auth_qs, "key": "super-secret-kifu-key", "action": "approve"}, follow_redirects=False)
+    # Approve with management key -> 302 with code (including browser `Origin: null` sent under Referrer-Policy: no-referrer)
+    ok_approve = client.post(
+        "/oauth/authorize",
+        data={**auth_qs, "key": "super-secret-kifu-key", "action": "approve"},
+        headers={"Origin": "null"},
+        follow_redirects=False,
+    )
     assert ok_approve.status_code == 302
     loc = urllib.parse.urlsplit(ok_approve.headers["location"])
     loc_qs = urllib.parse.parse_qs(loc.query)

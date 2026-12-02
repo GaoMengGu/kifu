@@ -52,8 +52,10 @@ SECURITY_HEADERS = {
     ),
 }
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
-# Non-cookie endpoints that authenticate via OAuth tokens / PKCE / Bearer keys rather than ambient cookies.
-NON_COOKIE_CSRF_EXEMPT = {"/mcp", "/oauth/register", "/oauth/token"}
+# Non-cookie endpoints that authenticate via OAuth tokens / PKCE / explicit key in body rather than ambient cookies.
+# Note: browsers send `Origin: null` on HTML form POSTs when `Referrer-Policy: no-referrer` is active, so /oauth/authorize
+# must be exempt here (it never trusts cookies and always requires KIFU_AUTH_KEY in the POST body).
+NON_COOKIE_CSRF_EXEMPT = {"/mcp", "/oauth/register", "/oauth/authorize", "/oauth/token"}
 
 
 def _with_security_headers(response: Response) -> Response:
