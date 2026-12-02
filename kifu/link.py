@@ -354,7 +354,7 @@ def pending_consolidations(con, limit=20):
     embed_threads(con)
     labels, forced = group(con)
     threads = {t["id"]: t for t in con.execute(
-        "SELECT t.*, s.project, s.cwd, s.tool FROM threads t JOIN sessions s ON s.id=t.session_id")}
+        "SELECT t.*, s.project, s.cwd, s.tool, s.host FROM threads t JOIN sessions s ON s.id=t.session_id")}
     groups = {}
     for tid, lab in labels.items():
         groups.setdefault(lab, []).append(threads[tid])
@@ -380,6 +380,7 @@ def pending_consolidations(con, limit=20):
                     {
                         "id": t["id"],
                         "session_id": t["session_id"],
+                        "host": t["host"] or "",
                         "project": t["project"],
                         "tool": t["tool"] or "claude",
                         "first_ts": t["first_ts"],

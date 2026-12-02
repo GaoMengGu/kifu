@@ -330,19 +330,31 @@ def project_name(cwd, roots=None):
     """The same name for the same project on every machine (Linux, macOS, Windows).
 
     The home directory is dropped whoever owns it (/Users/ada/code/x, /home/ada/code/x and
-    C:\\Users\\ada\\code\\x are all code/x), then the first matching project root (~/code -> code/)
-    is dropped too, leaving x.
+    C:\\Users\\ada\\code\\x are all code/x), then the first matching project root (~/code -> code/,
+    or an explicit non-home root like D:/code or /srv/code) is dropped too, leaving x.
     """
     if not cwd:
         return "?"
     norm = cwd.replace("\\", "/").rstrip("/")
+    configured_roots = config.get().project_roots if roots is None else roots
     m = re.match(r"^(?:/(?:home|Users)|[A-Za-z]:/Users)/[^/]+(?:/(.*))?$", norm)
     if not m:
+        # Support explicit non-home roots across devices (e.g. D:/code, /srv/projects, /mnt/d/code).
+        norm_lc = norm.lower()
+        for root in configured_roots:
+            rn = root.replace("\\", "/").rstrip("/")
+            if not rn or rn.startswith("~") or re.match(r"^(?:/(?:home|Users)|[A-Za-z]:/Users)/", rn):
+                continue
+            rn_lc = rn.lower()
+            if norm_lc == rn_lc:
+                return rn.rsplit("/", 1)[-1] or norm
+            if norm_lc.startswith(rn_lc + "/"):
+                return norm[len(rn) + 1:]
         return norm
     rel = m.group(1) or ""
     if not rel:
         return "~"
-    for root in config.get().project_roots if roots is None else roots:
+    for root in configured_roots:
         # Roots are home-relative on every machine: ~/code, /home/ada/code, /Users/ada/code and C:/Users/ada/code.
         prefix = re.sub(r"^(?:~|/(?:home|Users)/[^/]+|[A-Za-z]:/Users/[^/]+)/?", "", root.replace("\\", "/")).strip("/")
         if prefix and rel.startswith(prefix + "/"):
@@ -359,7 +371,10 @@ def is_project(area):
     if not area:
         return False
     cfg = config.get()
-    roots = {re.sub(r"^(?:~|/(?:home|Users)/[^/]+)/?", "", r).strip("/") for r in cfg.project_roots}
+    roots = {
+        re.sub(r"^(?:~|/(?:home|Users)/[^/]+|[A-Za-z]:/Users/[^/]+)/?", "", r.replace("\\", "/")).strip("/")
+        for r in cfg.project_roots
+    }
     if area in roots:
         return False                    # a session started in ~/code itself
     return not any(fnmatch.fnmatch(area, pattern) for pattern in DEFAULT_IGNORED_PROJECTS + cfg.ignore_projects)
