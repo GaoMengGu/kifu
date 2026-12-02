@@ -1,0 +1,923 @@
+"""Unified stdlib-only parsers and incremental collectors for all 8 coding agents."""
+from __future__ import annotations
+
+import collections
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+from pathlib import Path
+
+from .common import (
+    AGY_META_BLOCKS,
+    AGY_USER_REQ,
+    CODEX_REQUEST,
+    HERMES_AUTOMATED,
+    HERMES_INJECTED,
+    any_text,
+    append_reply,
+    clean_prompt,
+    clip_reply,
+    file_sig,
+    file_stat,
+    iso,
+    new_raw_turn,
+    record_command,
+    record_write,
+    ro_sqlite_ctx,
+    scoped_id,
+    should_skip,
+    table_columns,
+    text_of,
+    unquote,
+)
+
+
+def _new_raw(tool: str, sid: str, path: str) -> dict:
+    return {
+        "id": sid,
+        "tool": tool,
+        "path": path,
+        "entrypoint": tool,
+        "title": None,
+        "branch": None,
+        "automated": None,
+        "cwds": collections.Counter(),
+        "models": collections.Counter(),
+        "usage": {},
+        "started": None,
+        "ended": None,
+        "turns": [],
+        "events": [],
+    }
+
+
+def _finalize_raw(raw: dict) -> dict:
+    raw["cwd"] = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
+    if not raw["title"] and raw["turns"]:
+        raw["ai_title"] = raw["turns"][0]["prompt"].splitlines()[0][:80]
+    else:
+        raw["ai_title"] = None
+    return raw
+
+
+def raw_to_wire_session(raw: dict, host: str) -> dict:
+    """Convert a parsed RawSession into the /api/ingest/sessions JSON wire format."""
+    wire_turns = []
+    for t in raw["turns"]:
+        wire_turns.append({
+            "ts": t["ts"],
+            "ended": t["ended"],
+            "prompt": t["prompt"],
+            "reply": clip_reply(t["texts"]),
+            "files": list(t["files"]),
+            "commands": list(t["commands"]),
+            **({"queued": True} if t.get("queued") else {}),
+        })
+    out = {
+        "id": scoped_id(raw["id"], host),
+        "tool": raw["tool"],
+        "host": host,
+        "cwd": raw.get("cwd"),
+        "turns": wire_turns,
+    }
+    if raw.get("title"):
+        out["title"] = raw["title"]
+    if raw.get("branch"):
+        out["branch"] = raw["branch"]
+    if raw.get("entrypoint") and raw["entrypoint"] != raw["tool"]:
+        out["entrypoint"] = raw["entrypoint"]
+    if raw.get("automated"):
+        out["automated"] = True
+    return out
+
+
+# ---- Codex CLI ----------------------------------------------------------------------------------------------
+
+
+def codex_items(root: str) -> dict:
+    out = {}
+    for suffix in (".jsonl", ".jsonl.zst", ".jsonl.zstd"):
+        for path in glob.glob(os.path.join(root, "**", "rollout-*" + suffix), recursive=True):
+            m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zstd?)?$", path)
+            if m:
+                out.setdefault(m.group(1), (file_stat(path), path))
+    return out
+
+
+def codex_lines(path: str):
+    if path.endswith((".zst", ".zstd")):
+        with subprocess.Popen(
+            ["zstd", "-dc", "--", path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        ) as proc:
+            yield from proc.stdout
+            error = proc.stderr.read()
+            if proc.wait():
+                raise ValueError(f"Cannot decompress {path}: {error.strip()}")
+    else:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            yield from stream
+
+
+def parse_codex(sid: str, path: str, **_) -> dict:
+    raw = _new_raw("codex", sid, path)
+    raw["entrypoint"] = None
+    cur = None
+    for line in codex_lines(path):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        ts, p = r.get("timestamp"), r.get("payload") or {}
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        kind, ptype = r.get("type"), p.get("type")
+        if kind == "event_msg" and ptype == "item_completed":
+            item = p.get("item") or {}
+            if item.get("type") in {"UserMessage", "AgentMessage"}:
+                ptype = "user_message" if item["type"] == "UserMessage" else "agent_message"
+                p = {"message": text_of(item.get("content") or [])}
+        if kind == "session_meta":
+            if p.get("cwd"):
+                raw["cwds"][p["cwd"]] += 1
+            raw["entrypoint"] = raw["entrypoint"] or f"codex:{p.get('originator', '')}"
+            raw["branch"] = (p.get("git") or {}).get("branch") or raw["branch"]
+            if isinstance(p.get("source"), dict) and "subagent" in p["source"]:
+                raw["automated"] = True
+        elif kind == "turn_context" and p.get("cwd"):
+            raw["cwds"][p["cwd"]] += 1
+        elif kind == "event_msg" and ptype == "user_message":
+            text = p.get("message") or ""
+            if CODEX_REQUEST in text:
+                text = text.split(CODEX_REQUEST, 1)[1]
+            prompt = clean_prompt(text)
+            if prompt:
+                if cur is not None and cur["ts"] == ts and cur["prompt"] == prompt:
+                    continue
+                cur = new_raw_turn(raw["turns"], ts, f"codex-{sid}-{len(raw['turns'])}", prompt)
+        elif kind == "event_msg" and ptype == "agent_message":
+            append_reply(cur, p.get("message"), ts)
+        elif kind == "event_msg" and ptype == "task_complete":
+            append_reply(cur, p.get("last_agent_message"), ts)
+        elif kind == "response_item" and ptype == "message" and p.get("role") == "assistant":
+            reply = "\n".join(
+                c.get("text", "")
+                for c in p.get("content") or []
+                if isinstance(c, dict) and c.get("type") == "output_text"
+            )
+            append_reply(cur, reply, ts)
+        elif kind == "response_item" and ptype == "function_call" and p.get("name") == "exec_command":
+            try:
+                record_command(cur, raw["events"], json.loads(p.get("arguments") or "{}").get("cmd"), ts)
+            except ValueError:
+                pass
+        elif kind == "response_item" and ptype == "custom_tool_call" and p.get("name") == "apply_patch":
+            cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
+            for f in re.findall(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", p.get("input") or "", re.M):
+                record_write(cur, raw["events"], f.strip(), ts, cwd)
+    return _finalize_raw(raw)
+
+
+def collect_codex(
+    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    out = []
+    for sid, (_, path) in codex_items(root).items():
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        try:
+            raw = parse_codex(sid, path)
+        except (OSError, ValueError):
+            continue
+        if raw["turns"] and not raw["automated"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    return out
+
+
+# ---- Gemini CLI ---------------------------------------------------------------------------------------------
+
+
+def _gemini_text(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return str(content or "")
+
+
+def gemini_items(root: str) -> dict:
+    out = {}
+    for path in glob.glob(os.path.join(root, "*", "chats", "session-*.json")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                sid = json.load(fh).get("sessionId") or os.path.basename(path)
+        except (ValueError, OSError):
+            continue
+        out[sid] = (file_stat(path), path)
+    return out
+
+
+def parse_gemini(sid: str, path: str, known_cwds=(), **_) -> dict:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        data = json.load(fh)
+    raw = _new_raw("gemini", data.get("sessionId") or sid, path)
+    by_hash = {hashlib.sha256(c.encode()).hexdigest(): c for c in known_cwds if c}
+    if data.get("projectHash") in by_hash:
+        raw["cwds"][by_hash[data["projectHash"]]] += 1
+    if not raw["cwds"]:
+        for m in data.get("messages", []):
+            found = re.search(
+                r"Current File Path:\s*(?:```\w*\s*)?((?:/(?:home|Users)|[A-Za-z]:[/\\]Users)[/\\][^/\s\\]+[/\\][^/\s\\]+[/\\][^/\s\\]+)",
+                _gemini_text(m.get("content")),
+            )
+            if found:
+                raw["cwds"][found.group(1)] += 1
+                break
+    cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
+    cur = None
+    for m in data.get("messages", []):
+        ts = m.get("timestamp") or m.get("ts")
+        if ts:
+            ts = iso(ts)
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        mtype = m.get("type") or m.get("role")
+        raw_content = m.get("content") if m.get("content") is not None else m.get("parts")
+        if mtype == "user":
+            text = _gemini_text(raw_content).split("\nCurrent File Path:", 1)[0]
+            prompt = clean_prompt(text)
+            if not prompt:
+                continue
+            if cur is not None and cur["prompt"] == prompt and not cur["texts"]:
+                continue
+            cur = new_raw_turn(raw["turns"], ts, m.get("id") or f"gemini-{sid}-{len(raw['turns'])}", prompt)
+        elif mtype in ("gemini", "model", "assistant"):
+            append_reply(cur, _gemini_text(raw_content), ts)
+            for call in m.get("toolCalls") or m.get("tool_calls") or []:
+                args = call.get("args") or call.get("arguments") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {}
+                call_ts = iso(call.get("timestamp")) or ts
+                if call.get("name") in ("write_file", "replace", "edit", "write_to_file", "replace_file_content"):
+                    record_write(
+                        cur, raw["events"], args.get("file_path") or args.get("path") or args.get("TargetFile"),
+                        call_ts, cwd,
+                    )
+                elif call.get("name") in ("run_shell_command", "run_command", "bash", "shell"):
+                    record_command(cur, raw["events"], args.get("command") or args.get("CommandLine"), call_ts)
+    return _finalize_raw(raw)
+
+
+def collect_gemini(
+    root: str,
+    host: str,
+    *,
+    state: dict | None = None,
+    cutoff: float = 0,
+    seen_keys: set[str] | None = None,
+    known_cwds=(),
+) -> list[tuple[str, list, float, dict]]:
+    out = []
+    for path in glob.glob(os.path.join(root, "*", "chats", "session-*.json")):
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        try:
+            raw = parse_gemini(Path(path).stem, path, known_cwds=known_cwds)
+        except (OSError, ValueError):
+            continue
+        if raw["turns"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    return out
+
+
+# ---- Cline (VS Code / Cursor extension) ---------------------------------------------------------------------
+
+
+def cline_items(root: str) -> dict:
+    out = {}
+    for path in glob.glob(os.path.join(root, "tasks", "*", "ui_messages.json")):
+        out[os.path.basename(os.path.dirname(path))] = (file_stat(path), path)
+    return out
+
+
+def load_cline_history(root_or_task_path: str) -> dict:
+    """Load Cline's state/taskHistory.json once from either the Cline root or a task's ui_messages.json path."""
+    if os.path.isfile(root_or_task_path):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(root_or_task_path)))
+    else:
+        root = root_or_task_path
+    history = os.path.join(root, "state", "taskHistory.json")
+    try:
+        with open(history, encoding="utf-8", errors="replace") as fh:
+            return {str(t.get("id")): t for t in json.load(fh)}
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_cline(sid: str, path: str, history: dict | None = None, **_) -> dict:
+    raw = _new_raw("cline", sid, path)
+    hist = history if history is not None else load_cline_history(path)
+    meta = hist.get(sid, {})
+    cwd = meta.get("cwdOnTaskInitialization")
+    if cwd:
+        raw["cwds"][cwd] += 1
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        msgs = json.load(fh)
+    cur = None
+    for m in msgs:
+        ts = iso(m.get("ts"))
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        say = m.get("say")
+        if m.get("type") == "say" and say in ("task", "user_feedback"):
+            prompt = clean_prompt(m.get("text") or "")
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts, f"cline-{sid}-{len(raw['turns'])}", prompt)
+        elif say == "text":
+            append_reply(cur, m.get("text"), ts)
+        elif say == "command":
+            record_command(cur, raw["events"], m.get("text"), ts)
+        elif say == "tool":
+            try:
+                tool = json.loads(m.get("text") or "{}")
+            except ValueError:
+                continue
+            if tool.get("tool") in ("newFileCreated", "editedExistingFile"):
+                record_write(cur, raw["events"], tool.get("path"), ts, cwd)
+    return _finalize_raw(raw)
+
+
+def collect_cline(
+    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    history = load_cline_history(root)
+    out = []
+    for path in glob.glob(os.path.join(root, "tasks", "*", "ui_messages.json")):
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        tid = os.path.basename(os.path.dirname(path))
+        try:
+            raw = parse_cline(tid, path, history=history)
+        except (OSError, ValueError):
+            continue
+        if raw["turns"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    return out
+
+
+# ---- Hermes Agent (SQLite) ----------------------------------------------------------------------------------
+
+
+def hermes_items(path: str) -> dict:
+    with ro_sqlite_ctx(path) as con:
+        rows = con.execute(
+            """SELECT s.id, COUNT(m.id) n, MAX(m.timestamp) last FROM sessions s
+               LEFT JOIN messages m ON m.session_id=s.id GROUP BY s.id"""
+        ).fetchall()
+    return {r["id"]: ((r["n"], r["last"] or 0), path) for r in rows}
+
+
+def _parse_hermes_con(
+    con: sqlite3.Connection, sid: str, path: str, has_display: bool, sess_cols: set[str]
+) -> dict | None:
+    s = con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+    if not s:
+        return None
+    raw = _new_raw("hermes", sid, path)
+    raw["entrypoint"] = f"hermes:{s['source']}"
+    raw["automated"] = s["source"] in HERMES_AUTOMATED
+    raw["title"] = s["title"] if "title" in sess_cols else None
+    cwd = s["cwd"] if "cwd" in sess_cols else None
+    if cwd:
+        raw["cwds"][cwd] += 1
+    cur = None
+    for m in con.execute("SELECT * FROM messages WHERE session_id=? ORDER BY timestamp, id", (sid,)):
+        ts = iso(m["timestamp"])
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        if m["role"] == "user":
+            if has_display and m["display_kind"]:
+                continue
+            text = m["content"] or ""
+            if text.lstrip().startswith(HERMES_INJECTED):
+                continue
+            prompt = clean_prompt(text)
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts, f"hermes-{sid}-{m['id']}", prompt)
+        elif m["role"] == "assistant":
+            append_reply(cur, m["content"], ts)
+            try:
+                calls = json.loads(m["tool_calls"] or "[]")
+            except ValueError:
+                calls = []
+            for call in calls:
+                fn = call.get("function") or {}
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                if fn.get("name") in ("write_file", "patch"):
+                    record_write(cur, raw["events"], args.get("path") or args.get("file_path"), ts, cwd)
+                elif fn.get("name") == "terminal":
+                    record_command(cur, raw["events"], args.get("command"), ts)
+    return _finalize_raw(raw)
+
+
+def parse_hermes(sid: str, path: str, **_) -> dict:
+    with ro_sqlite_ctx(path) as con:
+        has_display = "display_kind" in table_columns(con, "messages")
+        sess_cols = table_columns(con, "sessions")
+        res = _parse_hermes_con(con, sid, path, has_display, sess_cols)
+        if res is None:
+            return _finalize_raw(_new_raw("hermes", sid, path))
+        return res
+
+
+def collect_hermes(
+    db_path: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    if not os.path.isfile(db_path):
+        return []
+    out = []
+    try:
+        with ro_sqlite_ctx(db_path) as con:
+            has_display = "display_kind" in table_columns(con, "messages")
+            sess_cols = table_columns(con, "sessions")
+            rows = con.execute(
+                """SELECT s.id, COUNT(m.id) n, MAX(m.timestamp) last FROM sessions s
+                   LEFT JOIN messages m ON m.session_id=s.id GROUP BY s.id"""
+            ).fetchall()
+            for row in rows:
+                sid = row["id"]
+                last_ts = float(row["last"] or 0)
+                mtime = last_ts / 1000 if last_ts > 1e11 else last_ts
+                state_key = f"{db_path}#{sid}"
+                sig = [int(row["n"]), round(last_ts, 2)]
+                if should_skip(state_key, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                    continue
+                raw = _parse_hermes_con(con, sid, db_path, has_display, sess_cols)
+                if raw and raw["turns"] and not raw["automated"]:
+                    out.append((state_key, sig, mtime, raw_to_wire_session(raw, host)))
+    except sqlite3.Error:
+        return []
+    return out
+
+
+# ---- OpenCode (SQLite) --------------------------------------------------------------------------------------
+
+
+def opencode_items(path: str) -> dict:
+    with ro_sqlite_ctx(path) as con:
+        rows = con.execute(
+            """SELECT s.id, COUNT(m.id) n, MAX(m.time_created) last FROM session s
+               LEFT JOIN message m ON m.session_id=s.id GROUP BY s.id"""
+        ).fetchall()
+    return {r["id"]: ((r["n"], r["last"] or 0), path) for r in rows}
+
+
+def _parse_opencode_con(con: sqlite3.Connection, sid: str, path: str) -> dict | None:
+    s = con.execute("SELECT * FROM session WHERE id=?", (sid,)).fetchone()
+    if not s:
+        return None
+    raw = _new_raw("opencode", sid, path)
+    raw["automated"] = bool(s["parent_id"])
+    raw["title"] = s["title"]
+    if s["directory"]:
+        raw["cwds"][s["directory"]] += 1
+    # Batch-fetch all parts for the session in a single query (avoids N+1 per message).
+    parts_by_msg: dict[str, list[dict]] = collections.defaultdict(list)
+    part_cols = table_columns(con, "part")
+    if "session_id" in part_cols:
+        for p in con.execute("SELECT message_id, data FROM part WHERE session_id=? ORDER BY rowid", (sid,)):
+            try:
+                parts_by_msg[p["message_id"]].append(json.loads(p["data"] or "{}"))
+            except ValueError:
+                pass
+    else:
+        for p in con.execute(
+            """SELECT p.message_id, p.data FROM part p
+               JOIN message m ON m.id=p.message_id WHERE m.session_id=? ORDER BY p.rowid""",
+            (sid,),
+        ):
+            try:
+                parts_by_msg[p["message_id"]].append(json.loads(p["data"] or "{}"))
+            except ValueError:
+                pass
+    cur = None
+    for m in con.execute("SELECT * FROM message WHERE session_id=? ORDER BY time_created, id", (sid,)):
+        try:
+            data = json.loads(m["data"] or "{}")
+        except ValueError:
+            data = {}
+        ts = iso(m["time_created"])
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        parts = parts_by_msg.get(m["id"], [])
+        if data.get("role") == "user":
+            text = "\n".join(p.get("text", "") for p in parts if p.get("type") == "text" and not p.get("synthetic"))
+            prompt = clean_prompt(text)
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts, f"opencode-{m['id']}", prompt)
+        elif data.get("role") == "assistant":
+            for p in parts:
+                if p.get("type") == "text":
+                    append_reply(cur, p.get("text"), ts)
+                elif p.get("type") == "tool":
+                    args = (p.get("state") or {}).get("input") or {}
+                    if p.get("tool") == "bash":
+                        record_command(cur, raw["events"], args.get("command"), ts)
+                    elif p.get("tool") in ("write", "edit"):
+                        record_write(cur, raw["events"], args.get("filePath"), ts, s["directory"])
+    return _finalize_raw(raw)
+
+
+def parse_opencode(sid: str, path: str, **_) -> dict:
+    with ro_sqlite_ctx(path) as con:
+        res = _parse_opencode_con(con, sid, path)
+        if res is None:
+            return _finalize_raw(_new_raw("opencode", sid, path))
+        return res
+
+
+def collect_opencode(
+    db_path: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    if not os.path.isfile(db_path):
+        return []
+    out = []
+    try:
+        with ro_sqlite_ctx(db_path) as con:
+            rows = con.execute(
+                """SELECT s.id, COUNT(m.id) n, MAX(m.time_created) last FROM session s
+                   LEFT JOIN message m ON m.session_id=s.id GROUP BY s.id"""
+            ).fetchall()
+            for row in rows:
+                sid = row["id"]
+                last_ts = float(row["last"] or 0)
+                mtime = last_ts / 1000 if last_ts > 1e11 else last_ts
+                state_key = f"{db_path}#{sid}"
+                sig = [int(row["n"]), round(last_ts, 2)]
+                if should_skip(state_key, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                    continue
+                raw = _parse_opencode_con(con, sid, db_path)
+                if raw and raw["turns"] and not raw["automated"]:
+                    out.append((state_key, sig, mtime, raw_to_wire_session(raw, host)))
+    except sqlite3.Error:
+        return []
+    return out
+
+
+# ---- DSH ----------------------------------------------------------------------------------------------------
+
+
+def dsh_items(root: str) -> dict:
+    out = {}
+    for pattern in ("*.jsonl", "*.json"):
+        for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
+            sid = os.path.splitext(os.path.basename(path))[0]
+            if sid:
+                out.setdefault(sid, (file_stat(path), path))
+    return out
+
+
+def parse_dsh(sid: str, path: str, **_) -> dict:
+    raw = _new_raw("dsh", sid, path)
+    cur = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            ts = iso(r.get("timestamp") or r.get("ts") or r.get("created_at"))
+            if ts:
+                raw["started"], raw["ended"] = raw["started"] or ts, ts
+            if r.get("cwd"):
+                raw["cwds"][r["cwd"]] += 1
+            if r.get("branch"):
+                raw["branch"] = r["branch"]
+            if r.get("title") and not raw["title"]:
+                raw["title"] = r["title"]
+            role = (r.get("role") or r.get("type") or "").lower()
+            cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
+            if role in ("user", "human", "user_message"):
+                prompt = clean_prompt(any_text(r.get("content") or r.get("text") or r.get("message")))
+                if prompt:
+                    cur = new_raw_turn(
+                        raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), r.get("id") or f"dsh-{sid}-{n}", prompt
+                    )
+            elif role in ("assistant", "model", "agent", "agent_message"):
+                append_reply(cur, any_text(r.get("content") or r.get("text") or r.get("message")), ts)
+                for call in r.get("tool_calls") or r.get("toolCalls") or []:
+                    fn = call.get("function") or call
+                    name = (fn.get("name") or "").lower()
+                    args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    if any(k in name for k in ("write", "edit", "patch", "replace")):
+                        record_write(cur, raw["events"], args.get("file_path") or args.get("path"), ts, cwd)
+                    elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
+                        record_command(cur, raw["events"], args.get("command") or args.get("cmd"), ts)
+    return _finalize_raw(raw)
+
+
+def collect_dsh(
+    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    out = []
+    for pattern in ("*.jsonl", "*.json"):
+        for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
+            try:
+                sig, mtime = file_sig(path)
+            except OSError:
+                continue
+            if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                continue
+            sid = Path(path).stem
+            if path.endswith(".json"):
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        data = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict):
+                    raw_id = data.get("id") or data.get("session_id") or sid
+                    item = {
+                        **data,
+                        "id": scoped_id(raw_id, host),
+                        "tool": data.get("tool") or "dsh",
+                        "host": data.get("host") or host,
+                    }
+                    out.append((path, sig, mtime, item))
+                continue
+            try:
+                raw = parse_dsh(sid, path)
+            except (OSError, ValueError):
+                continue
+            if raw["turns"]:
+                out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    return out
+
+
+# ---- Antigravity (CLI & IDE) --------------------------------------------------------------------------------
+
+
+def _agy_clean_user(text: str) -> str:
+    if not text:
+        return ""
+    m = AGY_USER_REQ.search(text)
+    if m:
+        return clean_prompt(m.group(1))
+    return clean_prompt(AGY_META_BLOCKS.sub("", text))
+
+
+def agy_project_dir(file_path: str, known_cwds=()) -> str | None:
+    """Infer a project working directory from a touched file path (ignoring .gemini internal dirs)."""
+    if not file_path:
+        return None
+    norm = file_path.replace("\\", "/")
+    if "/.gemini/" in norm or norm.startswith(("/tmp/", "/private/tmp/")):
+        return None
+    for kc in sorted((c.replace("\\", "/").rstrip("/") for c in known_cwds if c), key=len, reverse=True):
+        if norm == kc or norm.startswith(kc + "/"):
+            return kc
+    m = re.match(r"^((?:/(?:home|Users)|[A-Za-z]:/Users)/[^/]+/[^/]+/[^/]+)(?:/|$)", norm)
+    if m:
+        return m.group(1)
+    return os.path.dirname(norm) or None
+
+
+def antigravity_items(root: str) -> dict:
+    out = {}
+    patterns = (
+        os.path.join(root, "*", ".system_generated", "logs", "transcript.jsonl"),
+        os.path.join(root, "brain", "*", ".system_generated", "logs", "transcript.jsonl"),
+    )
+    for pat in patterns:
+        for path in glob.glob(pat):
+            conv_id = os.path.basename(os.path.dirname(os.path.dirname(os.path.dirname(path))))
+            if conv_id:
+                out.setdefault(conv_id, (file_stat(path), path))
+    return out
+
+
+def parse_antigravity(sid: str, path: str, known_cwds=(), **_) -> dict:
+    raw = _new_raw("antigravity", sid, path)
+    cur = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            ts = iso(r.get("created_at") or r.get("timestamp") or r.get("ts"))
+            if ts:
+                raw["started"], raw["ended"] = raw["started"] or ts, ts
+            stype = r.get("type")
+            if stype == "USER_INPUT" and r.get("source") in (None, "USER_EXPLICIT"):
+                prompt = _agy_clean_user(r.get("content") or "")
+                if prompt:
+                    cur = new_raw_turn(
+                        raw["turns"],
+                        ts or dt.datetime.now(dt.UTC).isoformat(),
+                        f"antigravity-{sid}-{r.get('step_index', n)}",
+                        prompt,
+                    )
+            elif stype == "PLANNER_RESPONSE":
+                append_reply(cur, r.get("content") or "", ts)
+                if r.get("model"):
+                    raw["models"][r["model"]] += 1
+                inp_t = int(r.get("input_tokens") or 0)
+                out_t = int(r.get("output_tokens") or 0)
+                cache_t = int(r.get("cache_read_tokens") or 0)
+                if inp_t or out_t or cache_t:
+                    msg_id = f"agy-{sid}-{r.get('step_index', n)}"
+                    raw["usage"][msg_id] = (cur["idx"] if cur is not None else None, inp_t, out_t, 0, cache_t)
+                for tc in r.get("tool_calls") or []:
+                    name = (tc.get("name") or "").lower()
+                    args = tc.get("args") or tc.get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except ValueError:
+                            args = {}
+                    fp = unquote(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "")
+                    if fp:
+                        proj_dir = agy_project_dir(fp, known_cwds=known_cwds)
+                        if proj_dir:
+                            raw["cwds"][proj_dir] += 1
+                    if name in ("write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"):
+                        if fp and "/.gemini/" not in fp.replace("\\", "/"):
+                            record_write(cur, raw["events"], fp, ts)
+                    elif name in ("run_command", "bash", "shell", "exec"):
+                        cmd = unquote(args.get("CommandLine") or args.get("command") or args.get("cmd") or "")
+                        record_command(cur, raw["events"], cmd, ts)
+    return _finalize_raw(raw)
+
+
+def collect_antigravity(
+    root: str,
+    host: str,
+    *,
+    state: dict | None = None,
+    cutoff: float = 0,
+    seen_keys: set[str] | None = None,
+    known_cwds=(),
+) -> list[tuple[str, list, float, dict]]:
+    out = []
+    for conv_id, (_, path) in antigravity_items(root).items():
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        try:
+            raw = parse_antigravity(conv_id, path, known_cwds=known_cwds)
+        except (OSError, ValueError):
+            continue
+        if raw["turns"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    return out
+
+
+# ---- Claude Code --------------------------------------------------------------------------------------------
+
+
+def claude_items(root: str) -> dict:
+    out = {}
+    for path in glob.glob(os.path.join(root, "*", "*.jsonl")):
+        sid = Path(path).stem
+        if sid:
+            out.setdefault(sid, (file_stat(path), path))
+    return out
+
+
+def _claude_is_human_prompt(r: dict) -> bool:
+    if r.get("type") != "user" or r.get("isMeta") or r.get("isCompactSummary") or r.get("isSidechain"):
+        return False
+    origin = r.get("origin")
+    if origin is not None:
+        return origin.get("kind") == "human"
+    content = (r.get("message") or {}).get("content")
+    if isinstance(content, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in content):
+        return False
+    return bool(any_text(content).strip())
+
+
+def _claude_queued_prompt(r: dict) -> str | None:
+    a = r.get("attachment")
+    if not isinstance(a, dict) or a.get("type") != "queued_command" or (a.get("origin") or {}).get("kind") != "human":
+        return None
+    if a.get("commandMode") not in (None, "prompt"):
+        return None
+    text = a.get("prompt")
+    text = text_of(text) if isinstance(text, list) else str(text or "")
+    return clean_prompt(text) or None
+
+
+def parse_claude(sid: str, path: str, **_) -> dict:
+    raw = _new_raw("claude", sid, path)
+    cur = None
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for n, line in enumerate(fh):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            t = r.get("type")
+            ts = iso(r.get("timestamp"))
+            if ts:
+                raw["started"], raw["ended"] = raw["started"] or ts, ts
+            if t == "custom-title":
+                raw["title"] = r.get("customTitle") or raw["title"]
+            elif t == "ai-title" and not raw["title"]:
+                raw["title"] = r.get("aiTitle")
+            if r.get("isSidechain"):
+                continue
+            if r.get("cwd"):
+                raw["cwds"][r["cwd"]] += 1
+            if r.get("gitBranch") and not raw["branch"]:
+                raw["branch"] = r["gitBranch"]
+            qp = _claude_queued_prompt(r)
+            if qp:
+                cur = new_raw_turn(raw["turns"], ts, r.get("uuid") or f"claude-{sid}-q{n}", qp, queued=True)
+            elif t == "queue-operation" and r.get("operation") == "enqueue":
+                prompt = clean_prompt(any_text(r.get("content")))
+                if prompt:
+                    cur = new_raw_turn(raw["turns"], ts, r.get("uuid") or f"claude-{sid}-q{n}", prompt, queued=True)
+            elif _claude_is_human_prompt(r):
+                prompt = clean_prompt(any_text((r.get("message") or {}).get("content")))
+                if prompt:
+                    cur = new_raw_turn(raw["turns"], ts, r.get("uuid") or f"claude-{sid}-{n}", prompt)
+            elif t == "assistant" and cur is not None:
+                if ts:
+                    cur["ended"] = ts
+                for blk in (r.get("message") or {}).get("content") or []:
+                    if not isinstance(blk, dict):
+                        continue
+                    if blk.get("type") == "text" and blk.get("text"):
+                        append_reply(cur, blk["text"], ts)
+                    elif blk.get("type") == "tool_use":
+                        inp = blk.get("input") or {}
+                        if blk.get("name") in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                            record_write(cur, raw["events"], inp.get("file_path") or inp.get("notebook_path"), ts)
+                        elif blk.get("name") == "Bash" and inp.get("command"):
+                            record_command(cur, raw["events"], inp["command"], ts)
+    return _finalize_raw(raw)
+
+
+def collect_claude(
+    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    out = []
+    for sid, (_, path) in claude_items(root).items():
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        try:
+            raw = parse_claude(sid, path)
+        except (OSError, ValueError):
+            continue
+        if raw["turns"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    return out
+
+
+COLLECTORS = {
+    "claude": collect_claude,
+    "codex": collect_codex,
+    "gemini": collect_gemini,
+    "antigravity": collect_antigravity,
+    "dsh": collect_dsh,
+    "cline": collect_cline,
+    "hermes": collect_hermes,
+    "opencode": collect_opencode,
+}

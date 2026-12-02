@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kifu"
 version = "0.0.1"
-description = "棋谱（Kifu）：AI 编程会话归档、未完成想法追踪、多 Agent 汇总与工作习惯分析控制台（支持 Claude Code、Codex、Gemini CLI、Antigravity、Cline、Hermes、OpenCode、DSH）。"
+description = "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Taro" }]
@@ -33,8 +33,8 @@ Homepage = "https://github.com/GaoMengGu/kifu"
 Issues = "https://github.com/GaoMengGu/kifu/issues"
 Upstream = "https://github.com/gweber/kifu"
 
-[tool.setuptools]
-packages = ["kifu"]
+[tool.setuptools.packages.find]
+include = ["kifu*"]
 
 [tool.setuptools.package-data]
 kifu = ["report.html", "web/*"]

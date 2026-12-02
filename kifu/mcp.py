@@ -72,12 +72,10 @@ def call(name, args):
             return {"kind": kind, "items": items}
         data = report.collect(con, habits_data={})
         if name == "kifu_ideas":
+            from . import domain
             limit = max(1, min(int(args.get("limit") or 8), 20))
             sessions_by_id = {s["id"]: s for s in data["sessions"]}
-            items = [
-                l for l in data["lines"]
-                if l["score"] > 0 and not l["mark"] and not l.get("archived") and set(l.get("kinds") or ()) != {"personal"}
-            ]
+            items = [l for l in data["lines"] if domain.is_open_idea(l)]
             project = _project()
             scope = args.get("scope") or "project"
             if scope == "project" and project not in ("~", "?") and not project.startswith("/"):

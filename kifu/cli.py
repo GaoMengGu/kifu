@@ -144,11 +144,12 @@ def cmd_threads(args, con):
 
 
 def cmd_ideas(args, con):
+    from . import domain
     data = report.collect(con, habits_data={})
     sessions_by_id = {s["id"]: s for s in data["sessions"]}
     items = [
-        report.compact(l, data, sessions_by_id=sessions_by_id) for l in data["lines"]
-        if l["score"] > 0 and not l["mark"] and not l.get("archived") and set(l.get("kinds") or ()) != {"personal"}
+        report.compact(l, data, sessions_by_id=sessions_by_id)
+        for l in data["lines"] if domain.is_open_idea(l)
     ]
     if args.q:
         words = args.q.lower().split()
