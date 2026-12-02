@@ -2,7 +2,9 @@
 
 **找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。**
 
-> 本项目基于上游开源项目 **[gweber/kifu](https://github.com/gweber/kifu)**（`v0.4.1`）进行深度中文重构与架构扩展。非常感谢原作者 **Taro ([gweber](https://github.com/gweber))** 提出将围棋「**棋谱（Kifu）**」与「**余味 / 潜力（Aji）**」概念引入 AI 编程会话复盘的绝佳创意与扎实基础。
+> 🚀 **在线交互 Demo（GitHub Pages）**：[https://gaomenggu.github.io/kifu/](https://gaomenggu.github.io/kifu/)（基于合成数据生成，无需部署即可体验全部看板、时间线、会话与习惯图表）
+>
+> 本项目基于上游开源项目 **[gweber/kifu](https://github.com/gweber/kifu)** 进行深度中文重构与架构扩展。非常感谢原作者 **Taro ([gweber](https://github.com/gweber))** 提出将围棋「**棋谱（Kifu）**」与「**余味 / 潜力（Aji）**」概念引入 AI 编程会话复盘的绝佳创意与扎实基础。
 
 Kifu 能够汇聚来自 **Claude Code、Codex CLI、Gemini CLI、Antigravity（反重力 CLI / IDE）、DSH、Cline、Hermes Agent、OpenCode** 以及任意自定义 Agent 的历史会话，自动脱敏、向量化并提炼其中尚未完成的想法——那些深夜提出的设计、答应要做却中途切走的事项、只完成了一半的清单——并跨会话、跨工具持续追踪，直到它们交付、放弃或沉寂，同时直观呈现你的工作节奏与使用习惯。
 
@@ -100,7 +102,10 @@ docker compose up -d
 docker compose exec -T app kifu probe-embed
 ```
 
-> 本仓库已配置 GitHub Actions 工作流（[.github/workflows/docker.yml](.github/workflows/docker.yml)）：合并到 `main` 或推送 `v*` 版本 Tag 后，会自动构建并推送 `ghcr.io/gaomenggu/kifu:latest`（同时支持 `linux/amd64` 与 `linux/arm64`）。
+> 本仓库已配置 GitHub Actions 自动化工作流：
+> - **镜像构建（[.github/workflows/docker.yml](.github/workflows/docker.yml)）**：仅在 `main` 分支更新、推送 `v*` 标签或发布 Release 时（且通过测试门禁后）才构建并推送多架构镜像 `ghcr.io/gaomenggu/kifu`（支持 `linux/amd64` 与 `linux/arm64`）；功能分支与 PR 推送不会触发镜像构建。
+> - **版本发布（[.github/workflows/release.yml](.github/workflows/release.yml)）**：在 GitHub Actions 手动触发 `release` 工作流，即可从 `0.0.1` 起自动打 `vX.Y.Z` 版本 Tag、生成 GitHub Release 并同步构建对应版本镜像。
+> - **静态 Demo（[.github/workflows/pages.yml](.github/workflows/pages.yml)）**：合并至 `main` 时自动生成单文件离线 Demo 并部署到 GitHub Pages（[https://gaomenggu.github.io/kifu/](https://gaomenggu.github.io/kifu/)）。
 
 访问 `http://127.0.0.1:18765`，在登录页输入 `KIFU_AUTH_KEY` 即可进入控制台。
 

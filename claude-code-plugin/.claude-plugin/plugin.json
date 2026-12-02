@@ -1,9 +1,9 @@
 {
   "name": "kifu",
-  "version": "0.4.1",
-  "description": "The ideas you left behind in earlier sessions: open ideas for the project when a session starts, tools to ask about and pick up an idea, and analysis of each session shortly after it ends. Needs the kifu CLI (pip install kifu).",
+  "version": "0.0.1",
+  "description": "棋谱（Kifu）：自动回收 AI 编程会话中遗落的想法、未完成事项与决策记录，并在新会话启动时提醒待继续事项。",
   "author": { "name": "Taro" },
-  "homepage": "https://github.com/GaoMengGu/kifu",
+  "homepage": "https://gaomenggu.github.io/kifu/",
   "repository": "https://github.com/GaoMengGu/kifu",
   "license": "MIT",
   "keywords": ["ideas", "sessions", "loose-ends", "productivity"]
