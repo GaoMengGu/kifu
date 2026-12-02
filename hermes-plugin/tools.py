@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import urllib.parse
 from typing import Any
 
 try:
@@ -28,7 +29,8 @@ def ideas(args: dict) -> dict:
 
 
 def idea(args: dict) -> dict:
-    status, data = client.get(f"/api/lines/{args['anchor']}")
+    enc = urllib.parse.quote(str(args["anchor"]), safe="")
+    status, data = client.get(f"/api/lines/{enc}")
     if status != 200:
         return {"ok": False, "error": f"no idea with anchor {args['anchor']}"}
     return {"ok": True, "title": data["title"], "status": data["status"], "mark": (data["mark"] or {}).get("state"),
@@ -50,7 +52,8 @@ def _after_quiet(check):
 
 
 def mark(args: dict) -> dict:
-    status, data = client.request("PUT", f"/api/lines/{args['anchor']}/mark",
+    enc = urllib.parse.quote(str(args["anchor"]), safe="")
+    status, data = client.request("PUT", f"/api/lines/{enc}/mark",
                                   body={"state": args["state"], "note": args.get("note") or ""})
     if status != 200:
         return {"ok": False, "error": f"kifu answered {status}: {data}"}

@@ -18,10 +18,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS moves(
   id INTEGER PRIMARY KEY, session_id TEXT, first_idx INT, last_idx INT, ts_first TEXT, ts_last TEXT,
   prompts TEXT, reply_tail TEXT, n_writes INT, n_commits INT, text_hash TEXT);
-CREATE INDEX IF NOT EXISTS moves_session ON moves(session_id);
 CREATE INDEX IF NOT EXISTS moves_session_idx ON moves(session_id, first_idx);
 CREATE TABLE IF NOT EXISTS vectors(text_hash TEXT PRIMARY KEY, vec BLOB);
-DROP TABLE IF EXISTS topics;
 """
 
 CONFIRMATIONS = ["ok", "okay", "yes", "yep", "yeah", "sure", "go", "go on", "go ahead", "continue", "proceed",
@@ -36,17 +34,18 @@ BUILTIN_COMMAND = re.compile(
 
 QUEUED_MARK = "[sent while the assistant was working]"
 
-_confirm_re = None
+_confirm_cache = (None, None)
 
 
 def _confirm_pattern():
-    global _confirm_re
-    if _confirm_re is None:
-        words = sorted({w.lower() for w in CONFIRMATIONS + config.get().confirmations}, key=len, reverse=True)
+    global _confirm_cache
+    extra = tuple(config.get().confirmations)
+    if _confirm_cache[0] != extra or _confirm_cache[1] is None:
+        words = sorted({w.lower() for w in CONFIRMATIONS + list(extra)}, key=len, reverse=True)
         alternatives = "|".join(re.escape(w) for w in words)
         # A lone option pick ("a", "2") also just confirms a choice the assistant offered.
-        _confirm_re = re.compile(rf"^\W*(?:{alternatives}|[a-d]|[1-9])(?:\W|$)", re.I)
-    return _confirm_re
+        _confirm_cache = (extra, re.compile(rf"^\W*(?:{alternatives}|[a-d]|[1-9])(?:\W|$)", re.I))
+    return _confirm_cache[1]
 
 
 def is_continuation(prompt):
@@ -64,7 +63,8 @@ def move_text(prompts, reply_tail):
 
 
 def build_moves(con, session_ids=None):
-    con.executescript(SCHEMA)
+    if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+        con.executescript(SCHEMA)
     if session_ids is None:
         con.execute("DELETE FROM moves")
         sessions = [r["id"] for r in con.execute("SELECT id FROM sessions WHERE automated=0 ORDER BY started")]
@@ -128,7 +128,7 @@ embedder = None
 
 
 def embed_texts(texts, batch=32):
-    """Vectors from any user-deployed OpenAI-compatible /v1/embeddings endpoint (Ollama, vLLM, Magpie, LiteLLM, OpenAI)."""
+    """Vectors from any user-deployed OpenAI-compatible /v1/embeddings endpoint (Ollama, vLLM, LiteLLM, OpenAI, etc.)."""
     if not texts:
         return np.zeros((0, 0), dtype=np.float32)
     cfg = config.get()

@@ -14,6 +14,8 @@ A promise is open when it was made in the last session of its idea and the idea 
 sessions continued the idea, the promise was most likely dealt with there.
 """
 import concurrent.futures as cf
+import contextlib
+import datetime as dt
 import hashlib
 import re
 
@@ -77,14 +79,17 @@ def excerpt(reply):
 
 def pending(con, only=None):
     """Sessions whose turns changed since their notes were taken, with their candidate turns."""
-    con.executescript(SCHEMA_SQL)
+    if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+        con.executescript(SCHEMA_SQL)
     q = """SELECT s.id, s.digest_hash, s.project, n.digest_hash AS noted FROM sessions s
            LEFT JOIN noted n ON n.session_id=s.id WHERE s.automated=0"""
+    expected_suffix = hashlib.sha1(analyze.system_prompt(SYSTEM).encode()).hexdigest()[:8]
     out = []
     for s in con.execute(q):
         if only is not None and s["id"] not in only:
             continue
-        if s["noted"] == _key(s["digest_hash"]):
+        digest_key = hashlib.sha1(f"{s['digest_hash']}|{expected_suffix}".encode()).hexdigest()[:16]
+        if s["noted"] == digest_key:
             continue
         turns = [dict(t) for t in con.execute("SELECT idx, ts, prompt, reply FROM turns WHERE session_id=? "
                                               "AND dup_of IS NULL AND reply != '' ORDER BY idx", (s["id"],))
@@ -116,79 +121,85 @@ def batches(sessions):
 def take(con_factory, backend=None, workers=None, only=None, log=print):
     """Read decisions and promises from new or changed sessions. Returns the number of batches that failed."""
     cfg = config.get()
-    backend = backend or cfg.backend
-    con = con_factory()
-    todo = pending(con, only)
-    with_turns = [s for s in todo if s["turns"]]
-    parts = list(batches(with_turns))
-    log(f"notes: {len(todo)} sessions to read, {sum(len(s['turns']) for s in with_turns)} turns in {len(parts)} calls")
-    system = analyze.system_prompt(SYSTEM)
-    digests = {s["session"]: s["digest"] for s in todo}
-    waiting = {}                            # session -> batches not answered yet
-    for n, batch in enumerate(parts):
-        for b in batch:
-            waiting.setdefault(b["session"], set()).add(n)
-    found = {}                              # session -> [(turn, ts, note)]
-    written = 0
+    backend = "openai" if backend == "local" else (backend or cfg.backend)
+    if backend == "local":
+        backend = "openai"
+    if backend in ("agent", "none"):
+        log(f"notes skipped: backend is '{backend}'")
+        return 0
+    with contextlib.closing(con_factory()) as con:
+        todo = pending(con, only)
+        with_turns = [s for s in todo if s["turns"]]
+        parts = list(batches(with_turns))
+        log(f"notes: {len(todo)} sessions to read, {sum(len(s['turns']) for s in with_turns)} turns in {len(parts)} calls")
+        system = analyze.system_prompt(SYSTEM)
+        digests = {s["session"]: s["digest"] for s in todo}
+        waiting = {}                            # session -> batches not answered yet
+        for n, batch in enumerate(parts):
+            for b in batch:
+                waiting.setdefault(b["session"], set()).add(n)
+        found = {}                              # session -> [(turn, ts, note)]
+        written = 0
 
-    def write(sid):
-        rows = found.pop(sid, [])
-        con.execute("DELETE FROM notes WHERE session_id=?", (sid,))
-        con.executemany("INSERT INTO notes(session_id, turn_idx, ts, kind, text, because, quote) VALUES (?,?,?,?,?,?,?)",
-                        [(sid, idx, ts, note["kind"], note["text"].strip(), (note.get("because") or "").strip(),
-                          (note.get("quote") or "")[:300]) for idx, ts, note in rows])
-        con.execute("INSERT OR REPLACE INTO noted VALUES (?,?,?)", (sid, _key(digests[sid]), len(rows)))
-        return len(rows)
+        def write(sid):
+            rows = found.pop(sid, [])
+            con.execute("DELETE FROM notes WHERE session_id=?", (sid,))
+            con.executemany("INSERT INTO notes(session_id, turn_idx, ts, kind, text, because, quote) VALUES (?,?,?,?,?,?,?)",
+                            [(sid, idx, ts, note["kind"], note["text"].strip(), (note.get("because") or "").strip(),
+                              (note.get("quote") or "")[:300]) for idx, ts, note in rows])
+            con.execute("INSERT OR REPLACE INTO noted VALUES (?,?,?)", (sid, _key(digests[sid]), len(rows)))
+            return len(rows)
 
-    for s in todo:
-        if not s["turns"]:
-            write(s["session"])
-    con.commit()
+        for s in todo:
+            if not s["turns"]:
+                write(s["session"])
+        con.commit()
 
-    def run(batch):
-        user = "\n\n".join(f"[E{n}] {b['ts'][:10]} · {b['project']}\nUSER: {b['text']}" for n, b in enumerate(batch, 1))
-        return analyze.BACKENDS[backend](system, user, schema=SCHEMA)
+        def run(batch):
+            user = "\n\n".join(f"[E{n}] {b['ts'][:10]} · {b['project']}\nUSER: {b['text']}" for n, b in enumerate(batch, 1))
+            return analyze.BACKENDS[backend](system, user, schema=SCHEMA)
 
-    failed = 0
-    with cf.ThreadPoolExecutor(workers or cfg.workers) as pool:
-        futures = {pool.submit(run, batch): n for n, batch in enumerate(parts)}
-        for done, f in enumerate(cf.as_completed(futures), 1):
-            n = futures[f]
-            batch = parts[n]
-            try:
-                out = f.result()
-            except analyze.Refused:
-                out = {"notes": []}                 # recorded as read, like a refused analysis
-            except Exception as exc:  # its sessions stay pending: the next run asks again
-                failed += 1
-                msg = " ".join(str(exc).split())[:360]
-                log(f"  {done}/{len(parts)} FAILED {msg}")
-                for b in batch:
-                    waiting.pop(b["session"], None)
-                    found.pop(b["session"], None)
-                continue
-            for note in out.get("notes", []):
-                i = note.get("excerpt")
-                if isinstance(i, int) and 1 <= i <= len(batch) and (note.get("text") or "").strip():
-                    b = batch[i - 1]
-                    if b["session"] in waiting:
-                        found.setdefault(b["session"], []).append((b["idx"], b["ts"], note))
-            # A session is written as soon as every batch holding its turns has answered.
-            for sid in {b["session"] for b in batch}:
-                if sid in waiting:
-                    waiting[sid].discard(n)
-                    if not waiting[sid]:
-                        del waiting[sid]
-                        written += write(sid)
-            con.commit()
-            log(f"  {done}/{len(parts)}")
-    log(f"notes: {written} decisions and promises")
-    return failed
+        failed = 0
+        with cf.ThreadPoolExecutor(workers or cfg.workers) as pool:
+            futures = {pool.submit(run, batch): n for n, batch in enumerate(parts)}
+            for done, f in enumerate(cf.as_completed(futures), 1):
+                n = futures[f]
+                batch = parts[n]
+                try:
+                    out = f.result()
+                except analyze.Refused:
+                    out = {"notes": []}                 # recorded as read, like a refused analysis
+                except Exception as exc:  # its sessions stay pending: the next run asks again
+                    failed += 1
+                    msg = " ".join(str(exc).split())[:360]
+                    log(f"  {done}/{len(parts)} FAILED {msg}")
+                    for b in batch:
+                        waiting.pop(b["session"], None)
+                        found.pop(b["session"], None)
+                    continue
+                for note in out.get("notes", []):
+                    i = note.get("excerpt")
+                    if isinstance(i, int) and 1 <= i <= len(batch) and (note.get("text") or "").strip():
+                        b = batch[i - 1]
+                        if b["session"] in waiting:
+                            found.setdefault(b["session"], []).append((b["idx"], b["ts"], note))
+                # A session is written as soon as every batch holding its turns has answered.
+                for sid in {b["session"] for b in batch}:
+                    if sid in waiting:
+                        waiting[sid].discard(n)
+                        if not waiting[sid]:
+                            del waiting[sid]
+                            written += write(sid)
+                con.commit()
+                log(f"  {done}/{len(parts)}")
+        log(f"notes: {written} decisions and promises")
+        return failed
 
 
 def for_lines(con, lines):
     """Attach each line's decisions and promises (by the turns its threads cover), and whether a promise is open."""
-    con.executescript(SCHEMA_SQL)
+    if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+        con.executescript(SCHEMA_SQL)
     notes = {}
     for n in con.execute("SELECT * FROM notes ORDER BY ts"):
         notes.setdefault(n["session_id"], []).append(dict(n))
@@ -212,7 +223,8 @@ def for_lines(con, lines):
 
 def recent_sessions(con, days=2):
     """Sessions that ended in the last days: what the drain after a session end reads, never a whole backfill."""
-    return {r["id"] for r in con.execute("SELECT id FROM sessions WHERE ended >= datetime('now', ?)", (f"-{days} days",))}
+    cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=days)).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return {r["id"] for r in con.execute("SELECT id FROM sessions WHERE ended >= ?", (cutoff,))}
 
 
 def search(con, kind, q=None, open_only=False, limit=50):

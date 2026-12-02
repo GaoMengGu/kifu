@@ -10,10 +10,22 @@ DIGEST_JOB = "kifu-digest"
 DIGEST_SCRIPT = """#!/usr/bin/env python3
 # Written by `hermes kifu setup` (kifu). Prints the digest of open ideas that went quiet.
 # A no_agent cron job delivers stdout; empty stdout means nothing is sent.
-import json, sys, urllib.request
+import json, os, pathlib, sys, urllib.request
 URL, QUIET = {url!r}, {quiet}
+key = (os.environ.get("KIFU_AUTH_KEY") or os.environ.get("KIFU_MANAGEMENT_KEY") or os.environ.get("KIFU_API_KEY") or "").strip()
+if not key:
+    try:
+        import yaml
+        home = pathlib.Path(os.environ.get("HERMES_HOME") or pathlib.Path.home() / ".hermes")
+        cfg = yaml.safe_load((home / "config.yaml").read_text()) or {{}}
+        settings = (((cfg.get("plugins") or {{}}).get("entries") or {{}}).get("kifu") or {{}}).get("settings") or {{}}
+        key = str(settings.get("api_key") or settings.get("auth_key") or "").strip()
+    except Exception:
+        pass
+headers = {{"Authorization": f"Bearer {{key}}"}} if key else {{}}
+req = urllib.request.Request(f"{{URL}}/api/digest?quiet_days={{QUIET}}&limit=5", headers=headers)
 try:
-    with urllib.request.urlopen(f"{{URL}}/api/digest?quiet_days={{QUIET}}&limit=5", timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=30) as r:
         data = json.load(r)
 except Exception as exc:
     print(f"kifu digest: kifu is not reachable at {{URL}} ({{exc}})")

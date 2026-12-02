@@ -3,7 +3,7 @@ let DATA = /*__KIFU_DATA__*/null;
 const LIVE = !DATA;
 
 const $ = s => document.querySelector(s);
-const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const days = (a, b) => Math.max(0, Math.round((new Date(b) - new Date(a)) / 864e5));
 const MINOR = new Set(["question", "chore", "personal"]);
 const LABELS = {
@@ -11,7 +11,7 @@ const LABELS = {
   done: "已完成", dismissed: "已忽略", quiet: "已沉寂", open: "待继续",
   "go on": "继续确认", "answered later": "稍后回答", "switched topic": "切换话题", "session ended": "会话结束",
   pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析", link: "汇总", run: "分析", sync_link: "同步并汇总",
-  running: "运行中", failed: "失败", queued: "等待中", skipped: "已跳过",
+  running: "运行中", failed: "失败", queued: "等待中", skipped: "已跳过", cancelled: "已取消", cancelling: "正在取消",
   linked: "已汇总", pending_link: "待汇总", pending_analyze: "待提炼", pending_embed: "待向量化",
   no_threads: "已提炼·无线索", refused: "已拒答", archived: "已归档",
   "shipped or done": "已交付 / 完成", "dropped or dismissed": "已放弃 / 忽略",
@@ -136,8 +136,37 @@ function confirmDialog(title, message, confirmLabel = "确认") {
 // ---- API Helper with 401 Gate Handling ----
 let AUTH_REQUIRED = false;
 let HEALTH_INFO = null;
+let jobPollTimer = null;
+
+function stopJobPolling() {
+  if (jobPollTimer) {
+    clearInterval(jobPollTimer);
+    jobPollTimer = null;
+  }
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    if (!document.execCommand("copy")) throw new Error("copy blocked");
+  } finally {
+    ta.remove();
+  }
+}
 
 function showAuthGate(msg = "") {
+  stopJobPolling();
   $("#app-shell").hidden = true;
   $("#auth-gate").hidden = false;
   const err = $("#auth-error");
@@ -160,7 +189,7 @@ async function send(method, url, body) {
   return apiFetch(url, {method, headers: {"content-type": "application/json"}, body: JSON.stringify(body)});
 }
 
-// ---- Auth Flow (CLIProxyAPI / Magpie Style) ----
+// ---- Auth Flow (Access-Key Login Gate) ----
 if (LIVE) {
   $("#auth-toggle-vis").addEventListener("click", () => {
     const inp = $("#auth-key");
@@ -346,7 +375,7 @@ function effortChip(e) {
   if (!e || !e.minutes) return "";
   const t = e.tokens_out ? ` · ${tokens(e.tokens_out)} 输出` : "";
   const detail = e.tokens_out ? `${tokens(e.tokens_in)} 输入，${tokens(e.tokens_cache)} 缓存，${tokens(e.tokens_out)} 输出` : "此工具无 token 统计";
-  return `<span title="活跃时长；${detail}">${hours(e.minutes)}${t}</span>`;
+  return `<span title="活跃时长；${esc(detail)}">${hours(e.minutes)}${t}</span>`;
 }
 
 function activity(c) {
@@ -579,7 +608,7 @@ function renderAji() {
     $("#view-aji").innerHTML = `<div class="empty">
       <div>暂无匹配的待继续想法。</div>
       ${LIVE ? `<div class="empty-actions">
-        <button class="btn btn-ghost" onclick="document.querySelector('[data-job=pull]')?.click()">同步</button>
+        <button class="btn btn-ghost" data-trigger-job="pull">同步</button>
         <button class="btn btn-accent-soft" data-open-settings="agent">通过 Agent Skill 接入与提炼</button>
       </div>` : ""}
     </div>`;
@@ -1487,7 +1516,7 @@ async function inspectSession(sid) {
         ${cached?.pipeline ? pipeBadge(cached.pipeline) : ""}
         <span>${esc(fmtDateTime(s.started))}${APP_TZ ? ` (${esc(APP_TZ)})` : ""}</span>
       </div>${turnsHtml}`,
-      footHtml: `<button type="button" class="btn btn-primary" onclick="document.getElementById('modal-close').click()">关闭</button>`,
+      footHtml: `<button type="button" class="btn btn-primary" data-close-modal="1">关闭</button>`,
     });
   } catch (ex) {
     openModal({title: "读取失败", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
@@ -1620,9 +1649,10 @@ function openMergeModal(l) {
 // ---- Background Jobs ----
 function initJobs() {
   $("#jobs").hidden = false;
+  stopJobPolling();
   const banner = $("#job-banner"), status = $("#jobstatus"), logEl = $("#job-log-drawer");
   const dismissBtn = $("#btn-job-dismiss");
-  let analysisReady = true, polling = null;
+  let analysisReady = true;
 
   const poll = async id => {
     try {
@@ -1638,16 +1668,20 @@ function initJobs() {
       document.querySelectorAll("#jobs button[data-job]").forEach(b =>
         b.disabled = j.status === "running" || (b.dataset.job === "run" && !analysisReady));
       if (j.status !== "running") {
-        clearInterval(polling); polling = null;
+        stopJobPolling();
         if (j.status === "done") {
           toast(`${label(j.kind)}已完成，正在更新数据…`, "ok");
           await refreshReport();
         }
       }
-    } catch (e) { clearInterval(polling); polling = null; }
+    } catch (e) { stopJobPolling(); }
   };
 
-  const follow = id => { if (!polling) polling = setInterval(() => poll(id), 2000); poll(id); };
+  const follow = id => {
+    stopJobPolling();
+    jobPollTimer = setInterval(() => poll(id), 2000);
+    poll(id);
+  };
   followJob = follow;
   startJobKind = async kind => {
     try {
@@ -1708,7 +1742,12 @@ function wireEventsOnce() {
   appWired = true;
   document.querySelectorAll(".tabs button, .mobile-nav button").forEach(b =>
     b.addEventListener("click", () => { show(b.dataset.view); scrollTo({top: 0, behavior: "smooth"}); }));
-  ["#q", "#area", "#tool", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
+  let qTimer = null;
+  $("#q")?.addEventListener("input", () => {
+    clearTimeout(qTimer);
+    qTimer = setTimeout(render, 150);
+  });
+  ["#area", "#tool", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
   document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
     applyDensity(b.dataset.density);
     if (density === "full" && drawerAnchor) closeIdeaDrawer();
@@ -1820,8 +1859,22 @@ function wireEventsOnce() {
 
     const copyEl = e.target.closest("code.cmd, [data-copy]");
     if (copyEl) {
-      navigator.clipboard?.writeText(copyEl.textContent);
-      toast("已复制到剪贴板", "ok");
+      try {
+        await copyText(copyEl.textContent);
+        toast("已复制到剪贴板", "ok");
+      } catch (ex) {
+        toast("复制失败，请手动选中复制", "error");
+      }
+      return;
+    }
+    const closeModalBtn = e.target.closest("[data-close-modal]");
+    if (closeModalBtn) {
+      closeModal();
+      return;
+    }
+    const triggerJobBtn = e.target.closest("[data-trigger-job]");
+    if (triggerJobBtn && LIVE) {
+      startJobKind?.(triggerJobBtn.dataset.triggerJob);
       return;
     }
     const jumpStage = e.target.closest("[data-jump-stage]");

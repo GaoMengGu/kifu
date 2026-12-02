@@ -19,7 +19,7 @@ Kifu 能够汇聚来自 **Claude Code、Codex CLI、Gemini CLI、Antigravity（�
 1. **向量模型解耦，由用户自行部署**
    - 移除容器内嵌的本地 `ollama` 服务与强依赖，轻量化部署。
    - 支持任意兼容 OpenAI `/v1/embeddings` 的外部向量服务（自建 Ollama、vLLM、OneAPI/网关、SiliconFlow、OpenAI 等），支持环境变量 `KIFU_EMBED_URL` / `KIFU_EMBED_MODEL` / `KIFU_EMBED_API_KEY` 配置，并提供瞬态重试与 `kifu probe-embed` / 网页一键连通性测试。
-2. **CLIProxyAPI / Magpie 风格访问密钥门户认证**
+2. **访问密钥登录门户与令牌鉴权**
    - 彻底告别浏览器原生 HTTP Basic 弹窗，改为美观的**访问密钥登录页**。
    - 登录后签发 HMAC-SHA256 签名 `HttpOnly` 会话 Cookie（支持 30 天记住登录与登录防爆破限流）；API 同时支持 `Authorization: Bearer <key>`、`X-Management-Key`、`X-API-Key` 鉴权。
    - 支持可选的独立推送密钥 `KIFU_INGEST_KEY`（仅授权 `/api/ingest/*`，方便远程 Agent / Skill 安全推送而不暴露管理权限）。
@@ -72,7 +72,7 @@ cp deploy/config.example.toml deploy/config.toml
 2. 编辑 `.env`，填写访问密钥与**自行部署的外部向量化服务**信息（服务端大模型分析 API 为可选项）：
 
 ```dotenv
-# 网页与 API 访问密钥（CLIProxyAPI / Magpie 风格登录）
+# 网页与 API 访问密钥（门户登录与 Bearer 鉴权）
 KIFU_AUTH_KEY=请替换为强随机密钥
 # 可选：为外部 Agent Skill 分配独立推送密钥
 # KIFU_INGEST_KEY=

@@ -37,8 +37,15 @@ ANYWHERE = ["you always", "every time", "each time", "from now on", "in future",
             "how often", "remember to", "remember that", "keep in mind", "ab jetzt", "in zukunft", "merk dir", "wie oft",
             "jedes mal", "schon wieder", "hatte ich gesagt", "hatte ich doch gesagt", "not again", "i said", "again and again",
             "immer wieder", "nicht mehr", "no more"]
-CUE = re.compile(r"^\W*(?:" + "|".join(re.escape(w) for w in STARTS) + r")\b|\b(?:"
-                 + "|".join(re.escape(w) for w in ANYWHERE) + r")\b", re.I)
+ZH_STARTS = ["不要", "别再", "请勿", "请不要", "禁止", "永远不要", "绝对不要", "停止", "错了", "不对", "为什么又", "怎么又"]
+ZH_ANYWHERE = ["每次都", "每一次都", "以后都", "今后", "下次别", "下次不要", "不要再", "记住", "请记住", "务必",
+               "必须", "跟你说过", "和你说过", "说了多少次", "强调过", "一律使用", "只允许"]
+CUE = re.compile(
+    r"^\W*(?:(?:" + "|".join(re.escape(w) for w in STARTS) + r")\b|" + "|".join(re.escape(w) for w in ZH_STARTS) + r")"
+    r"|\b(?:" + "|".join(re.escape(w) for w in ANYWHERE) + r")\b"
+    r"|(?:" + "|".join(re.escape(w) for w in ZH_ANYWHERE) + r")",
+    re.I,
+)
 
 SCHEMA = {"type": "object", "required": ["rules"], "properties": {"rules": {"type": "array", "items": {
     "type": "object", "required": ["rule", "prompts", "scope", "covered_by", "why"],
@@ -99,7 +106,8 @@ def rule_files(root=None):
 def existing_rules(files):
     parts, budget = [], RULES_CHARS
     for f in files:
-        text = open(f, errors="replace").read().strip()
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
         if not text:
             continue
         chunk = f"## {f}\n{text[:max(0, min(len(text), budget // 2 if len(files) > 1 else budget))]}"
@@ -115,8 +123,9 @@ SCHEMA_SQL = "CREATE TABLE IF NOT EXISTS rule_runs(input_hash TEXT PRIMARY KEY, 
 
 def suggest(con, backend=None, refresh=False, root=None, log=print):
     cfg = config.get()
-    backend = backend or cfg.backend
-    con.execute(SCHEMA_SQL)
+    backend = "openai" if backend == "local" else (backend or cfg.backend)
+    if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+        con.execute(SCHEMA_SQL)
     cands = candidates(con)
     if not cands:
         return {"rules": [], "candidates": 0, "cached": False}
@@ -130,6 +139,8 @@ def suggest(con, backend=None, refresh=False, root=None, log=print):
     if row and not refresh:
         result = json.loads(row["result"])
         cached = True
+    elif backend in ("agent", "none"):
+        return {"rules": [], "candidates": len(cands), "cached": False, "files": files}
     else:
         log(f"asking {backend} about {len(cands)} correction-like prompts against {len(files)} rules files")
         result = analyze.BACKENDS[backend](system, listing, schema=SCHEMA)

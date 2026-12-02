@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 
@@ -169,7 +170,9 @@ def codex_parse(sid, path, **_):
 
 
 def codex_resume(session):
-    return f"cd {session['cwd']} && codex resume {session['id'].removeprefix('codex-')}" if session.get("cwd") else None
+    if not session.get("cwd"):
+        return None
+    return f"cd {shlex.quote(session['cwd'])} && codex resume {shlex.quote(session['id'].removeprefix('codex-'))}"
 
 
 # ---- Gemini CLI ---------------------------------------------------------------------------------------------
@@ -244,7 +247,7 @@ def gemini_parse(sid, path, known_cwds=(), **_):
 
 
 def gemini_resume(session):
-    return f"cd {session['cwd']} && gemini --list-sessions" if session.get("cwd") else None
+    return f"cd {shlex.quote(session['cwd'])} && gemini --list-sessions" if session.get("cwd") else None
 
 
 # ---- Cline (VS Code extension) ------------------------------------------------------------------------------
@@ -373,7 +376,7 @@ def hermes_parse(sid, path, **_):
 
 
 def hermes_resume(session):
-    return f"hermes --resume {session['id'].removeprefix('hermes-')}"
+    return f"hermes --resume {shlex.quote(session['id'].removeprefix('hermes-'))}"
 
 
 # ---- OpenCode -----------------------------------------------------------------------------------------------
@@ -422,7 +425,9 @@ def opencode_parse(sid, path, **_):
 
 
 def opencode_resume(session):
-    return f"cd {session['cwd']} && opencode --session {session['id'].removeprefix('opencode-')}" if session.get("cwd") else None
+    if not session.get("cwd"):
+        return None
+    return f"cd {shlex.quote(session['cwd'])} && opencode --session {shlex.quote(session['id'].removeprefix('opencode-'))}"
 
 
 # ---- DSH & Generic Agent Exchange Format --------------------------------------------------------------------
@@ -584,8 +589,8 @@ def dsh_parse(sid, path, **_):
 
 
 def dsh_resume(session):
-    sid = session["id"].removeprefix("dsh-")
-    return f"cd {session['cwd']} && dsh --resume {sid}" if session.get("cwd") else f"dsh --resume {sid}"
+    sid = shlex.quote(session["id"].removeprefix("dsh-"))
+    return f"cd {shlex.quote(session['cwd'])} && dsh --resume {sid}" if session.get("cwd") else f"dsh --resume {sid}"
 
 
 def generic_items(root):
@@ -722,7 +727,7 @@ def antigravity_parse(sid, path, known_cwds=(), **_):
 
 
 def antigravity_resume(session):
-    sid = session["id"].removeprefix("antigravity-")
+    sid = shlex.quote(session["id"].removeprefix("antigravity-"))
     return f"agy resume {sid}"
 
 
@@ -741,5 +746,6 @@ ADAPTERS = {
 def resume_command(session):
     tool = session.get("tool") or "claude"
     if tool == "claude":
-        return f"cd {session['cwd']} && claude --resume {session['id']}"
+        sid = shlex.quote(str(session["id"]))
+        return f"cd {shlex.quote(session['cwd'])} && claude --resume {sid}" if session.get("cwd") else f"claude --resume {sid}"
     return ADAPTERS[tool][2](session) if tool in ADAPTERS else None

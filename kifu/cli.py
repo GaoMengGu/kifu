@@ -145,7 +145,10 @@ def cmd_threads(args, con):
 
 def cmd_ideas(args, con):
     data = report.collect(con, habits_data={})
-    items = [report.compact(l, data) for l in data["lines"] if l["score"] > 0 and not l["mark"]]
+    items = [
+        report.compact(l, data) for l in data["lines"]
+        if l["score"] > 0 and not l["mark"] and not l.get("archived") and set(l.get("kinds") or ()) != {"personal"}
+    ]
     if args.q:
         words = args.q.lower().split()
         items = [i for i in items if all(w in json.dumps(i).lower() for w in words)]
@@ -221,12 +224,15 @@ def cmd_resume(args, con):
     ssh = next((s.ssh for s in config.get().source_list() if s.host == host), None)
     if not ssh:
         sys.exit(f"the idea ran on {host}, which has no ssh source; `kifu brief {line['anchor']}` prints the brief")
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as fh:
         fh.write(text)
     remote = f"/tmp/kifu-brief-{line['anchor'].split(':')[0]}.md"
-    subprocess.run(["scp", "-q", fh.name, f"{ssh}:{remote}"], check=True)
-    os.unlink(fh.name)
-    command = f"cd {shlex.quote(cwd)} && claude \"$(cat {shlex.quote(remote)})\""
+    try:
+        subprocess.run(["scp", "-q", fh.name, f"{ssh}:{remote}"], check=True)
+    finally:
+        if os.path.exists(fh.name):
+            os.unlink(fh.name)
+    command = f"cd {shlex.quote(cwd or '.')} && claude \"$(cat {shlex.quote(remote)})\""
     os.execvp("ssh", ["ssh", "-t", ssh, command])
 
 
@@ -279,10 +285,18 @@ def cmd_memory_check(args, con):
 def cmd_config(args, con):
     cfg = config.get()
     out = dataclasses.asdict(cfg)
+    for secret_field in ("embed_api_key", "openai_api_key"):
+        if out.get(secret_field):
+            out[secret_field] = "***"
     out["db_path"], out["archive_dir"] = cfg.db_path, cfg.archive_dir
     out["sources"] = [dataclasses.asdict(s) for s in cfg.source_list()]
     print(f"# {cfg.path or 'no config file: defaults (' + str(config.default_path()) + ')'}")
     print(json.dumps(out, indent=2))
+
+
+def cmd_hook(args, con):
+    from .hooks import main as hook_main
+    sys.exit(hook_main(args.hook_args))
 
 
 def main(argv=None):
@@ -337,7 +351,8 @@ def main(argv=None):
     s = sub.add_parser("reclassify", help="move private conversation out of the ideas (chat tools by default)")
     s.add_argument("--tool", action="append", help="tool to review, repeatable (default: tools weighted below 1)")
     s.add_argument("--backend", choices=sorted(analyze.BACKENDS))
-    sub.add_parser("hook", help="Claude Code hooks: kifu hook session-start | session-end")
+    s = sub.add_parser("hook", help="Claude Code hooks: kifu hook session-start | prompt-submit | session-end")
+    s.add_argument("hook_args", nargs=argparse.REMAINDER, help="hook event name")
     for name, help_ in (("brief", "a brief for picking an idea up again"),
                         ("resume", "start a new Claude Code session from an idea's brief")):
         s = sub.add_parser(name, help=help_)
@@ -374,17 +389,22 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.config:
         os.environ["KIFU_CONFIG"] = args.config
-    if args.cmd in ("demo", "config", "install", "mcp", "drain", "probe-embed"):
+        config.set_current(config.load(args.config))
+    if args.cmd in ("demo", "config", "install", "mcp", "drain", "probe-embed", "pull", "serve", "hook"):
         con = None
     else:
         args.db = args.db or config.get().db_path
         con = db.connect(args.db)
-    {"pull": cmd_pull, "scan": cmd_scan, "embed": cmd_embed, "analyze": cmd_analyze, "link": cmd_link,
-     "verify": cmd_verify, "run": cmd_run, "ideas": cmd_ideas, "sessions": cmd_sessions, "show": cmd_show, "threads": cmd_threads,
-     "serve": cmd_serve, "report": cmd_report, "demo": cmd_demo, "config": cmd_config, "probe-embed": cmd_probe_embed,
-     "redact": cmd_redact, "mcp": cmd_mcp, "brief": cmd_brief, "resume": cmd_resume, "drain": cmd_drain,
-     "install": cmd_install, "reclassify": cmd_reclassify, "memory-check": cmd_memory_check, "blame": cmd_blame, "rules": cmd_rules, "notes": cmd_notes,
-     "decisions": cmd_decisions, "promises": cmd_decisions}[args.cmd](args, con)
+    try:
+        {"pull": cmd_pull, "scan": cmd_scan, "embed": cmd_embed, "analyze": cmd_analyze, "link": cmd_link,
+         "verify": cmd_verify, "run": cmd_run, "ideas": cmd_ideas, "sessions": cmd_sessions, "show": cmd_show, "threads": cmd_threads,
+         "serve": cmd_serve, "report": cmd_report, "demo": cmd_demo, "config": cmd_config, "probe-embed": cmd_probe_embed,
+         "redact": cmd_redact, "mcp": cmd_mcp, "brief": cmd_brief, "resume": cmd_resume, "drain": cmd_drain, "hook": cmd_hook,
+         "install": cmd_install, "reclassify": cmd_reclassify, "memory-check": cmd_memory_check, "blame": cmd_blame, "rules": cmd_rules, "notes": cmd_notes,
+         "decisions": cmd_decisions, "promises": cmd_decisions}[args.cmd](args, con)
+    finally:
+        if con is not None:
+            con.close()
 
 
 if __name__ == "__main__":

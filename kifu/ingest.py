@@ -178,6 +178,8 @@ def _normalize_thread(raw: dict, n_moves: int) -> dict:
 
 
 def _store_one_analysis(con, item: dict, *, default_analyzer: str) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("each analysis item must be a JSON object")
     sid = (item.get("session_id") or "").strip()
     if not sid:
         raise ValueError("analysis item missing session_id")
@@ -223,13 +225,17 @@ def _store_one_analysis(con, item: dict, *, default_analyzer: str) -> dict:
 
     notes_count = 0
     if "decisions" in item or "promises" in item or "notes" in item:
-        con.executescript(notes.SCHEMA_SQL)
         con.execute("DELETE FROM notes WHERE session_id=?", (sid,))
         note_rows = []
         default_turn = turns[-1]["idx"] if turns else 0
         default_ts = s["ended"] or s["started"] or _now_iso()
         for kind, key_name in (("decision", "decisions"), ("promise", "promises")):
-            for n in item.get(key_name) or []:
+            raw_list = item.get(key_name) or []
+            if not isinstance(raw_list, list):
+                raise ValueError(f"{key_name} must be a list")
+            for n in raw_list:
+                if not isinstance(n, dict):
+                    raise ValueError(f"each {kind} item must be a JSON object")
                 text = redact((n.get("text") or "").strip())
                 if not text:
                     continue
@@ -237,7 +243,12 @@ def _store_one_analysis(con, item: dict, *, default_analyzer: str) -> dict:
                 ts = agents.iso(n.get("ts")) or default_ts
                 note_rows.append((sid, t_idx, ts, kind, text, redact((n.get("because") or "").strip()),
                                   redact((n.get("quote") or "").strip())[:300]))
-        for n in item.get("notes") or []:
+        raw_notes = item.get("notes") or []
+        if not isinstance(raw_notes, list):
+            raise ValueError("notes must be a list")
+        for n in raw_notes:
+            if not isinstance(n, dict):
+                raise ValueError("each note item must be a JSON object")
             kind = n.get("kind")
             text = redact((n.get("text") or "").strip())
             if kind in ("decision", "promise") and text:
@@ -268,8 +279,10 @@ def ingest_analysis(con, payload: dict, *, auto_embed: bool = True, auto_link: b
         raise ValueError("analyses must be a non-empty list")
 
     with _ingest_lock:
-        results = [_store_one_analysis(con, item, default_analyzer=default_analyzer) for item in items]
-        con.commit()
+        if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+            con.executescript(notes.SCHEMA_SQL)
+        with con:
+            results = [_store_one_analysis(con, item, default_analyzer=default_analyzer) for item in items]
 
         threads_embedded = 0
         embed_error = None
@@ -301,6 +314,8 @@ def ingest_links(con, payload: dict) -> dict:
         raise ValueError("consolidations must be a non-empty list")
     overrides = {}
     for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("each consolidation item must be a JSON object")
         h = (item.get("input_hash") or "").strip()
         if not h:
             raise ValueError("consolidation item missing input_hash")
@@ -326,6 +341,11 @@ def ingest_links(con, payload: dict) -> dict:
 def ingest_bundle(con, payload: dict) -> dict:
     """One-shot agent submission: sessions + optional inline or separate analyses -> embed -> link."""
     sessions_in = payload.get("sessions") or []
+    if not isinstance(sessions_in, list):
+        raise ValueError("sessions must be a list")
+    raw_explicit_analyses = payload.get("analyses") or []
+    if not isinstance(raw_explicit_analyses, list):
+        raise ValueError("analyses must be a list")
     auto_embed = bool(payload.get("auto_embed", True))
     auto_link = bool(payload.get("auto_link", True))
     default_host = (payload.get("host") or "agent").strip()
@@ -360,11 +380,12 @@ def ingest_bundle(con, payload: dict) -> dict:
         )
     elif auto_link and sess_res["embed_error"] is None:
         # If no analyses were supplied but threads already exist, keep lines fresh.
-        if con.execute("SELECT COUNT(*) FROM threads").fetchone()[0]:
-            try:
-                link.build_lines(con, backend="agent", log=lambda _m: None)
-                ana_res["linked"] = True
-            except Exception as exc:
-                ana_res["embed_error"] = str(exc)
+        with _ingest_lock:
+            if con.execute("SELECT COUNT(*) FROM threads").fetchone()[0]:
+                try:
+                    link.build_lines(con, backend="agent", log=lambda _m: None)
+                    ana_res["linked"] = True
+                except Exception as exc:
+                    ana_res["embed_error"] = str(exc)
 
     return {"sessions": sess_res, "analysis": ana_res}

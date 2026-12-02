@@ -8,7 +8,9 @@ prompt-submit  asks the service whether the prompt resembles an earlier idea, an
                (see dejavu.py). Without a running service it does nothing: embedding here would be too slow.
 session-end    queues the finished session, so kifu analyzes it minutes later instead of on the next manual run.
 """
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import os
 import subprocess
@@ -19,6 +21,18 @@ from . import auth, config, db
 from .extract import area_of, project_name
 
 TOP = 3
+
+
+@contextlib.contextmanager
+def queue_file_lock():
+    cfg = config.get()
+    os.makedirs(cfg.data_dir, exist_ok=True)
+    with open(os.path.join(cfg.data_dir, "queue.lock"), "a+") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
 
 
 def _read_stdin():
@@ -37,9 +51,11 @@ def open_ideas_for(con, cwd, top=TOP):
     rows = con.execute("""SELECT l.anchor, COALESCE(m.title, l.title) AS title, l.status, l.loose_ends, l.last_ts,
                           l.score, c.settled
                           FROM lines l LEFT JOIN checks c ON c.anchor=l.anchor LEFT JOIN marks m ON m.anchor=l.anchor
-                          WHERE l.score > 0 AND m.state IS NULL
-                          AND EXISTS (SELECT 1 FROM json_each(l.areas) WHERE json_each.value=?)
-                          ORDER BY l.score DESC""", (area,)).fetchall()
+                          LEFT JOIN projects p ON p.name=COALESCE(m.project, l.project)
+                          WHERE l.score > 0 AND m.state IS NULL AND COALESCE(p.archived, 0) = 0
+                          AND (m.project = ? OR (m.project IS NULL AND EXISTS (
+                               SELECT 1 FROM json_each(l.areas) WHERE json_each.value=?)))
+                          ORDER BY l.score DESC""", (area, area)).fetchall()
     ideas = []
     for r in rows:
         loose = json.loads(r["loose_ends"] or "[]")
@@ -60,8 +76,8 @@ def session_start(payload):
     cwd = payload.get("cwd") or os.getcwd()
     if not os.path.exists(config.get().db_path):
         return None
-    con = db.connect()
-    area, ideas = open_ideas_for(con, cwd)
+    with db.managed() as con:
+        area, ideas = open_ideas_for(con, cwd)
     if not ideas:
         return None
     user_lines = [f"kifu: {len(ideas)} open idea{'s' if len(ideas) > 1 else ''} in {area}"]
@@ -80,10 +96,11 @@ DEJAVU_TIMEOUT = 1.5
 
 
 def _post(path, body, timeout):
-    url = f"http://127.0.0.1:{config.get().server_port}{path}"
+    base = (os.environ.get("KIFU_URL") or f"http://127.0.0.1:{config.get().server_port}").rstrip("/")
+    url = f"{base}{path}"
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"content-type": "application/json"})
-    key = auth.management_key()
+    key = auth.management_key() or (os.environ.get("KIFU_API_KEY") or "").strip()
     if key:
         req.add_header("Authorization", f"Bearer {key}")
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -113,16 +130,16 @@ def session_end(payload):
     os.makedirs(cfg.data_dir, exist_ok=True)
     entry = {"session_id": payload.get("session_id"), "transcript": payload.get("transcript_path"),
              "reason": payload.get("reason"), "at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds")}
-    with open(queue_path(), "a") as fh:
+    with queue_file_lock(), open(queue_path(), "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry) + "\n")
     try:
         _post("/api/queue", {}, 0.5)
         return None                     # the service drains the queue
     except OSError:
         pass
-    log = open(os.path.join(cfg.data_dir, "drain.log"), "a")
-    subprocess.Popen([sys.executable, "-m", "kifu", "drain"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                     start_new_session=True, env={**os.environ, **({"KIFU_CONFIG": cfg.path} if cfg.path else {})})
+    with open(os.path.join(cfg.data_dir, "drain.log"), "a", encoding="utf-8") as log:
+        subprocess.Popen([sys.executable, "-m", "kifu", "drain"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                         start_new_session=True, env={**os.environ, **({"KIFU_CONFIG": cfg.path} if cfg.path else {})})
     return None
 
 

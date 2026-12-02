@@ -40,15 +40,16 @@ ASSIGNMENTS = [
 URL_CREDENTIALS = re.compile(r"\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):([^\s/@]{3,})@", re.I)
 BEARER = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9_\-.=]{20,})")
 
-_compiled = None
+_compiled_cache = (None, None)
 
 
 def _tokens():
-    global _compiled
-    if _compiled is None:
-        extra = [("custom", p) for p in config.get().redact_patterns]
-        _compiled = [(kind, re.compile(p, re.S)) for kind, p in TOKENS + extra]
-    return _compiled
+    global _compiled_cache
+    extra_cfg = tuple(config.get().redact_patterns)
+    if _compiled_cache[0] != extra_cfg or _compiled_cache[1] is None:
+        extra = [("custom", p) for p in extra_cfg]
+        _compiled_cache = (extra_cfg, [(kind, re.compile(p, re.S)) for kind, p in TOKENS + extra])
+    return _compiled_cache[1]
 
 
 def redact(text):
@@ -100,13 +101,18 @@ COLUMNS = {
     "threads": ["title", "summary", "quote", "next_step", "loose_ends"],
     "lines": ["title", "summary", "verdict", "next_step", "loose_ends"],
     "checks": ["commits", "note"],
+    "notes": ["text", "because", "quote"],
+    "rule_runs": ["result"],
 }
 
 
 def scrub_database(con, log=print):
     """Redact every stored text column in place. Idempotent; returns the number of changed values."""
+    existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     changed = 0
     for table, columns in COLUMNS.items():
+        if table not in existing:
+            continue
         rows = con.execute(f"SELECT rowid AS rid, {', '.join(columns)} FROM {table}").fetchall()
         for row in rows:
             updates = {c: redact(row[c]) for c in columns if row[c] and redact(row[c]) != row[c]}

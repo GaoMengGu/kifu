@@ -7,7 +7,7 @@ import json
 
 from . import report
 
-INSTRUCTION = """We are picking up an idea from earlier Claude Code sessions. The brief below was put together by kifu
+INSTRUCTION = """We are picking up an idea from earlier coding sessions. The brief below was put together by kifu
 from those sessions and from git. It may be out of date: before changing anything, look at the current state of
 the files it mentions, tell me what you find, and propose how to continue with the open loose ends."""
 
@@ -63,7 +63,8 @@ def build(con, line, data, with_instruction=True):
     if line["next"]:
         out += ["", f"Suggested next step: {line['next']}"]
     if check.get("commits_since"):
-        commits = json.loads(con.execute("SELECT commits FROM checks WHERE anchor=?", (line["anchor"],)).fetchone()[0])
+        chk_row = con.execute("SELECT commits FROM checks WHERE anchor=?", (line["anchor"],)).fetchone()
+        commits = json.loads(chk_row[0] or "[]") if chk_row else []
         out += ["", f"Since the idea went quiet, {check['commits_since']}{'+' if check.get('commits_capped') else ''} "
                 f"commits touched its files in {check.get('repo')}:"]
         out += [f"- {c['date'][:10]} {c['sha']} {c['subject'][:120]}" for c in commits[:5]]

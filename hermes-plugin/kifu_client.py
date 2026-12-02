@@ -44,14 +44,37 @@ def setting(key: str, default):
     return _from_hermes_config(key, default)
 
 
+def api_key(ctx=None) -> str:
+    for var in ("KIFU_AUTH_KEY", "KIFU_MANAGEMENT_KEY", "KIFU_API_KEY"):
+        val = (os.environ.get(var) or "").strip()
+        if val:
+            return val
+    if ctx is not None:
+        for cfg_key in ("api_key", "auth_key"):
+            try:
+                value = ctx.get_config(cfg_key, None)
+                if value:
+                    return str(value).strip()
+            except Exception:
+                pass
+    for cfg_key in ("api_key", "auth_key"):
+        val = _from_hermes_config(cfg_key, "")
+        if val:
+            return str(val).strip()
+    return ""
+
+
 def request(method: str, path: str, params: dict | None = None, body: dict | None = None, url: str | None = None,
             timeout: float = 20):
     base = url or base_url()
     query = urllib.parse.urlencode({k: v for k, v in (params or {}).items() if v not in (None, "")})
     full = f"{base}{path}" + (f"?{query}" if query else "")
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(full, data=data, method=method,
-                                 headers={"content-type": "application/json"} if data else {})
+    headers = {"content-type": "application/json"} if data else {}
+    key = api_key()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(full, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read() or b"null")

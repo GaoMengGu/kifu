@@ -29,6 +29,7 @@ ACTIONS = {"d": "done", "x": "dismissed", "b": "brief"}
 TELEGRAM_LIMIT = 4000
 
 _task = None
+_state_lock = asyncio.Lock()
 
 
 def _client():
@@ -83,7 +84,12 @@ def next_run(schedule: str, now: dt.datetime, slot: dict | None = None) -> dt.da
     if len(parts) != 5 or parts[2:4] != ["*", "*"] or not parts[0].isdigit() or not parts[1].isdigit():
         return None
     minute, hour = int(parts[0]), int(parts[1])
-    days = {int(d) % 7 for d in parts[4].split(",")} if parts[4] != "*" else set(range(7))
+    if minute > 59 or hour > 23:
+        return None
+    try:
+        days = {int(d) % 7 for d in parts[4].split(",")} if parts[4] != "*" else set(range(7))
+    except ValueError:
+        return None
     base = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     for offset in range(8):
         at = base + dt.timedelta(days=offset)
@@ -114,16 +120,19 @@ async def send_digest(bot, chat_id: str, quiet_days: int, limit: int = 5) -> int
     if status != 200 or not digest.get("items"):
         return 0
     header, messages = build_messages(digest)
-    state = load_state()
-    tokens = state.setdefault("tokens", {})
     await bot.send_message(chat_id=chat_id, text=header)
+    new_tokens = {}
     for m in messages:
-        tokens[token(m["anchor"])] = m["anchor"]
+        new_tokens[token(m["anchor"])] = m["anchor"]
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=data) for label, data in m["buttons"]]])
         await bot.send_message(chat_id=chat_id, text=m["text"], reply_markup=keyboard)
-    if len(tokens) > 500:
-        state["tokens"] = dict(list(tokens.items())[-500:])
-    save_state(state)
+    async with _state_lock:
+        state = load_state()
+        tokens = state.setdefault("tokens", {})
+        tokens.update(new_tokens)
+        if len(tokens) > 500:
+            state["tokens"] = dict(list(tokens.items())[-500:])
+        save_state(state)
     return len(messages)
 
 
@@ -190,9 +199,10 @@ async def scheduler(bot) -> None:
             continue                        # already sent for this slot (a restart near the time)
         try:
             sent = await send_digest(bot, chat, int(state.get("quiet_days") or 21))
-            state = load_state()
-            state["last_sent"] = dt.datetime.now(dt.UTC).isoformat()
-            save_state(state)
+            async with _state_lock:
+                state = load_state()
+                state["last_sent"] = dt.datetime.now(dt.UTC).isoformat()
+                save_state(state)
             logger.info("kifu: digest sent, %d idea(s)", sent)
         except Exception as exc:  # the next slot tries again
             logger.warning("kifu: digest failed: %s", exc)

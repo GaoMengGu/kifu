@@ -10,6 +10,7 @@ The result is evidence shown next to the idea, not a verdict: an idea whose loos
 down the ranking and out of the digest, but stays visible.
 """
 import concurrent.futures as cf
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -143,41 +144,47 @@ def judge(con, line, commits, backend):
 def verify(con_factory, backend=None, workers=None, log=print):
     cfg = config.get()
     backend = "openai" if backend == "local" else (backend or cfg.backend)
-    con = con_factory()
-    lines = con.execute("""SELECT * FROM lines WHERE score > 0
-                           AND anchor NOT IN (SELECT anchor FROM marks WHERE state IS NOT NULL)""").fetchall()
+    if backend in ("agent", "none"):
+        log(f"verify skipped: backend is '{backend}'")
+        return {"checked": 0, "with_commits": 0, "likely_done": 0, "failed": 0}
+    with contextlib.closing(con_factory()) as con:
+        lines = con.execute("""SELECT l.* FROM lines l
+                               LEFT JOIN marks m ON m.anchor=l.anchor
+                               LEFT JOIN projects p ON p.name=COALESCE(m.project, l.project)
+                               WHERE l.score > 0 AND m.state IS NULL AND COALESCE(p.archived, 0) = 0""").fetchall()
     host_map = hosts()
     log(f"checking {len(lines)} open ideas against git")
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
     def one(line):
-        c = con_factory()
-        try:
-            result = check_line(c, line, host_map)
-            settled, note = judge(c, line, result["commits"], backend) if result["commits"] else ([], "")
-        except Exception as exc:  # one broken repository must not stop the others, but it is counted
-            result, settled, note = {"files": 0, "missing": 0, "commits": [], "failed": True}, [], ""
-            result["error"] = f"{type(exc).__name__}: {exc}"[:200]
-        return line, result, settled, note
+        with contextlib.closing(con_factory()) as c:
+            try:
+                result = check_line(c, line, host_map)
+                settled, note = judge(c, line, result["commits"], backend) if result["commits"] else ([], "")
+            except Exception as exc:  # one broken repository must not stop the others, but it is counted
+                result, settled, note = {"files": 0, "missing": 0, "commits": [], "failed": True}, [], ""
+                result["error"] = f"{type(exc).__name__}: {exc}"[:200]
+            return line, result, settled, note
 
     # Collect everything first, write afterwards: the workers cache judgements in the same database, and a write
     # transaction held here while they run would make them wait for the lock until they give up.
     with cf.ThreadPoolExecutor(workers or min(cfg.workers, 6)) as pool:
         results = list(pool.map(one, lines))
     counts = {"checked": 0, "with_commits": 0, "likely_done": 0, "failed": 0}
-    for line, result, settled, note in results:
-        con.execute("""INSERT OR REPLACE INTO checks(anchor, checked, host, repo, files, missing, commits,
-                       settled, note, error) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (line["anchor"], now, result.get("host"), result.get("repo"), result["files"],
-                     result["missing"], json.dumps(result["commits"]), json.dumps(settled), note,
-                     result.get("error")))
-        counts["checked"] += 1
-        counts["with_commits"] += bool(result["commits"])
-        counts["failed"] += bool(result.get("failed"))
-        loose = json.loads(line["loose_ends"] or "[]")
-        counts["likely_done"] += bool(loose) and len(settled) == len(loose)
-    con.execute("DELETE FROM checks WHERE anchor NOT IN (SELECT anchor FROM lines)")
-    con.commit()
+    with contextlib.closing(con_factory()) as con:
+        for line, result, settled, note in results:
+            con.execute("""INSERT OR REPLACE INTO checks(anchor, checked, host, repo, files, missing, commits,
+                           settled, note, error) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                        (line["anchor"], now, result.get("host"), result.get("repo"), result["files"],
+                         result["missing"], json.dumps(result["commits"]), json.dumps(settled), note,
+                         result.get("error")))
+            counts["checked"] += 1
+            counts["with_commits"] += bool(result["commits"])
+            counts["failed"] += bool(result.get("failed"))
+            loose = json.loads(line["loose_ends"] or "[]")
+            counts["likely_done"] += bool(loose) and len(settled) == len(loose)
+        con.execute("DELETE FROM checks WHERE anchor NOT IN (SELECT anchor FROM lines)")
+        con.commit()
     log(f"  {counts['with_commits']} with commits after they went quiet, {counts['likely_done']} look done"
         + (f", {counts['failed']} failed (see checks.error)" if counts["failed"] else ""))
     return counts

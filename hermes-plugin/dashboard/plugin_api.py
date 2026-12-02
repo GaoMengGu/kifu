@@ -6,6 +6,7 @@ It holds no data: every route forwards to the kifu service, so the browser only 
 # No `from __future__ import annotations`: the dashboard loads this file by path, outside sys.modules, and
 # pydantic could not resolve the request models from string annotations.
 import importlib.util
+import urllib.parse
 from pathlib import Path
 from typing import Literal
 
@@ -50,7 +51,7 @@ class Mark(BaseModel):
 
 
 class Job(BaseModel):
-    kind: Literal["pull", "run"]
+    kind: Literal["pull", "sync_link", "link", "run"]
 
 
 # ── projects: effort per project, from ~/.hermes/scripts/project_time.py ──────────────────
@@ -81,7 +82,9 @@ def projects():
     """Every measurable project: the Hermes projects, plus overlay-only ones."""
     import sqlite3
     import sys as _sys
-    _sys.path.insert(0, str(PROJECT_TIME.parent))
+    parent_dir = str(PROJECT_TIME.parent)
+    if parent_dir not in _sys.path:
+        _sys.path.insert(0, parent_dir)
     try:
         import project_time as pt
     except Exception as exc:  # the script is optional
@@ -103,6 +106,10 @@ def projects():
 
 @router.get("/projects/{key}")
 def project_time(key: str, weeks: int = 26, done_since: str = "30d"):
+    if not key or key.startswith("-"):
+        raise HTTPException(422, "invalid project key")
+    if done_since.startswith("-"):
+        raise HTTPException(422, "invalid done_since filter")
     data = _project_time(["--project", key, "--done-since", done_since])
     days = data.get("days") or {}
     minutes = sum(days.values())
@@ -135,12 +142,12 @@ def lines(q: str = "", area: str = "", tool: str = "", marked: str = "", limit: 
 
 @router.get("/lines/{anchor}")
 def line(anchor: str):
-    return _call("GET", f"/api/lines/{anchor}")
+    return _call("GET", f"/api/lines/{urllib.parse.quote(anchor, safe='')}")
 
 
 @router.put("/lines/{anchor}/mark")
 def mark(anchor: str, body: Mark):
-    return _call("PUT", f"/api/lines/{anchor}/mark", body={"state": body.state, "note": body.note})
+    return _call("PUT", f"/api/lines/{urllib.parse.quote(anchor, safe='')}/mark", body={"state": body.state, "note": body.note})
 
 
 @router.post("/jobs")

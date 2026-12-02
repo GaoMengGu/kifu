@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import os
+import shlex
 import socket
 
 from . import analyze, config, habits, notes, verify
@@ -407,7 +408,7 @@ def resume_command(session):
     cmd = agents.resume_command(session)
     if not cmd:
         return None
-    return cmd if session["local"] else f"ssh -t {session['host']} '{cmd}'"
+    return cmd if session["local"] else f"ssh -t {shlex.quote(str(session['host']))} {shlex.quote(cmd)}"
 
 
 def quiet_days(line, now):

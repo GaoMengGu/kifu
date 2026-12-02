@@ -26,24 +26,29 @@ MIN_CHARS = 25
 _index = {"key": None, "mat": None, "rows": None}
 _index_lock = threading.Lock()
 _seen = collections.OrderedDict()           # session id -> {"checked": n, "offered": set of anchors}
+_seen_lock = threading.Lock()
 
 
 def _key(con):
-    return tuple(con.execute("SELECT COUNT(*), MAX(id), TOTAL(LENGTH(title)) FROM lines").fetchone()) + tuple(
-        con.execute("SELECT COUNT(*), MAX(updated) FROM marks").fetchone())
+    return (
+        tuple(con.execute("SELECT COUNT(*), MAX(id), TOTAL(LENGTH(title)) FROM lines").fetchone())
+        + tuple(con.execute("SELECT COUNT(*), MAX(updated) FROM marks").fetchone())
+        + tuple(con.execute("SELECT COUNT(*), SUM(archived), MAX(updated) FROM projects").fetchone())
+    )
 
 
 def index(con):
-    """Thread vectors with their idea, rebuilt when lines or marks change."""
+    """Thread vectors with their idea, rebuilt when lines, marks or projects change."""
     key = _key(con)
     with _index_lock:
         if _index["key"] == key:
             return _index["mat"], _index["rows"]
         rows = [dict(r) for r in con.execute(
             """SELECT t.session_id, t.embedding, l.id AS line_id, l.anchor, COALESCE(m.title, l.title) AS title,
-                      l.status, l.project, l.last_ts, l.loose_ends, l.score, m.state AS mark
+                      l.status, COALESCE(m.project, l.project) AS project, l.last_ts, l.loose_ends, l.score, m.state AS mark
                FROM threads t JOIN lines l ON l.id=t.line_id LEFT JOIN marks m ON m.anchor=l.anchor
-               WHERE t.embedding IS NOT NULL AND COALESCE(t.kind, '') != 'personal'""")]
+               LEFT JOIN projects p ON p.name=COALESCE(m.project, l.project)
+               WHERE t.embedding IS NOT NULL AND COALESCE(t.kind, '') != 'personal' AND COALESCE(p.archived, 0) = 0""")]
         if rows:
             mat = np.vstack([np.frombuffer(r.pop("embedding"), dtype=np.float32) for r in rows])
             mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
@@ -98,17 +103,25 @@ def check(con, prompt, session_id):
     cfg = config.get()
     if cfg.dejavu_prompts <= 0 or not worth_checking(prompt):
         return None
-    state = _seen.setdefault(session_id or "", {"checked": 0, "offered": set()})
-    _seen.move_to_end(session_id or "")
-    while len(_seen) > 500:
-        _seen.popitem(last=False)
-    if state["checked"] >= cfg.dejavu_prompts:
-        return None
-    state["checked"] += 1
-    ideas = [i for i in related(con, prompt, session_id) if i["anchor"] not in state["offered"]]
+    sid_key = session_id or ""
+    with _seen_lock:
+        state = _seen.setdefault(sid_key, {"checked": 0, "offered": set()})
+        _seen.move_to_end(sid_key)
+        while len(_seen) > 500:
+            _seen.popitem(last=False)
+        if state["checked"] >= cfg.dejavu_prompts:
+            return None
+        state["checked"] += 1
+        already_offered = set(state["offered"])
+    ideas = [i for i in related(con, prompt, session_id) if i["anchor"] not in already_offered]
     if not ideas:
         return None
-    state["offered"] |= {i["anchor"] for i in ideas}
+    with _seen_lock:
+        state = _seen.setdefault(sid_key, {"checked": 1, "offered": set()})
+        ideas = [i for i in ideas if i["anchor"] not in state["offered"]]
+        if not ideas:
+            return None
+        state["offered"] |= {i["anchor"] for i in ideas}
     return {"ideas": ideas, "context": context(ideas)}
 
 
