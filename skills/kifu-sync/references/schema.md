@@ -66,7 +66,7 @@
         {
           "text": "采用访问密钥登录替代 Basic Auth",
           "because": "避免浏览器原生弹窗并支持多端 Agent Bearer 鉴权",
-          "quote": "网页授权认证改为 cliproxyapi 以及 magpie 那种形式"
+          "quote": "网页授权认证改为访问密钥登录门户形式"
         }
       ],
       "promises": [
