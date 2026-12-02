@@ -44,30 +44,12 @@ def _read_stdin():
 
 def open_ideas_for(con, cwd, top=TOP):
     """Open, unmarked ideas whose project is the one cwd belongs to, most aji first."""
+    from . import domain
     project = project_name(cwd)
     if project in ("~", "?") or project.startswith("/"):
         return project, []
     area = area_of(project)
-    rows = con.execute("""SELECT l.anchor, COALESCE(m.title, l.title) AS title, l.status, l.loose_ends, l.last_ts,
-                          l.score, c.settled
-                          FROM lines l LEFT JOIN checks c ON c.anchor=l.anchor LEFT JOIN marks m ON m.anchor=l.anchor
-                          LEFT JOIN projects p ON p.name=COALESCE(m.project, l.project)
-                          WHERE l.score > 0 AND m.state IS NULL AND COALESCE(p.archived, 0) = 0
-                          AND (m.project = ? OR (m.project IS NULL AND EXISTS (
-                               SELECT 1 FROM json_each(l.areas) WHERE json_each.value=?)))
-                          ORDER BY l.score DESC""", (area, area)).fetchall()
-    ideas = []
-    for r in rows:
-        loose = json.loads(r["loose_ends"] or "[]")
-        settled = json.loads(r["settled"] or "[]")
-        if loose and len(settled) == len(loose):
-            continue            # looks done according to git
-        still_open = [x for i, x in enumerate(loose, 1) if i not in settled]
-        ideas.append({"anchor": r["anchor"], "title": r["title"], "status": r["status"], "loose": still_open,
-                      "last": r["last_ts"][:10]})
-        if len(ideas) == top:
-            break
-    return area, ideas
+    return area, domain.open_ideas_for_area(con, area, top=top)
 
 
 def session_start(payload):

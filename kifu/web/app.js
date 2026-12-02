@@ -91,7 +91,6 @@ document.addEventListener("keydown", e => {
     if (tag === "input" || tag === "textarea" || tag === "select") return;
     if (e.key === "ArrowLeft") { e.preventDefault(); stepDrawer(-1); return; }
     if (e.key === "ArrowRight") { e.preventDefault(); stepDrawer(1); return; }
-    if (!LIVE) return;
     const l = DATA.lines.find(x => x.anchor === drawerAnchor);
     if (!l) return;
     const k = e.key.toLowerCase();
@@ -174,7 +173,241 @@ function showAuthGate(msg = "") {
   setTimeout(() => $("#auth-key")?.focus(), 40);
 }
 
+// ---- Client-Side Interactive Demo Sandbox (when opened as static HTML / GitHub Pages Demo) ----
+const demoState = {
+  schedule: {
+    enabled: false, mode: "interval", interval_minutes: 180, daily_time: "03:00", kind: "sync_link",
+    next_run: null, last_run: null, last_status: null, last_error: null,
+    timezone: "Asia/Shanghai", analysis_configured: true, embed_configured: true,
+  },
+  jobs: [],
+};
+
+function demoRecalcStats() {
+  const archivedSet = new Set((DATA.projects || []).filter(p => p.archived).map(p => p.name));
+  for (const l of DATA.lines || []) {
+    const primary = (l.areas || [])[0] || l.project || "";
+    l.archived = archivedSet.has(primary);
+  }
+  const activeLines = (DATA.lines || []).filter(l => l.score > 0 && !l.mark && !l.archived);
+  const st0 = DATA.stats || (DATA.stats = {});
+  st0.open = activeLines.length;
+  st0.loose = activeLines.reduce((acc, l) => acc + (l.loose || []).length, 0);
+  st0.marked = (DATA.lines || []).filter(l => Boolean(l.mark)).length;
+  st0.archived_areas = (DATA.projects || []).filter(p => p.archived).map(p => p.name).sort();
+  st0.areas = (DATA.projects || []).filter(p => !p.archived).map(p => p.name).sort();
+  const sess = DATA.sessions || [];
+  if (st0.pipeline) {
+    st0.pipeline.sessions_total = sess.length;
+    st0.pipeline.sessions_archived = sess.filter(s => s.pipeline?.stage === "archived").length;
+    st0.pipeline.sessions_no_threads = sess.filter(s => s.pipeline?.stage === "no_threads").length;
+    st0.pipeline.sessions_pending_analyze = sess.filter(s => s.pipeline?.stage === "pending_analyze" || s.pipeline?.stage === "pending_embed").length;
+  }
+  for (const p of DATA.projects || []) {
+    p.sessions = sess.filter(s => s.area === p.name).length;
+    const pl = (DATA.lines || []).filter(l => (l.areas || []).includes(p.name));
+    p.total_ideas = pl.length;
+    p.open_ideas = pl.filter(l => l.score > 0 && !l.mark).length;
+  }
+}
+
+async function demoApi(url, opts = {}) {
+  const method = (opts.method || "GET").toUpperCase();
+  const body = opts.body ? JSON.parse(opts.body) : {};
+  const u = new URL(url, "http://demo.local/");
+  const path = u.pathname.replace(/^\/+/, "");
+  const nowIso = new Date().toISOString().slice(0, 19) + "Z";
+
+  if (path === "api/report") return DATA;
+  if (path === "api/health") {
+    return {
+      ok: true, auth_required: false, authenticated: true, demo: true,
+      sessions: (DATA.sessions || []).length, latest_session: DATA.stats?.now || nowIso,
+      job: null, analysis_configured: true, embed_configured: true,
+      embed_model: "demo-hashing-embedder (256d)", embed_endpoint: "离线演示模式 · 浏览器本地内存沙盒",
+      backend: "fixture", schedule_enabled: demoState.schedule.enabled,
+      schedule_next_run: demoState.schedule.next_run, schedule_kind: demoState.schedule.kind,
+    };
+  }
+  if (path === "api/embeddings/test") return {ok: true, dimensions: 256, latency_ms: 8, model: "demo-hashing-embedder"};
+  if (path === "api/ingest/status") {
+    const counts = {};
+    for (const s of DATA.sessions || []) {
+      const k = s.tool || "claude";
+      counts[k] = (counts[k] || 0) + 1;
+    }
+    return {
+      tools: Object.entries(counts).map(([tool, sessions]) => ({tool, sessions, latest: DATA.stats?.now || nowIso})),
+      pending_sessions: DATA.stats?.pipeline?.sessions_pending_analyze || 0,
+      embed_configured: true, embed_model: "demo-hashing-embedder", analysis_configured: true,
+      ingest_key_configured: false, language: "简体中文",
+    };
+  }
+  if (path === "api/schedule" && method === "GET") return {...demoState.schedule};
+  if (path === "api/schedule" && method === "PUT") {
+    const nxt = body.enabled ? new Date(Date.now() + (body.interval_minutes || 180) * 60000).toISOString().slice(0, 19) + "Z" : null;
+    demoState.schedule = {...demoState.schedule, ...body, next_run: nxt};
+    return {...demoState.schedule};
+  }
+  if (path === "api/schedule/run-now" || path === "api/jobs") {
+    if (method === "GET") return demoState.jobs;
+    const kind = body.kind || demoState.schedule.kind || "pull";
+    const j = {
+      id: "demo-" + Math.random().toString(16).slice(2, 8), kind, status: "done",
+      started: nowIso, finished: nowIso, exit_code: 0,
+      log: [`[${kind}] 离线演示模式：已模拟执行「${LABELS[kind] || kind}」流程`, `当前共 ${(DATA.sessions || []).length} 个合成会话，${(DATA.lines || []).length} 条想法。`],
+    };
+    demoState.jobs.unshift(j);
+    return {id: j.id, kind: j.kind, status: j.status, started: j.started};
+  }
+  let m = path.match(/^api\/jobs\/([^/]+)$/);
+  if (m) return demoState.jobs.find(j => j.id === m[1]) || {id: m[1], kind: "pull", status: "done", log: ["演示任务已完成"]};
+
+  if (path === "api/projects" && method === "POST") {
+    const name = (body.name || "").trim().replace(/^\/+|\/+$/g, "");
+    if (!name) throw new Error("项目名称不能为空");
+    let p = (DATA.projects || []).find(x => x.name === name);
+    if (p) p.note = body.note || "";
+    else { p = {name, archived: false, note: body.note || "", custom: true, sessions: 0, open_ideas: 0, total_ideas: 0}; DATA.projects.push(p); }
+    demoRecalcStats();
+    return p;
+  }
+  m = path.match(/^api\/projects\/(.+)\/archive$/);
+  if (m && method === "PUT") {
+    const name = decodeURIComponent(m[1]);
+    let p = (DATA.projects || []).find(x => x.name === name);
+    if (!p) { p = {name, archived: false, note: "", custom: true, sessions: 0, open_ideas: 0, total_ideas: 0}; DATA.projects.push(p); }
+    p.archived = Boolean(body.archived);
+    demoRecalcStats();
+    return p;
+  }
+  m = path.match(/^api\/projects\/(.+)$/);
+  if (m && method === "DELETE") {
+    const name = decodeURIComponent(m[1]);
+    DATA.projects = (DATA.projects || []).filter(p => p.name !== name);
+    demoRecalcStats();
+    return {deleted: name};
+  }
+
+  if (path === "api/lines" && method === "GET") {
+    const q = (u.searchParams.get("q") || "").trim().toLowerCase();
+    const items = (DATA.lines || []).filter(l => !q || `${l.title} ${l.summary} ${l.project}`.toLowerCase().includes(q));
+    return {total: items.length, items: items.slice(0, Number(u.searchParams.get("limit") || 50))};
+  }
+  m = path.match(/^api\/lines\/([^/]+)\/(mark|title|project|merge|detach)$/);
+  if (m) {
+    const anchor = decodeURIComponent(m[1]), action = m[2];
+    const l = (DATA.lines || []).find(x => x.anchor === anchor);
+    if (!l) throw new Error("未找到该想法");
+    if (action === "mark") {
+      l.mark = body.state === "open" ? null : {anchor, state: body.state, note: body.note || "", updated: nowIso};
+      demoRecalcStats();
+      return l;
+    }
+    if (action === "title") {
+      const t = (body.title || "").trim();
+      if (!t && l.analyzed_title) { l.title = l.analyzed_title; l.analyzed_title = null; }
+      else if (t) { if (!l.analyzed_title) l.analyzed_title = l.title; l.title = t; }
+      return l;
+    }
+    if (action === "project") {
+      const p = (body.project || "").trim();
+      if (!p && l.analyzed_project) { l.project = l.analyzed_project; l.areas = [l.project.split("/")[0]]; l.analyzed_project = null; }
+      else if (p) {
+        if (!l.analyzed_project) l.analyzed_project = l.project;
+        l.project = p; l.areas = [p.split("/")[0]];
+        if (!(DATA.projects || []).some(x => x.name === l.areas[0])) {
+          DATA.projects.push({name: l.areas[0], archived: false, note: "", custom: true, sessions: 0, open_ideas: 0, total_ideas: 0});
+        }
+      }
+      demoRecalcStats();
+      return l;
+    }
+    if (action === "merge") {
+      const target = (DATA.lines || []).find(x => x.anchor === body.into);
+      if (!target || target.anchor === l.anchor) throw new Error("请选择另一条有效想法");
+      target.threads = [...(target.threads || []), ...(l.threads || [])];
+      target.loose = [...new Set([...(target.loose || []), ...(l.loose || [])])];
+      target.n_sessions = new Set(target.threads.map(t => t.session)).size;
+      DATA.lines = DATA.lines.filter(x => x.anchor !== l.anchor);
+      demoRecalcStats();
+      return {correction: 1, job: null};
+    }
+    if (action === "detach") {
+      const idx = (l.threads || []).findIndex(t => t.key === body.thread);
+      if (idx >= 0 && l.threads.length > 1) {
+        const [th] = l.threads.splice(idx, 1);
+        l.n_sessions = new Set(l.threads.map(t => t.session)).size;
+        DATA.lines.push({
+          ...l, id: Math.max(...DATA.lines.map(x => x.id), 0) + 1, anchor: th.key,
+          title: th.title, status: th.status, n_sessions: 1, threads: [th], loose: th.loose || [],
+        });
+        demoRecalcStats();
+      }
+      return {correction: 1, job: null};
+    }
+  }
+
+  if (path === "api/sessions/archive-no-threads" && method === "POST") {
+    const ids = new Set(body.session_ids || []);
+    let n = 0;
+    for (const s of DATA.sessions || []) {
+      if (s.pipeline?.stage === "no_threads" && (!ids.size || ids.has(s.id))) {
+        s.mark = {state: "archived", note: "", updated: nowIso};
+        s.pipeline = {...s.pipeline, stage: "archived"};
+        n += 1;
+      }
+    }
+    demoRecalcStats();
+    return {archived: n};
+  }
+  m = path.match(/^api\/sessions\/([^/]+)(?:\/(project|mark|reanalyze))?$/);
+  if (m) {
+    const sid = decodeURIComponent(m[1]), sub = m[2];
+    const s = (DATA.sessions || []).find(x => x.id === sid);
+    if (!s) throw new Error("未找到该会话");
+    if (!sub && method === "GET") {
+      const turns = [];
+      for (const l of DATA.lines || []) {
+        for (const t of l.threads || []) {
+          if (t.session === sid) {
+            turns.push({idx: t.first_turn ?? turns.length, ts: t.first, prompt: t.quote || t.title, reply: `[演示摘要] ${l.summary || t.title}`, n_tools: 1});
+          }
+        }
+      }
+      return {session: s, turns: turns.length ? turns : [{idx: 0, ts: s.started, prompt: s.title || "演示会话提问", reply: "当前为离线静态演示数据，部署 Kifu 服务后可查看完整原始对话轮次。", n_tools: 0}]};
+    }
+    if (sub === "project") {
+      const p = (body.project || "").trim();
+      if (!p && s.auto_project) { s.project = s.auto_project; s.area = s.project.split("/")[0]; s.auto_project = null; }
+      else if (p) {
+        if (!s.auto_project) s.auto_project = s.project;
+        s.project = p; s.area = p.split("/")[0];
+        if (!(DATA.projects || []).some(x => x.name === s.area)) {
+          DATA.projects.push({name: s.area, archived: false, note: "", custom: true, sessions: 0, open_ideas: 0, total_ideas: 0});
+        }
+      }
+      demoRecalcStats();
+      return s;
+    }
+    if (sub === "mark") {
+      s.mark = body.state === "open" ? null : {state: body.state, note: body.note || "", updated: nowIso};
+      s.pipeline = {...(s.pipeline || {}), stage: body.state === "archived" ? "archived" : "no_threads"};
+      demoRecalcStats();
+      return s;
+    }
+    if (sub === "reanalyze") {
+      s.mark = null;
+      s.pipeline = {...(s.pipeline || {}), stage: "pending_analyze", analyze_state: "pending"};
+      demoRecalcStats();
+      return s;
+    }
+  }
+  return {ok: true};
+}
+
 async function apiFetch(url, opts = {}) {
+  if (!LIVE) return demoApi(url, opts);
   const r = await fetch(url, opts);
   if (r.status === 401 && LIVE) {
     showAuthGate("登录状态已过期或未授权，请重新输入访问密钥。");
@@ -418,7 +651,7 @@ function ideaDetailHtml(l, openTrail = true) {
       ${s.tool ? toolChip(s.tool) : ""}
       ${t.quote ? `<div class="quote">“${esc(t.quote)}”</div>` : ""}
       <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">${esc(s.title || "")} ${cmdChip(t.resume || resumeCmd(t.session))}
-      ${LIVE && l.threads.length > 1 ? `<button class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
+      ${l.threads.length > 1 ? `<button class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
   }).join("");
   const firstQuote = l.threads[0]?.quote;
   return `
@@ -449,7 +682,6 @@ function ideaDetailHtml(l, openTrail = true) {
 }
 
 function markButtonsHtml(l, withKbd = false) {
-  if (!LIVE) return "";
   const k = key => (withKbd ? `<kbd>${key}</kbd>` : "");
   return l.mark
     ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}" title="撤销标记 (${l.mark.state === "done" ? "D" : "X"})">撤销${k(l.mark.state === "done" ? "D" : "X")}</button>`
@@ -457,7 +689,6 @@ function markButtonsHtml(l, withKbd = false) {
 }
 
 function cardMoreMenuHtml(l) {
-  if (!LIVE) return "";
   return `<div class="card-menu-wrap">
     <button type="button" class="btn btn-ghost btn-xs card-menu-btn" data-card-menu-toggle aria-expanded="false" aria-label="更多操作" title="调整项目、重命名、合并">⋯</button>
     <div class="card-menu" hidden>
@@ -576,15 +807,11 @@ function openIdeaDrawer(anchor, orderedAnchors = null) {
   $("#drawer-title").textContent = l.title;
 
   const actionsEl = $("#drawer-actions");
-  if (LIVE) {
-    actionsEl.innerHTML = `${markButtonsHtml(l, true)}
-      <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}" title="调整项目归属 (P)">调整项目<kbd>P</kbd></button>
-      <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}" title="重命名想法 (R)">重命名<kbd>R</kbd></button>
-      <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}" title="与其他想法合并 (M)">合并…<kbd>M</kbd></button>`;
-    actionsEl.hidden = false;
-  } else {
-    actionsEl.hidden = true;
-  }
+  actionsEl.innerHTML = `${markButtonsHtml(l, true)}
+    <button type="button" class="btn btn-ghost btn-xs" data-assign-line-project="${esc(l.anchor)}" title="调整项目归属 (P)">调整项目<kbd>P</kbd></button>
+    <button type="button" class="btn btn-ghost btn-xs" data-rename="${esc(l.anchor)}" title="重命名想法 (R)">重命名<kbd>R</kbd></button>
+    <button type="button" class="btn btn-ghost btn-xs" data-merge="${esc(l.anchor)}" title="与其他想法合并 (M)">合并…<kbd>M</kbd></button>`;
+  actionsEl.hidden = false;
 
   const bodyEl = $("#drawer-body");
   bodyEl.innerHTML = ideaDetailHtml(l, true);
@@ -620,10 +847,10 @@ function renderAji() {
   if (!open.length) {
     $("#view-aji").innerHTML = `<div class="empty">
       <div>暂无匹配的待继续想法。</div>
-      ${LIVE ? `<div class="empty-actions">
+      <div class="empty-actions">
         <button class="btn btn-ghost" data-trigger-job="pull">同步</button>
         <button class="btn btn-accent-soft" data-open-settings="agent">通过 Agent Skill 接入与提炼</button>
-      </div>` : ""}
+      </div>
     </div>`;
     return;
   }
@@ -818,7 +1045,7 @@ function renderSessions() {
   </div>`;
 
   const visibleNoThreadIds = baseMatched.filter(([, , stg]) => stg === "no_threads").map(([s]) => s.id);
-  const actionBannerHtml = (LIVE && stage === "no_threads" && visibleNoThreadIds.length > 0)
+  const actionBannerHtml = (stage === "no_threads" && visibleNoThreadIds.length > 0)
     ? `<div class="session-action-banner">
         <span>当前有 <b>${visibleNoThreadIds.length}</b> 条已分析但未提取出想法线索的会话（常见于一次性问答或杂项操作）。可逐条「归档」移出待办、点击「重新提炼」，或一键批量清理：</span>
         <button type="button" class="btn btn-ghost btn-xs" data-archive-no-threads="${esc(visibleNoThreadIds.join(","))}">一键归档当前 ${visibleNoThreadIds.length} 条无线索会话</button>
@@ -844,14 +1071,12 @@ function renderSessions() {
     for (const [s, ideas, stg] of items) {
       const projTip = s.auto_project ? `已手动归属，原识别：${s.auto_project} · ${s.cwd || ""}` : (s.cwd || s.project);
       let sessStateBtns = "";
-      if (LIVE) {
-        if (stg === "no_threads" || stg === "refused") {
-          sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="archived" title="标记为已归档，不再挂在无线索列表">归档</button>`
-            + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="重置提炼缓存以便重新分析">重新提炼</button>`;
-        } else if (stg === "archived") {
-          sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="open" title="恢复此会话的正常状态">恢复</button>`
-            + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="恢复并重置为待提炼">重新提炼</button>`;
-        }
+      if (stg === "no_threads" || stg === "refused") {
+        sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="archived" title="标记为已归档，不再挂在无线索列表">归档</button>`
+          + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="重置提炼缓存以便重新分析">重新提炼</button>`;
+      } else if (stg === "archived") {
+        sessStateBtns = `<button type="button" class="btn btn-ghost btn-xs" data-mark-session="${esc(s.id)}" data-session-state="open" title="恢复此会话的正常状态">恢复</button>`
+          + `<button type="button" class="btn btn-ghost btn-xs" data-reanalyze-session="${esc(s.id)}" title="恢复并重置为待提炼">重新提炼</button>`;
       }
       html += `<div class="srow${stg === "archived" ? " is-archived" : ""}">
         <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
@@ -861,8 +1086,8 @@ function renderSessions() {
           ${pipeBadge(s.pipeline)}
           <span class="chip">${s.turns} 条提问</span>
           ${sessStateBtns}
-          ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>` : ""}
-          ${LIVE ? `<button type="button" class="btn btn-ghost btn-xs" data-inspect-session="${esc(s.id)}">查看轮次</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-inspect-session="${esc(s.id)}">查看轮次</button>
           ${cmdChip(resumeCmd(s.id))}
         </span>
         ${ideas.length ? `<span class="ideas">${ideas.map(([l, t]) => `<span class="chip" data-line="${l.id}" data-anchor="${esc(l.anchor)}"><span class="stone s-${t.status}"></span>${esc(t.title)}</span>`).join("")}</span>` : ""}
@@ -1097,9 +1322,7 @@ const hideTip = () => { $("#tip").hidden = true; };
 let settingsTab = "general";
 
 function settingsTabsHtml(active) {
-  const tabs = LIVE
-    ? [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]]
-    : [["general", "外观主题"]];
+  const tabs = [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]];
   return `<div class="settings-tabs" role="tablist">${tabs.map(([id, name]) =>
     `<button type="button" role="tab" data-stab="${id}" aria-selected="${active === id}">${name}</button>`
   ).join("")}</div>`;
@@ -1124,11 +1347,10 @@ function renderSettingsGeneral(container) {
       <div class="settings-desc">偏好保存在当前浏览器本地，立即生效。</div>
     </div>
 
-    ${LIVE ? `
       <div class="settings-card">
         <div class="settings-card-head">
           <h3>外部向量化服务状态</h3>
-          <span class="status-pill${embedOk ? "" : " warn"}">${embedOk ? "已配置" : "未配置"}</span>
+          <span class="status-pill${embedOk ? "" : " warn"}">${embedOk ? (LIVE ? "已配置" : "演示模式") : "未配置"}</span>
         </div>
         <div style="font-size:13px;font-weight:600;margin-bottom:3px">${esc(HEALTH_INFO?.embed_model || "未配置向量模型")}</div>
         <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;word-break:break-all">${esc(HEALTH_INFO?.embed_endpoint || "请在 .env 或 config.toml 的 [embeddings] 段配置外部向量服务")}</div>
@@ -1151,7 +1373,6 @@ function renderSettingsGeneral(container) {
           <button type="button" class="btn btn-ghost btn-sm" id="st-goto-sessions">前往会话记录</button>
         </div>
       </div>
-    ` : ""}
 
     ${LIVE && AUTH_REQUIRED ? `
       <div class="settings-card">
@@ -1484,7 +1705,7 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
 }
 
 function openSettingsModal(initialTab = "general") {
-  settingsTab = LIVE ? initialTab : "general";
+  settingsTab = initialTab || "general";
   const renderTab = () => {
     openModal({
       title: "设置",
@@ -1886,7 +2107,7 @@ function wireEventsOnce() {
       return;
     }
     const triggerJobBtn = e.target.closest("[data-trigger-job]");
-    if (triggerJobBtn && LIVE) {
+    if (triggerJobBtn) {
       startJobKind?.(triggerJobBtn.dataset.triggerJob);
       return;
     }
@@ -2055,7 +2276,8 @@ async function bootApp() {
   applyDensity(density);
   try { const v = localStorage.getItem("kifu-view"); if (v && renderers[v]) view = v; } catch (e) {}
   show(view);
-  if (LIVE) initJobs();
+  initJobs();
+  if (!LIVE) toast("离线演示模式：所有按钮与快捷键均可在本地内存中实时体验", "info");
 }
 
 // ---- Entrypoint ----
