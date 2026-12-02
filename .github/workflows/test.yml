@@ -15,8 +15,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
       - run: pip install -e ".[dev]"
-      - run: ruff check kifu tests hermes-plugin
+      - run: ruff check kifu tests hermes-plugin scripts skills/kifu-sync/scripts/kifu_push.py
+      - run: python scripts/build_skill_push.py --check
       - run: python -m pytest -q tests/
 
   dashboard:
@@ -26,11 +28,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
       - run: pip install -e ".[dev]"
-      - run: node --check hermes-plugin/dashboard/dist/index.js
+      - run: |
+          python -c "from kifu import report; open('/tmp/kifu-app-check.js', 'w', encoding='utf-8').write(report.assemble_js())"
+          node --check /tmp/kifu-app-check.js
+          node --check hermes-plugin/dashboard/dist/index.js
+      - run: python -m kifu demo /tmp/kifu-demo-ci && KIFU_CONFIG=/tmp/kifu-demo-ci/config.toml python -m kifu report --out /tmp/kifu-demo-ci/index.html
       - run: python tests/dump_plugin_fixtures.py /tmp/kifu-fixtures.json
       - run: npm install --no-save react@19 react-dom@19 jsdom@29
+      - run: KIFU_DEMO_HTML=/tmp/kifu-demo-ci/index.html node scripts/web_render_check.js
       - run: KIFU_FIXTURES=/tmp/kifu-fixtures.json node hermes-plugin/dashboard/render_check.js

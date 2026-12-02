@@ -38,8 +38,12 @@ jobs:
         with:
           node-version: "22"
       - run: pip install -e ".[dev]"
-      - run: ruff check kifu tests hermes-plugin skills/kifu-sync/scripts/kifu_push.py
-      - run: node --check kifu/web/app.js
+      - run: ruff check kifu tests hermes-plugin scripts skills/kifu-sync/scripts/kifu_push.py
+      - run: python scripts/build_skill_push.py --check
+      - run: |
+          python -c "from kifu import report; open('/tmp/kifu-app-check.js', 'w', encoding='utf-8').write(report.assemble_js())"
+          node --check /tmp/kifu-app-check.js
+          node --check hermes-plugin/dashboard/dist/index.js
       - run: python -m pytest -q tests/
 
   build:
