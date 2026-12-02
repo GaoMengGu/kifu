@@ -108,7 +108,7 @@ class Config:
     sources: list[Source] = field(default_factory=list)
     embed_url: str = "http://localhost:11434/v1/embeddings"
     embed_model: str = "bge-m3"
-    embed_api_key: str = ""              # literal key for the embeddings endpoint (e.g. a LiteLLM / Magpie key)
+    embed_api_key: str = ""              # literal key for the embeddings endpoint (e.g. a LiteLLM / OpenAI gateway key)
     embed_api_key_env: str = ""          # env var name holding the embeddings API key
     backend: str = "claude"
     model: str = "sonnet"
@@ -116,7 +116,8 @@ class Config:
     workers: int = 6
     openai_url: str = "http://localhost:8000/v1/chat/completions"
     openai_model: str = "qwen3"
-    openai_api_key_env: str = ""
+    openai_api_key: str = ""             # literal key for the OpenAI-compatible LLM endpoint
+    openai_api_key_env: str = ""         # env var name holding the OpenAI-compatible LLM API key
     dejavu_prompts: int = 3
     dejavu_threshold: float = 0.5
     dejavu_top: int = 3
@@ -147,6 +148,13 @@ class Config:
             return os.environ.get(self.embed_api_key_env, "")
         return ""
 
+    def openai_api_key_value(self) -> str:
+        if self.openai_api_key:
+            return self.openai_api_key
+        if self.openai_api_key_env:
+            return os.environ.get(self.openai_api_key_env, "")
+        return os.environ.get("KIFU_LLM_API_KEY") or os.environ.get("KIFU_OPENAI_API_KEY") or ""
+
     def embed_configured(self) -> bool:
         return bool(self.demo or (self.embed_url.strip() and self.embed_model.strip()))
 
@@ -156,7 +164,7 @@ class Config:
         if self.backend in ("agent", "none"):
             return False
         if self.backend == "openai":
-            if self.openai_api_key_env and not os.environ.get(self.openai_api_key_env):
+            if self.openai_api_key_env and not self.openai_api_key and not os.environ.get(self.openai_api_key_env):
                 return False
             return bool(self.openai_url.strip() and self.openai_model.strip())
         return True
@@ -208,6 +216,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
         workers=int(ana.get("workers", Config.workers)),
         openai_url=ana.get("openai_url", Config.openai_url),
         openai_model=ana.get("openai_model", Config.openai_model),
+        openai_api_key=ana.get("openai_api_key", Config.openai_api_key),
         openai_api_key_env=ana.get("openai_api_key_env", ""),
         dejavu_prompts=int(dv.get("prompts", Config.dejavu_prompts)),
         dejavu_threshold=float(dv.get("threshold", Config.dejavu_threshold)),
@@ -228,6 +237,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
     cfg.effort = env.get("KIFU_CLAUDE_EFFORT", cfg.effort)
     cfg.openai_url = env.get("KIFU_LLM_URL", cfg.openai_url)
     cfg.openai_model = env.get("KIFU_LLM_MODEL", cfg.openai_model)
+    cfg.openai_api_key = env.get("KIFU_LLM_API_KEY") or env.get("KIFU_OPENAI_API_KEY") or cfg.openai_api_key
     if env.get("KIFU_ALLOWED_HOSTS"):
         extra = [h.strip() for h in env["KIFU_ALLOWED_HOSTS"].split(",") if h.strip()]
         cfg.allowed_hosts = list(dict.fromkeys([*cfg.allowed_hosts, *extra]))

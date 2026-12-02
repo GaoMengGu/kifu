@@ -31,10 +31,15 @@ def _quiet_for():
 def _consume(n):
     """Drop the first n entries; keep whatever arrived while the run was going."""
     path = hooks.queue_path()
-    with open(path) as fh:
-        rest = [line for line in fh if line.strip()][n:]
-    with open(path, "w") as fh:
-        fh.writelines(rest)
+    with hooks.queue_file_lock():
+        if not os.path.exists(path):
+            return
+        with open(path, encoding="utf-8") as fh:
+            rest = [line for line in fh if line.strip()][n:]
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(rest)
+        os.replace(tmp, path)
 
 
 def drain(debounce=DEBOUNCE, log=print):
@@ -42,25 +47,28 @@ def drain(debounce=DEBOUNCE, log=print):
     os.makedirs(cfg.data_dir, exist_ok=True)
     lock = open(os.path.join(cfg.data_dir, "drain.lock"), "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        log("another drain is running")
-        return 0
-    runs = 0
-    while (n := pending()):
-        wait = debounce - _quiet_for()
-        if wait > 0:
-            time.sleep(min(wait, debounce))
-            continue
-        log(f"{time.strftime('%Y-%m-%d %H:%M')} draining {n} ended session(s)")
-        sources.pull(log=log, only_local=True)
-        con = db.connect()
-        extract.scan_archive(con, log=log)
-        embed.build_moves(con)
-        embed.embed_moves(con, log=log)
-        analyze.analyze(lambda: db.connect(), log=log)
-        notes.take(lambda: db.connect(), only=notes.recent_sessions(con), log=log)
-        link.build_lines(con, log=log)
-        _consume(n)
-        runs += 1
-    return runs
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("another drain is running")
+            return 0
+        runs = 0
+        while (n := pending()):
+            wait = debounce - _quiet_for()
+            if wait > 0:
+                time.sleep(min(wait, debounce))
+                continue
+            log(f"{time.strftime('%Y-%m-%d %H:%M')} draining {n} ended session(s)")
+            sources.pull(log=log, only_local=True)
+            with db.managed() as con:
+                extract.scan_archive(con, log=log)
+                embed.build_moves(con)
+                embed.embed_moves(con, log=log)
+                analyze.analyze(lambda: db.connect(), log=log)
+                notes.take(lambda: db.connect(), only=notes.recent_sessions(con), log=log)
+                link.build_lines(con, log=log)
+            _consume(n)
+            runs += 1
+        return runs
+    finally:
+        lock.close()

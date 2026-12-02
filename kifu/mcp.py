@@ -61,48 +61,54 @@ def _project():
 
 
 def call(name, args):
-    con = db.connect()
-    if name == "kifu_why":
-        return _why(con, args)
-    if name == "kifu_decisions":
-        from . import notes
-        kind = args.get("kind") or "decision"
-        items = notes.search(con, kind, args.get("query"), open_only=kind == "promise",
-                             limit=max(1, min(int(args.get("limit") or 10), 30)))
-        return {"kind": kind, "items": items}
-    data = report.collect(con, habits_data={})
-    if name == "kifu_ideas":
-        limit = max(1, min(int(args.get("limit") or 8), 20))
-        items = [l for l in data["lines"] if l["score"] > 0 and not l["mark"]]
-        project = _project()
-        scope = args.get("scope") or "project"
-        if scope == "project" and project not in ("~", "?") and not project.startswith("/"):
-            items = [l for l in items if area_of(project) in l["areas"]]
-        if args.get("query"):
-            words = args["query"].lower().split()
-            items = [l for l in items if all(w in json.dumps(report.compact(l, data)).lower() for w in words)]
-        out = {"project": area_of(project), "scope": scope, "total_open": len(items),
-               "ideas": [report.compact(l, data) for l in items[:limit]]}
-        if not items and scope == "project":
-            out["note"] = "No open ideas for this project; call again with scope=all."
-        return out
-    if name in ("kifu_idea", "kifu_brief"):
-        line = brief.find_line(data, args.get("anchor") or args.get("idea") or "")
-        if not line:
-            raise ValueError("no idea matches that anchor or those words")
-        if name == "kifu_brief":
-            return {"anchor": line["anchor"], "brief": brief.build(con, line, data, with_instruction=False)}
-        return {k: line[k] for k in ("anchor", "title", "status", "summary", "verdict", "next", "loose", "check",
-                                     "first", "last", "n_sessions")} | {
-            "mark": (line["mark"] or {}).get("state"),
-            "trail": [{k: t[k] for k in ("first", "project", "title", "status", "quote", "resume")} for t in line["threads"]]}
-    if name == "kifu_mark":
-        line = brief.find_line(data, args["anchor"])
-        if not line or line["anchor"] != args["anchor"]:
-            raise ValueError("kifu_mark needs an exact anchor from kifu_ideas")
-        marks.set_mark(con, line["anchor"], args["state"], args.get("note") or "")
-        return {"anchor": line["anchor"], "title": line["title"], "mark": args["state"]}
-    raise ValueError(f"unknown tool {name}")
+    with db.managed() as con:
+        if name == "kifu_why":
+            return _why(con, args)
+        if name == "kifu_decisions":
+            from . import notes
+            kind = args.get("kind") or "decision"
+            items = notes.search(con, kind, args.get("query"), open_only=kind == "promise",
+                                 limit=max(1, min(int(args.get("limit") or 10), 30)))
+            return {"kind": kind, "items": items}
+        data = report.collect(con, habits_data={})
+        if name == "kifu_ideas":
+            limit = max(1, min(int(args.get("limit") or 8), 20))
+            items = [
+                l for l in data["lines"]
+                if l["score"] > 0 and not l["mark"] and not l.get("archived") and set(l.get("kinds") or ()) != {"personal"}
+            ]
+            project = _project()
+            scope = args.get("scope") or "project"
+            if scope == "project" and project not in ("~", "?") and not project.startswith("/"):
+                items = [l for l in items if area_of(project) in l["areas"]]
+            if args.get("query"):
+                words = args["query"].lower().split()
+                items = [l for l in items if all(w in json.dumps(report.compact(l, data)).lower() for w in words)]
+            out = {"project": area_of(project), "scope": scope, "total_open": len(items),
+                   "ideas": [report.compact(l, data) for l in items[:limit]]}
+            if not items and scope == "project":
+                out["note"] = "No open ideas for this project; call again with scope=all."
+            return out
+        if name in ("kifu_idea", "kifu_brief"):
+            line = brief.find_line(data, args.get("anchor") or args.get("idea") or "")
+            if not line:
+                raise ValueError("no idea matches that anchor or those words")
+            if name == "kifu_brief":
+                return {"anchor": line["anchor"], "brief": brief.build(con, line, data, with_instruction=False)}
+            return {k: line[k] for k in ("anchor", "title", "status", "summary", "verdict", "next", "loose", "check",
+                                         "first", "last", "n_sessions")} | {
+                "mark": (line["mark"] or {}).get("state"),
+                "trail": [{k: t[k] for k in ("first", "project", "title", "status", "quote", "resume")} for t in line["threads"]]}
+        if name == "kifu_mark":
+            state = args.get("state")
+            if state not in ("done", "dismissed", "open"):
+                raise ValueError(f"invalid mark state {state!r}; expected 'done', 'dismissed', or 'open'")
+            line = brief.find_line(data, args["anchor"])
+            if not line or line["anchor"] != args["anchor"]:
+                raise ValueError("kifu_mark needs an exact anchor from kifu_ideas")
+            marks.set_mark(con, line["anchor"], state, args.get("note") or "")
+            return {"anchor": line["anchor"], "title": line["title"], "mark": state}
+        raise ValueError(f"unknown tool {name}")
 
 
 def _why(con, args):
@@ -128,7 +134,7 @@ def handle(msg):
         if method == "initialize":
             asked = (msg.get("params") or {}).get("protocolVersion")
             from . import __version__
-            result = {"protocolVersion": asked if asked in SUPPORTED else SUPPORTED[1],
+            result = {"protocolVersion": asked if asked in SUPPORTED else SUPPORTED[0],
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "kifu", "version": __version__}, "instructions": INSTRUCTIONS}
         elif method == "ping":

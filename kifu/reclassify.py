@@ -21,8 +21,14 @@ JSON only."""
 
 def reclassify(con, tools=None, backend=None, log=print):
     cfg = config.get()
-    backend = backend or cfg.backend
-    tools = tools or [t for t, w in cfg.tool_weights.items() if w < 1]
+    backend = "openai" if backend == "local" else (backend or cfg.backend)
+    if backend in ("agent", "none"):
+        log(f"reclassify skipped: backend is '{backend}'")
+        return 0
+    tools = list(tools) if tools is not None else [t for t, w in cfg.tool_weights.items() if w < 1]
+    if not tools:
+        log("reviewing 0 threads (no low-weight tools configured)")
+        return 0
     marks = ",".join("?" * len(tools))
     rows = con.execute(f"""SELECT t.id, t.title, t.summary, t.quote FROM threads t JOIN sessions s ON s.id=t.session_id
                            WHERE s.tool IN ({marks}) AND t.kind != 'personal' AND COALESCE(t.reviewed, 0) = 0

@@ -1,9 +1,14 @@
 """SQLite store: one file, rebuilt incrementally. Session files are only ever read."""
+import contextlib
 import os
 import re
 import sqlite3
+import threading
 
 from . import config
+
+SCHEMA_VERSION = 2
+_init_lock = threading.Lock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -57,6 +62,16 @@ CREATE INDEX IF NOT EXISTS threads_line ON threads(line_id);
 -- Sessions already read by the analyzer, including those that yielded no threads.
 CREATE TABLE IF NOT EXISTS analyzed(
   session_id TEXT PRIMARY KEY, digest_hash TEXT, backend TEXT, n_threads INT);
+
+-- Decisions and promises extracted from session turns (notes.py).
+CREATE TABLE IF NOT EXISTS notes(
+  id INTEGER PRIMARY KEY, session_id TEXT, turn_idx INT, ts TEXT, kind TEXT, text TEXT, because TEXT, quote TEXT);
+CREATE INDEX IF NOT EXISTS notes_session ON notes(session_id, turn_idx);
+CREATE TABLE IF NOT EXISTS noted(session_id TEXT PRIMARY KEY, digest_hash TEXT, n INT);
+
+-- Cached recurring correction rule suggestions (rules.py).
+CREATE TABLE IF NOT EXISTS rule_runs(
+  input_hash TEXT PRIMARY KEY, created TEXT, result TEXT);
 
 -- Lines: the same idea followed across sessions. anchor = session_id:first_turn:title hash of its first thread.
 CREATE TABLE IF NOT EXISTS lines(
@@ -118,20 +133,36 @@ def _migrate(con):
 
 def connect(path=None):
     path = path or config.get().db_path
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    if path != ":memory:":
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     con = sqlite3.connect(path, timeout=30)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
     # The web service, scheduled pulls and jobs write concurrently: wait for the lock instead of failing.
     con.execute("PRAGMA busy_timeout=30000")
     con.execute("PRAGMA synchronous=NORMAL")
-    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if tables:
-        # Old databases lack columns that SCHEMA's indexes need: create tables, migrate, then index.
-        con.executescript("\n".join(re.findall(r"CREATE TABLE IF NOT EXISTS \w+\(.*?\);", SCHEMA, re.S)))
-        _migrate(con)
-    con.executescript(SCHEMA)
+    if con.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        with _init_lock:
+            if con.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                con.execute("PRAGMA journal_mode=WAL")
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if tables:
+                    # Old databases lack columns that SCHEMA's indexes need: create tables, migrate, then index.
+                    con.executescript("\n".join(re.findall(r"CREATE TABLE IF NOT EXISTS \w+\(.*?\);", SCHEMA, re.S)))
+                    _migrate(con)
+                con.executescript(SCHEMA)
+                con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                con.commit()
     return con
+
+
+@contextlib.contextmanager
+def managed(path=None):
+    """Open a SQLite connection and guarantee it is closed when leaving the block."""
+    con = connect(path)
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def prefix_range(prefix):

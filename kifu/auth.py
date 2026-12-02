@@ -1,4 +1,4 @@
-"""Access-key authentication (CLIProxyAPI / Magpie style).
+"""Access-key authentication for the web UI and API.
 
 Replaces browser-native HTTP Basic Auth popups with a dedicated management-key login flow:
   - Primary secret: KIFU_AUTH_KEY (or KIFU_MANAGEMENT_KEY).
@@ -15,6 +15,7 @@ import base64
 import collections
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
 import threading
@@ -29,8 +30,14 @@ PUBLIC_PATHS = {"/", "/api/health", "/api/auth/status", "/api/auth/login", "/api
 
 _FAIL_WINDOW = 300
 _MAX_FAILS = 10
-_fail_log: dict[str, collections.deque[float]] = {}
+_MAX_TRACKED_IPS = 4096
+_fail_log: collections.OrderedDict[str, collections.deque[float]] = collections.OrderedDict()
 _fail_lock = threading.Lock()
+
+_session_lock = threading.Lock()
+_session_epoch = "1"
+_revoked_tokens: collections.OrderedDict[str, int] = collections.OrderedDict()
+_MAX_REVOKED = 512
 
 
 def management_key() -> str:
@@ -51,7 +58,11 @@ def auth_required() -> bool:
     return bool(management_key())
 
 
-def _sign(exp: int, key: str) -> str:
+def _sign(exp: int, key: str, nonce: str = "", epoch: str = "1") -> str:
+    if nonce or epoch != "1":
+        msg = f"kifu-session:{epoch}:{exp}:{nonce}".encode()
+        sig = hmac.new(key.encode(), msg, hashlib.sha256).hexdigest()
+        return f"{exp}.{nonce}.{sig}"
     sig = hmac.new(key.encode(), f"kifu-session:{exp}".encode(), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
@@ -60,21 +71,65 @@ def issue_session_token(remember: bool = True) -> tuple[str, int]:
     key = management_key()
     ttl = SESSION_TTL_REMEMBER if remember else SESSION_TTL_EPHEMERAL
     exp = int(time.time()) + ttl
-    return _sign(exp, key), ttl
+    nonce = secrets.token_hex(6)
+    with _session_lock:
+        epoch = _session_epoch
+    return _sign(exp, key, nonce=nonce, epoch=epoch), ttl
 
 
 def verify_session_token(token: str | None) -> bool:
     key = management_key()
     if not key or not token or "." not in token:
         return False
-    exp_s, _, _ = token.partition(".")
-    if not exp_s.isdigit():
-        return False
-    exp = int(exp_s)
-    if exp < int(time.time()):
-        return False
-    expected = _sign(exp, key)
-    return secrets.compare_digest(token.encode(), expected.encode())
+    now = int(time.time())
+    with _session_lock:
+        while _revoked_tokens:
+            first_tok, first_exp = next(iter(_revoked_tokens.items()))
+            if first_exp >= now:
+                break
+            _revoked_tokens.pop(first_tok, None)
+        if token in _revoked_tokens:
+            return False
+        epoch = _session_epoch
+    parts = token.split(".")
+    if len(parts) == 3:
+        exp_s, nonce, _ = parts
+        if not exp_s.isdigit() or not nonce:
+            return False
+        exp = int(exp_s)
+        if exp < now:
+            return False
+        expected = _sign(exp, key, nonce=nonce, epoch=epoch)
+        return secrets.compare_digest(token.encode(), expected.encode())
+    if len(parts) == 2 and epoch == "1":
+        exp_s, _ = parts
+        if not exp_s.isdigit():
+            return False
+        exp = int(exp_s)
+        if exp < now:
+            return False
+        expected = _sign(exp, key)
+        return secrets.compare_digest(token.encode(), expected.encode())
+    return False
+
+
+def revoke_session_token(token: str | None, *, revoke_all: bool = False) -> None:
+    """Invalidate a single session cookie token, or rotate epoch to invalidate all issued cookies."""
+    global _session_epoch
+    now = int(time.time())
+    with _session_lock:
+        if revoke_all:
+            _session_epoch = str(int(_session_epoch) + 1) if _session_epoch.isdigit() else secrets.token_hex(4)
+            _revoked_tokens.clear()
+            return
+        if token and "." in token:
+            exp_s = token.split(".", 1)[0]
+            exp = int(exp_s) if exp_s.isdigit() else now + SESSION_TTL_REMEMBER
+            if exp >= now:
+                _revoked_tokens[token] = exp
+                _revoked_tokens.move_to_end(token)
+                while len(_revoked_tokens) > _MAX_REVOKED:
+                    _revoked_tokens.popitem(last=False)
 
 
 def verify_key(candidate: str | None, *, allow_ingest: bool = False) -> bool:
@@ -126,8 +181,44 @@ def is_authenticated(request, *, allow_ingest: bool = False) -> bool:
     return False
 
 
+def has_credentials(request) -> bool:
+    """Whether the request actually presented a credential (header or session cookie)."""
+    headers = request.headers
+    if headers.get("authorization"):
+        return True
+    for header in ("x-management-key", "x-api-key", "x-kifu-key"):
+        if headers.get(header):
+            return True
+    return bool(request.cookies.get(SESSION_COOKIE))
+
+
+def is_https(request) -> bool:
+    if getattr(getattr(request, "url", None), "scheme", "") == "https":
+        return True
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    return proto == "https"
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    if host in ("127.0.0.1", "::1", "localhost", "testclient"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_loopback or addr.is_private
+    except ValueError:
+        return False
+
+
 def client_ip(request) -> str:
-    return (request.client.host if getattr(request, "client", None) else "") or "unknown"
+    direct = (request.client.host if getattr(request, "client", None) else "") or ""
+    if _is_trusted_proxy(direct):
+        xff = (request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip()
+        if xff:
+            return xff
+        real_ip = (request.headers.get("x-real-ip") or "").strip()
+        if real_ip:
+            return real_ip
+    return direct or "unknown"
 
 
 def rate_limited(ip: str) -> bool:
@@ -138,16 +229,29 @@ def rate_limited(ip: str) -> bool:
             return False
         while q and now - q[0] > _FAIL_WINDOW:
             q.popleft()
+        if not q:
+            _fail_log.pop(ip, None)
+            return False
         return len(q) >= _MAX_FAILS
 
 
 def record_failure(ip: str) -> None:
     now = time.time()
     with _fail_lock:
-        q = _fail_log.setdefault(ip, collections.deque())
+        q = _fail_log.get(ip)
+        if q is None:
+            q = collections.deque()
+            _fail_log[ip] = q
+        else:
+            _fail_log.move_to_end(ip)
         while q and now - q[0] > _FAIL_WINDOW:
             q.popleft()
         q.append(now)
+        while len(_fail_log) > _MAX_TRACKED_IPS:
+            old_ip, old_q = next(iter(_fail_log.items()))
+            if old_ip == ip:
+                break
+            _fail_log.pop(old_ip, None)
 
 
 def clear_failures(ip: str) -> None:
@@ -156,5 +260,9 @@ def clear_failures(ip: str) -> None:
 
 
 def reset_rate_limits() -> None:
+    global _session_epoch
     with _fail_lock:
         _fail_log.clear()
+    with _session_lock:
+        _revoked_tokens.clear()
+        _session_epoch = "1"

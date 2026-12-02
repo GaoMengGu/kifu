@@ -8,6 +8,7 @@ import collections
 import contextlib
 import datetime as dt
 import json
+import logging
 import os
 import re
 import subprocess
@@ -23,14 +24,39 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__, auth, config, db, embed, habits, ingest, link, marks, report
 
+log = logging.getLogger("kifu")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JOB_KINDS = ("pull", "scan", "embed", "analyze", "notes", "link", "verify", "run", "drain", "sync_link")
+MAX_INGEST_BYTES = int(os.environ.get("KIFU_MAX_INGEST_BYTES") or 32 * 1024 * 1024)
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+}
+
+
+def _with_security_headers(response: Response) -> Response:
+    for k, v in SECURITY_HEADERS.items():
+        response.headers.setdefault(k, v)
+    return response
+
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app):
-    threading.Thread(target=_queue_watcher, daemon=True, name="kifu-queue").start()
-    threading.Thread(target=_schedule_watcher, daemon=True, name="kifu-schedule").start()
-    yield
+    stop_event = threading.Event()
+    t_queue = threading.Thread(target=_queue_watcher, args=(stop_event,), daemon=True, name="kifu-queue")
+    t_sched = threading.Thread(target=_schedule_watcher, args=(stop_event,), daemon=True, name="kifu-schedule")
+    t_queue.start()
+    t_sched.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        _queue_event.set()
+        _schedule_event.set()
+        t_queue.join(timeout=1.0)
+        t_sched.join(timeout=1.0)
 
 
 app = FastAPI(title="kifu", version=__version__, lifespan=_lifespan,
@@ -41,10 +67,12 @@ LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 def _hostname(value):
     """Host or Origin value without scheme and port: 'http://[::1]:8765' -> '::1'."""
-    value = value.split("://", 1)[-1].split("/", 1)[0]
+    value = (value or "").strip().split("://", 1)[-1].split("/", 1)[0]
     if value.startswith("["):
-        return value[1:value.find("]")]
-    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+        end = value.find("]")
+        return value[1:end].lower() if end != -1 else ""
+    host = value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+    return host.lower()
 
 
 @app.middleware("http")
@@ -52,24 +80,48 @@ async def only_this_machine(request: Request, call_next):
     """Refuse DNS rebinding, cross-site writes, and unauthenticated API access.
 
     The SPA shell at `/` and auth bootstrap endpoints are public so the browser renders a clean
-    management-key login screen (CLIProxyAPI / Magpie style) instead of a native Basic Auth popup.
+    management-key login screen instead of a native Basic Auth popup.
     """
     allowed = LOOPBACK | {_hostname(h.strip()) for h in config.get().allowed_hosts if h and h.strip()}
     if _hostname(request.headers.get("host", "")) not in allowed:
-        return JSONResponse({"detail": "host not allowed"}, status_code=421)
+        return _with_security_headers(JSONResponse({"detail": "host not allowed"}, status_code=421))
     origin = request.headers.get("origin")
     if request.method not in ("GET", "HEAD", "OPTIONS") and origin and _hostname(origin) not in allowed:
-        return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
+        return _with_security_headers(JSONResponse({"detail": "cross-origin request refused"}, status_code=403))
     path = request.url.path
+    if path.startswith("/api/ingest/"):
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > MAX_INGEST_BYTES:
+            return _with_security_headers(JSONResponse({"detail": "ingest payload too large"}, status_code=413))
     if path not in auth.PUBLIC_PATHS:
         allow_ingest = path.startswith("/api/ingest/")
-        if not auth.is_authenticated(request, allow_ingest=allow_ingest):
-            return JSONResponse({"detail": "请使用访问密钥登录 Kifu", "code": "auth_required"}, status_code=401)
-    return await call_next(request)
+        if auth.auth_required():
+            ip = auth.client_ip(request)
+            if auth.rate_limited(ip):
+                return _with_security_headers(
+                    JSONResponse({"detail": "尝试次数过多，请稍后再试。", "code": "rate_limited"}, status_code=429)
+                )
+            if not auth.is_authenticated(request, allow_ingest=allow_ingest):
+                if auth.has_credentials(request):
+                    auth.record_failure(ip)
+                return _with_security_headers(
+                    JSONResponse({"detail": "请使用访问密钥登录 Kifu", "code": "auth_required"}, status_code=401)
+                )
+    response = await call_next(request)
+    return _with_security_headers(response)
 
 
 def con():
     return db.connect()
+
+
+@contextlib.contextmanager
+def _managed_con():
+    c = con()
+    try:
+        yield c
+    finally:
+        c.close()
 
 
 # ---- cached report payload -------------------------------------------------------------------------------
@@ -91,10 +143,8 @@ def _fingerprint(c, with_marks):
                              "FROM threads").fetchone()),
              tuple(c.execute("SELECT COUNT(*), TOTAL(score), TOTAL(LENGTH(title) + LENGTH(summary) + "
                              "LENGTH(COALESCE(verdict, '')) + LENGTH(COALESCE(loose_ends, ''))), MAX(last_ts) "
-                             "FROM lines").fetchone())]
-    from . import notes
-    c.executescript(notes.SCHEMA_SQL)
-    parts.append(tuple(c.execute("SELECT COUNT(*), MAX(id) FROM notes").fetchone()))
+                             "FROM lines").fetchone()),
+             tuple(c.execute("SELECT COUNT(*), MAX(id) FROM notes").fetchone())]
     if with_marks:
         parts.append(tuple(c.execute("SELECT COUNT(*), MAX(updated), TOTAL(LENGTH(COALESCE(project, ''))) FROM marks").fetchone()))
         parts.append(tuple(c.execute("SELECT COUNT(*), SUM(archived), MAX(updated) FROM projects").fetchone()))
@@ -103,24 +153,29 @@ def _fingerprint(c, with_marks):
     return repr(parts)
 
 
-def payload():
-    with _cache_lock:
-        c = con()
+def _ensure_payload_locked():
+    with _managed_con() as c:
         hkey = _fingerprint(c, with_marks=False)
         if _cache.get("habits_key") != hkey:
             _cache["habits"] = habits.compute(c)
             _cache["habits_key"] = hkey
         key = _fingerprint(c, with_marks=True)
-        if _cache.get("key") != key:
+        if _cache.get("key") != key or "data" not in _cache or "json" not in _cache:
             _cache["data"] = report.collect(c, habits_data=_cache["habits"])
             _cache["json"] = json.dumps(_cache["data"], ensure_ascii=False).encode()
             _cache["key"] = key
+
+
+def payload():
+    with _cache_lock:
+        _ensure_payload_locked()
         return _cache["data"]
 
 
 def payload_json():
-    payload()
-    return _cache["json"]
+    with _cache_lock:
+        _ensure_payload_locked()
+        return _cache["json"]
 
 
 def _invalidate():
@@ -165,6 +220,7 @@ def auth_login(request: Request, response: Response, key: str = Body("", embed=T
         key=auth.SESSION_COOKIE,
         value=token,
         httponly=True,
+        secure=auth.is_https(request),
         samesite="lax",
         path="/",
         max_age=ttl if remember else None,
@@ -172,8 +228,9 @@ def auth_login(request: Request, response: Response, key: str = Body("", embed=T
     return {"ok": True, "remember": remember, "expires_in": ttl}
 
 
-@app.post("/api/auth/logout", summary="Clear the browser session cookie")
-def auth_logout(response: Response):
+@app.post("/api/auth/logout", summary="Clear the browser session cookie and revoke the session token")
+def auth_logout(request: Request, response: Response, revoke_all: bool = Body(False, embed=True)):
+    auth.revoke_session_token(request.cookies.get(auth.SESSION_COOKIE), revoke_all=revoke_all)
     response.delete_cookie(key=auth.SESSION_COOKIE, path="/")
     return {"ok": True}
 
@@ -187,11 +244,11 @@ def health(request: Request):
     out = {"ok": True, "auth_required": required, "authenticated": authed}
     if not authed:
         return out
-    c = con()
-    row = c.execute("SELECT COUNT(*) n, MAX(ended) last FROM sessions").fetchone()
+    with _managed_con() as c:
+        row = c.execute("SELECT COUNT(*) n, MAX(ended) last FROM sessions").fetchone()
+        sched = _load_schedule(c)
     cfg = config.get()
     parsed = urllib.parse.urlparse(cfg.embed_url) if cfg.embed_url else None
-    sched = _load_schedule(c)
     out.update({
         "sessions": row["n"],
         "latest_session": row["last"],
@@ -227,7 +284,7 @@ def stats():
 
 
 @app.get("/api/overview", summary="Header numbers, habit summary, top open ideas, questions left behind")
-def overview(top: int = Query(5, le=50)):
+def overview(top: int = Query(5, ge=0, le=50)):
     data = payload()
     open_lines = [l for l in data["lines"] if _open(l)]
     cfg = config.get()
@@ -240,7 +297,7 @@ def overview(top: int = Query(5, le=50)):
 
 
 @app.get("/api/digest", summary="Open ideas that went quiet, as structured items and as a ready message")
-def digest(quiet_days: int = Query(21, ge=0), limit: int = Query(5, le=50)):
+def digest(quiet_days: int = Query(21, ge=0), limit: int = Query(5, ge=1, le=50)):
     data = payload()
     items = [report.compact(l, data) for l in data["lines"] if _open(l)]
     items = [i for i in items if i["quiet_days"] >= quiet_days
@@ -274,7 +331,7 @@ def lines(status: str | None = Query(None, description="comma separated: shipped
           area: str | None = None, q: str | None = None, marked: bool | None = None, tool: str | None = None,
           personal: bool = Query(False, description="include ideas that are only private conversation"),
           compact: bool = Query(False, description="short items for agents and notifications"),
-          limit: int = Query(50, le=1000), offset: int = 0):
+          limit: int = Query(50, ge=1, le=1000), offset: int = Query(0, ge=0)):
     items = payload()["lines"]
     if status:
         wanted = set(status.split(","))
@@ -316,7 +373,7 @@ def line(anchor: str):
 
 @app.get("/api/sessions")
 def sessions(host: str | None = None, project: str | None = None, q: str | None = None,
-             limit: int = Query(100, le=1000), offset: int = 0):
+             limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0)):
     items = list(reversed(payload()["sessions"]))
     if host:
         items = [s for s in items if s["host"] == host]
@@ -329,86 +386,116 @@ def sessions(host: str | None = None, project: str | None = None, q: str | None 
 
 @app.get("/api/sessions/{session_id}", summary="One session: turns, threads, evidence")
 def session(session_id: str, turns: bool = True):
-    c = con()
-    s = c.execute("SELECT * FROM sessions WHERE id >= ? AND id < ? LIMIT 2", db.prefix_range(session_id)).fetchall()
-    if len(s) != 1:
-        raise HTTPException(404 if not s else 409, "no such session" if not s else "ambiguous session prefix")
-    s = dict(s[0])
-    out = {"session": s,
-           "threads": [dict(t, loose_ends=json.loads(t["loose_ends"] or "[]"), keywords=json.loads(t["keywords"] or "[]"))
-                       for t in c.execute("""SELECT id, title, summary, kind, status, first_turn, last_turn, first_ts, last_ts,
-                                            quote, next_step, keywords, loose_ends, line_id FROM threads
-                                            WHERE session_id=? ORDER BY first_ts""", (s["id"],))],
-           "evidence": {e["kind"]: e["n"] for e in c.execute(
-               "SELECT kind, COUNT(*) n FROM evidence WHERE session_id=? GROUP BY kind", (s["id"],))}}
-    if turns:
-        out["turns"] = [dict(t) for t in c.execute(
-            "SELECT idx, ts, ended, prompt, reply, n_tools, dup_of FROM turns WHERE session_id=? ORDER BY idx", (s["id"],))]
-    return out
+    with _managed_con() as c:
+        sid = _resolve_session_id(c, session_id)
+        s = dict(c.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
+        out = {"session": s,
+               "threads": [dict(t, loose_ends=json.loads(t["loose_ends"] or "[]"), keywords=json.loads(t["keywords"] or "[]"))
+                           for t in c.execute("""SELECT id, title, summary, kind, status, first_turn, last_turn, first_ts, last_ts,
+                                                quote, next_step, keywords, loose_ends, line_id FROM threads
+                                                WHERE session_id=? ORDER BY first_ts""", (s["id"],))],
+               "evidence": {e["kind"]: e["n"] for e in c.execute(
+                   "SELECT kind, COUNT(*) n FROM evidence WHERE session_id=? GROUP BY kind", (s["id"],))}}
+        if turns:
+            out["turns"] = [dict(t) for t in c.execute(
+                "SELECT idx, ts, ended, prompt, reply, n_tools, dup_of FROM turns WHERE session_id=? ORDER BY idx", (s["id"],))]
+        return out
+
+
+def _blame_path_allowed(c, abs_path: str) -> bool:
+    real = os.path.realpath(abs_path)
+    cfg = config.get()
+    blocked = ["/etc", "/proc", "/sys", "/root", os.path.expanduser("~/.ssh"), cfg.data_dir]
+    if cfg.path:
+        blocked.append(os.path.dirname(cfg.path))
+    for b in blocked:
+        if not b:
+            continue
+        rb = os.path.realpath(b)
+        if real == rb or real.startswith(rb.rstrip(os.sep) + os.sep):
+            return False
+    if not auth.auth_required():
+        return True
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in cfg.project_roots if r]
+    roots += [os.path.realpath(r["cwd"]) for r in c.execute("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL") if r["cwd"]]
+    for root in roots:
+        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
 
 
 @app.get("/api/blame", summary="git blame for intent: the session, prompt and idea behind lines of a file")
 def get_blame(file: str, start: int | None = Query(None, ge=1), end: int | None = Query(None, ge=1)):
     from . import blame
     target = f"{file}:{start}-{end or start}" if start else file
-    try:
-        return blame.blame(con(), target)
-    except blame.BlameError as exc:
-        raise HTTPException(404, str(exc)) from exc
+    abs_path, _, _ = blame.parse_target(target)
+    with _managed_con() as c:
+        if not _blame_path_allowed(c, abs_path):
+            raise HTTPException(403, "file path is outside configured project roots and recorded session directories")
+        try:
+            return blame.blame(c, target)
+        except blame.BlameError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
 
 @app.post("/api/dejavu", summary="Earlier ideas a session's prompt resembles, as context for Claude (the prompt hook)")
 def dejavu(prompt: str = Body(...), session_id: str | None = Body(None)):
     from . import dejavu as dv
-    return dv.check(con(), prompt, session_id) or {"ideas": [], "context": None}
+    with _managed_con() as c:
+        return dv.check(c, prompt, session_id) or {"ideas": [], "context": None}
 
 
 @app.get("/api/rules", summary="Corrections you keep repeating, as rules: the last answer, without a model call")
 def get_rules():
     from . import rules
-    c = con()
-    c.execute(rules.SCHEMA_SQL)
-    row = c.execute("SELECT result, created FROM rule_runs ORDER BY created DESC LIMIT 1").fetchone()
-    if not row:
-        return {"rules": [], "created": None, "note": "run `kifu rules` once"}
-    cands = rules.candidates(c)
-    return {"rules": rules._checked(json.loads(row["result"]).get("rules", []), cands, rules.rule_files()),
-            "created": row["created"]}
+    with _managed_con() as c:
+        if c.execute("PRAGMA user_version").fetchone()[0] == 0:
+            c.execute(rules.SCHEMA_SQL)
+        row = c.execute("SELECT result, created FROM rule_runs ORDER BY created DESC LIMIT 1").fetchone()
+        if not row:
+            return {"rules": [], "created": None, "note": "run `kifu rules` once"}
+        cands = rules.candidates(c)
+        return {"rules": rules._checked(json.loads(row["result"]).get("rules", []), cands, rules.rule_files()),
+                "created": row["created"]}
 
 
 @app.get("/api/decisions", summary="Decisions made in sessions, with their reasons and ideas")
-def decisions(q: str | None = None, limit: int = Query(50, le=500)):
+def decisions(q: str | None = None, limit: int = Query(50, ge=1, le=500)):
     from . import notes
-    return notes.search(con(), "decision", q, limit=limit)
+    with _managed_con() as c:
+        return notes.search(c, "decision", q, limit=limit)
 
 
 @app.get("/api/promises", summary="What the assistant said it would do later; open ones unless all=true")
-def promises(q: str | None = None, all: bool = False, limit: int = Query(50, le=500)):
+def promises(q: str | None = None, all: bool = False, limit: int = Query(50, ge=1, le=500)):
     from . import notes
-    return notes.search(con(), "promise", q, open_only=not all, limit=limit)
+    with _managed_con() as c:
+        return notes.search(c, "promise", q, open_only=not all, limit=limit)
 
 
 @app.get("/api/habits/slot", summary="The hour of the week you most often start real work, and its next time")
 def habits_slot():
-    return habits.best_slot(con()) or {"weekday": None, "hour": None, "next": None,
+    with _managed_con() as c:
+        return habits.best_slot(c) or {"weekday": None, "hour": None, "next": None,
                                        "reason": "not enough recent sessions to tell"}
 
 
 @app.get("/api/lines/{anchor}/brief", summary="A brief for picking the idea up again in a new session")
 def line_brief(anchor: str):
     from . import brief
-    c = con()
-    data = brief.collect(c)
+    data = payload()
     found = next((l for l in data["lines"] if l["anchor"] == anchor), None)
     if not found:
         raise HTTPException(404, "no such idea")
-    return {"anchor": anchor, "title": found["title"], "brief": brief.build(c, found, data, with_instruction=False)}
+    with _managed_con() as c:
+        return {"anchor": anchor, "title": found["title"], "brief": brief.build(c, found, data, with_instruction=False)}
 
 
 @app.get("/api/memory-check", summary="Memory and CLAUDE.md files that name paths, files or projects which are gone")
 def memory_check():
     from . import memcheck
-    return memcheck.check(con())
+    with _managed_con() as c:
+        return memcheck.check(c)
 
 
 @app.get("/api/habits", summary="Rhythm, focus, reply time, juggling, questions left behind")
@@ -422,7 +509,8 @@ def get_habits():
 def mark(anchor: str, state: Literal["done", "dismissed", "open"] = Body(..., embed=True),
          note: str = Body("", embed=True)):
     line_ = _line(anchor)
-    marks.set_mark(con(), line_["anchor"], state, note)
+    with _managed_con() as c:
+        marks.set_mark(c, line_["anchor"], state, note)
     _invalidate()
     return _line(line_["anchor"])
 
@@ -430,7 +518,8 @@ def mark(anchor: str, state: Literal["done", "dismissed", "open"] = Body(..., em
 @app.put("/api/lines/{anchor}/title", summary="Rename an idea; an empty title restores the analyzed one")
 def rename(anchor: str, title: str = Body(..., embed=True)):
     line_ = _line(anchor)
-    marks.set_title(con(), line_["anchor"], title)
+    with _managed_con() as c:
+        marks.set_title(c, line_["anchor"], title)
     _invalidate()
     return _line(line_["anchor"])
 
@@ -438,7 +527,8 @@ def rename(anchor: str, title: str = Body(..., embed=True)):
 @app.put("/api/lines/{anchor}/project", summary="Reassign an idea to another project; empty restores automatic project")
 def set_line_project(anchor: str, project: str = Body(..., embed=True)):
     line_ = _line(anchor)
-    marks.set_project(con(), line_["anchor"], project)
+    with _managed_con() as c:
+        marks.set_project(c, line_["anchor"], project)
     _invalidate()
     return _line(line_["anchor"])
 
@@ -455,12 +545,12 @@ def create_project(name: str = Body(..., embed=True), note: str = Body("", embed
     clean = name.strip().strip("/")
     if not clean:
         raise HTTPException(422, "项目名称不能为空")
-    c = con()
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,?,?,?)
-                 ON CONFLICT(name) DO UPDATE SET note=excluded.note, updated=excluded.updated""",
-              (clean, note.strip(), now, now))
-    c.commit()
+    with _managed_con() as c:
+        c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,?,?,?)
+                     ON CONFLICT(name) DO UPDATE SET note=excluded.note, updated=excluded.updated""",
+                  (clean, note.strip(), now, now))
+        c.commit()
     _invalidate()
     return next((p for p in payload()["projects"] if p["name"] == clean), {"name": clean, "archived": False, "note": note.strip()})
 
@@ -470,12 +560,12 @@ def archive_project(name: str, archived: bool = Body(..., embed=True)):
     clean = name.strip().strip("/")
     if not clean:
         raise HTTPException(422, "项目名称不能为空")
-    c = con()
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,?,'',?,?)
-                 ON CONFLICT(name) DO UPDATE SET archived=excluded.archived, updated=excluded.updated""",
-              (clean, int(archived), now, now))
-    c.commit()
+    with _managed_con() as c:
+        c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,?,'',?,?)
+                     ON CONFLICT(name) DO UPDATE SET archived=excluded.archived, updated=excluded.updated""",
+                  (clean, int(archived), now, now))
+        c.commit()
     _invalidate()
     return next((p for p in payload()["projects"] if p["name"] == clean), {"name": clean, "archived": archived})
 
@@ -483,30 +573,27 @@ def archive_project(name: str, archived: bool = Body(..., embed=True)):
 @app.delete("/api/projects/{name:path}", summary="Delete a manually created project entry")
 def delete_project(name: str):
     clean = name.strip().strip("/")
-    c = con()
-    if not c.execute("DELETE FROM projects WHERE name=?", (clean,)).rowcount:
-        raise HTTPException(404, "项目记录不存在")
-    c.commit()
+    with _managed_con() as c:
+        if not c.execute("DELETE FROM projects WHERE name=?", (clean,)).rowcount:
+            raise HTTPException(404, "项目记录不存在")
+        c.commit()
     _invalidate()
     return {"deleted": clean}
 
 
 @app.put("/api/sessions/{session_id}/project", summary="Reassign a session to another project; empty restores automatic project")
 def set_session_project(session_id: str, project: str = Body(..., embed=True)):
-    c = con()
-    s = c.execute("SELECT id FROM sessions WHERE id >= ? AND id < ? LIMIT 2", db.prefix_range(session_id)).fetchall()
-    if len(s) != 1:
-        raise HTTPException(404 if not s else 409, "no such session" if not s else "ambiguous session prefix")
-    sid = s[0]["id"]
     clean = project.strip().strip("/")
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    if not clean:
-        c.execute("DELETE FROM session_projects WHERE session_id=?", (sid,))
-    else:
-        c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,'',?,?)
-                     ON CONFLICT(name) DO NOTHING""", (clean, now, now))
-        c.execute("INSERT OR REPLACE INTO session_projects(session_id, project, updated) VALUES (?,?,?)", (sid, clean, now))
-    c.commit()
+    with _managed_con() as c:
+        sid = _resolve_session_id(c, session_id)
+        if not clean:
+            c.execute("DELETE FROM session_projects WHERE session_id=?", (sid,))
+        else:
+            c.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,'',?,?)
+                         ON CONFLICT(name) DO NOTHING""", (clean, now, now))
+            c.execute("INSERT OR REPLACE INTO session_projects(session_id, project, updated) VALUES (?,?,?)", (sid, clean, now))
+        c.commit()
     _invalidate()
     return next(x for x in payload()["sessions"] if x["id"] == sid)
 
@@ -522,26 +609,26 @@ def _resolve_session_id(c, session_id: str) -> str:
 def set_session_mark(session_id: str,
                      state: Literal["archived", "open"] = Body(..., embed=True),
                      note: str = Body("", embed=True)):
-    c = con()
-    sid = _resolve_session_id(c, session_id)
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    if state == "open":
-        c.execute("DELETE FROM session_marks WHERE session_id=?", (sid,))
-    else:
-        c.execute("INSERT OR REPLACE INTO session_marks(session_id, state, note, updated) VALUES (?,?,?,?)",
-                  (sid, state, note.strip(), now))
-    c.commit()
+    with _managed_con() as c:
+        sid = _resolve_session_id(c, session_id)
+        if state == "open":
+            c.execute("DELETE FROM session_marks WHERE session_id=?", (sid,))
+        else:
+            c.execute("INSERT OR REPLACE INTO session_marks(session_id, state, note, updated) VALUES (?,?,?,?)",
+                      (sid, state, note.strip(), now))
+        c.commit()
     _invalidate()
     return next(x for x in payload()["sessions"] if x["id"] == sid)
 
 
 @app.post("/api/sessions/{session_id}/reanalyze", summary="Reset a session back to pending analysis (for rerun or Agent distillation)")
 def reanalyze_session(session_id: str):
-    c = con()
-    sid = _resolve_session_id(c, session_id)
-    c.execute("DELETE FROM analyzed WHERE session_id=?", (sid,))
-    c.execute("DELETE FROM session_marks WHERE session_id=?", (sid,))
-    c.commit()
+    with _managed_con() as c:
+        sid = _resolve_session_id(c, session_id)
+        c.execute("DELETE FROM analyzed WHERE session_id=?", (sid,))
+        c.execute("DELETE FROM session_marks WHERE session_id=?", (sid,))
+        c.commit()
     _invalidate()
     return next(x for x in payload()["sessions"] if x["id"] == sid)
 
@@ -557,13 +644,13 @@ def archive_no_thread_sessions(session_ids: list[str] | None = Body(None, embed=
     ]
     if not targets:
         return {"archived": 0}
-    c = con()
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    c.executemany(
-        "INSERT OR REPLACE INTO session_marks(session_id, state, note, updated) VALUES (?,'archived','',?)",
-        [(sid, now) for sid in targets],
-    )
-    c.commit()
+    with _managed_con() as c:
+        c.executemany(
+            "INSERT OR REPLACE INTO session_marks(session_id, state, note, updated) VALUES (?,'archived','',?)",
+            [(sid, now) for sid in targets],
+        )
+        c.commit()
     _invalidate()
     return {"archived": len(targets)}
 
@@ -571,12 +658,13 @@ def archive_no_thread_sessions(session_ids: list[str] | None = Body(None, embed=
 # ---- corrections -------------------------------------------------------------------------------------------
 
 def _correct(kind, keys):
-    c = con()
-    cur = c.execute("INSERT INTO corrections(kind, keys, created) VALUES (?,?,?)",
-                    (kind, json.dumps(sorted(set(keys))), dt.datetime.now(dt.UTC).isoformat(timespec="seconds")))
-    c.commit()
+    with _managed_con() as c:
+        cur = c.execute("INSERT INTO corrections(kind, keys, created) VALUES (?,?,?)",
+                        (kind, json.dumps(sorted(set(keys))), dt.datetime.now(dt.UTC).isoformat(timespec="seconds")))
+        c.commit()
+        cid = cur.lastrowid
     job = _start("link")
-    return {"correction": cur.lastrowid, "job": {k: job[k] for k in ("id", "kind", "status")} if job else None,
+    return {"correction": cid, "job": {k: job[k] for k in ("id", "kind", "status")} if job else None,
             "note": None if job else "another job is running; the correction applies on the next link"}
 
 
@@ -600,15 +688,16 @@ def detach(anchor: str, thread: str = Body(..., embed=True, description="the thr
 
 @app.get("/api/corrections")
 def corrections():
-    return [dict(r, keys=json.loads(r["keys"])) for r in con().execute("SELECT * FROM corrections ORDER BY id")]
+    with _managed_con() as c:
+        return [dict(r, keys=json.loads(r["keys"])) for r in c.execute("SELECT * FROM corrections ORDER BY id")]
 
 
 @app.delete("/api/corrections/{correction_id}", summary="Take a correction back")
 def delete_correction(correction_id: int):
-    c = con()
-    if not c.execute("DELETE FROM corrections WHERE id=?", (correction_id,)).rowcount:
-        raise HTTPException(404, "no such correction")
-    c.commit()
+    with _managed_con() as c:
+        if not c.execute("DELETE FROM corrections WHERE id=?", (correction_id,)).rowcount:
+            raise HTTPException(404, "no such correction")
+        c.commit()
     job = _start("link")
     return {"deleted": correction_id, "job": {k: job[k] for k in ("id", "kind", "status")} if job else None}
 
@@ -617,6 +706,7 @@ def delete_correction(correction_id: int):
 
 _jobs = collections.OrderedDict()
 _jobs_lock = threading.Lock()
+JOB_TIMEOUT_SECONDS = int(os.environ.get("KIFU_JOB_TIMEOUT") or 3600)
 
 
 def _current_job_summary():
@@ -627,6 +717,22 @@ def _current_job_summary():
     return None
 
 
+def _append_job_log(job, text: str):
+    with _jobs_lock:
+        job["log"].append(text)
+        del job["log"][:-2000]
+
+
+def _kill_proc(proc, timed_out_flag: list[bool]):
+    timed_out_flag[0] = True
+    kill = getattr(proc, "kill", None)
+    if callable(kill):
+        try:
+            kill()
+        except Exception:
+            pass
+
+
 def _run_job(job):
     if job["kind"] == "pull":
         steps = ("pull", "scan")
@@ -635,35 +741,74 @@ def _run_job(job):
     else:
         steps = (job["kind"],)
     cfg = config.get()
+    work_cwd = REPO if os.path.isdir(REPO) and os.access(REPO, os.R_OK) else None
+    exit_code = 0
     for step in steps:
-        job["log"].append(f"[{step}]")
+        with _jobs_lock:
+            if job.get("cancelled"):
+                exit_code = -15
+                break
+        _append_job_log(job, f"[{step}]")
         cmd = [sys.executable, "-m", "kifu", step]
         if step == "link" and not cfg.analysis_configured():
             cmd += ["--backend", "agent"]
-        proc = subprocess.Popen(cmd, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-                                env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        for line_ in proc.stdout:
-            if "FutureWarning" in line_ or line_.startswith("  warn("):
-                continue
-            job["log"].append(line_.rstrip())
-            del job["log"][:-2000]
-        job["exit_code"] = proc.wait()
-        if job["exit_code"]:
+        proc = subprocess.Popen(cmd, cwd=work_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                bufsize=1, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+        with _jobs_lock:
+            job["_proc"] = proc
+        timed_out = [False]
+        timer = threading.Timer(JOB_TIMEOUT_SECONDS, _kill_proc, args=(proc, timed_out))
+        timer.daemon = True
+        timer.start()
+        try:
+            for line_ in proc.stdout:
+                if "FutureWarning" in line_ or line_.startswith("  warn("):
+                    continue
+                _append_job_log(job, line_.rstrip())
+            exit_code = proc.wait()
+        finally:
+            timer.cancel()
+            with _jobs_lock:
+                job.pop("_proc", None)
+        if timed_out[0]:
+            _append_job_log(job, f"ERROR: stage '{step}' timed out after {JOB_TIMEOUT_SECONDS}s")
+            exit_code = exit_code or 124
+        if exit_code:
             break
-    job["status"] = "done" if job["exit_code"] == 0 else "failed"
-    job["finished"] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    finished = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    with _jobs_lock:
+        cancelled = bool(job.get("cancelled"))
+        job["exit_code"] = exit_code
+        job["status"] = "cancelled" if cancelled else ("done" if exit_code == 0 else "failed")
+        job["finished"] = finished
+        status_now = job["status"]
+        last_err = job["log"][-1] if status_now in ("failed", "cancelled") and job["log"] else None
     if job.get("trigger") == "schedule":
         try:
-            c = con()
-            sched = _load_schedule(c, compute=False)
-            sched["last_run"] = job["finished"]
-            sched["last_status"] = job["status"]
-            sched["last_job_id"] = job["id"]
-            sched["last_error"] = (job["log"][-1] if job["status"] == "failed" and job["log"] else None)
-            _save_schedule(c, sched)
+            with _managed_con() as c, _schedule_lock:
+                sched = _load_schedule_unlocked(c, compute=False)
+                sched["last_run"] = finished
+                sched["last_status"] = status_now
+                sched["last_job_id"] = job["id"]
+                sched["last_error"] = last_err
+                _save_schedule_unlocked(c, sched)
         except Exception:
-            pass
+            log.exception("failed to persist scheduled job result")
     _invalidate()
+
+
+def _conflict_or_retry_start(kind: str, trigger: str = "manual"):
+    job = _start(kind, trigger=trigger)
+    if job is not None:
+        return job
+    with _jobs_lock:
+        running = next((j for j in _jobs.values() if j["status"] == "running"), None)
+    if running is not None:
+        raise HTTPException(409, f"job {running['id']} ({running['kind']}) is still running")
+    job = _start(kind, trigger=trigger)
+    if job is None:
+        raise HTTPException(409, "another job is still running")
+    return job
 
 
 @app.post("/api/jobs", status_code=202, summary="Start pull, scan, embed, analyze, link, sync_link or run in the background")
@@ -673,25 +818,41 @@ def start_job(kind: Literal["pull", "scan", "embed", "analyze", "notes", "link",
         raise HTTPException(503, "请先配置分析模型的 API 密钥，或使用 Agent Skill 自主提炼并提交。")
     if kind in {"embed", "link", "sync_link"} and not cfg.embed_configured():
         raise HTTPException(503, "请先配置自行部署的外部向量化服务地址与模型（[embeddings] 或 KIFU_EMBED_URL）。")
-    job = _start(kind)
-    if job is None:
-        with _jobs_lock:
-            running = next(j for j in _jobs.values() if j["status"] == "running")
-        raise HTTPException(409, f"job {running['id']} ({running['kind']}) is still running")
+    job = _conflict_or_retry_start(kind)
     return {k: job[k] for k in ("id", "kind", "status", "started")}
+
+
+@app.post("/api/jobs/{job_id}/cancel", summary="Cancel a running background job")
+def cancel_job(job_id: str):
+    with _jobs_lock:
+        j = _jobs.get(job_id)
+        if not j:
+            raise HTTPException(404, "no such job")
+        if j["status"] != "running":
+            return {k: j[k] for k in ("id", "kind", "status", "started", "finished", "exit_code")}
+        j["cancelled"] = True
+        j["log"].append("cancelled by user")
+        proc = j.get("_proc")
+    kill = getattr(proc, "terminate", None) or getattr(proc, "kill", None)
+    if callable(kill):
+        try:
+            kill()
+        except Exception:
+            pass
+    return {"id": job_id, "status": "cancelling"}
 
 
 # ---- Agent ingestion & distillation API --------------------------------------------------------------------
 
 @app.get("/api/ingest/status", summary="Overview of agent-ingested sessions, pending analysis and cluster queue")
 def ingest_status():
-    c = con()
-    tools = [
-        {"tool": r["tool"], "sessions": r["n"], "latest": r["latest"]}
-        for r in c.execute("""SELECT COALESCE(tool, 'claude') AS tool, COUNT(*) n, MAX(ended) latest
-                              FROM sessions WHERE automated=0 GROUP BY COALESCE(tool, 'claude') ORDER BY n DESC""")
-    ]
-    pend = ingest.pending_sessions(c, limit=1)
+    with _managed_con() as c:
+        tools = [
+            {"tool": r["tool"], "sessions": r["n"], "latest": r["latest"]}
+            for r in c.execute("""SELECT COALESCE(tool, 'claude') AS tool, COUNT(*) n, MAX(ended) latest
+                                  FROM sessions WHERE automated=0 GROUP BY COALESCE(tool, 'claude') ORDER BY n DESC""")
+        ]
+        pend = ingest.pending_sessions(c, limit=1)
     cfg = config.get()
     return {
         "tools": tools,
@@ -710,14 +871,15 @@ def api_ingest_sessions(payload: dict = Body(...)):
     if items is None and ("turns" in payload or "messages" in payload):
         items = [payload]
     try:
-        res = ingest.ingest_sessions(
-            con(),
-            items or [],
-            auto_embed=bool(payload.get("auto_embed", True)),
-            default_host=(payload.get("host") or "agent"),
-            default_tool=(payload.get("tool") or "custom"),
-        )
-    except ValueError as exc:
+        with _managed_con() as c:
+            res = ingest.ingest_sessions(
+                c,
+                items or [],
+                auto_embed=bool(payload.get("auto_embed", True)),
+                default_host=str(payload.get("host") or "agent"),
+                default_tool=str(payload.get("tool") or "custom"),
+            )
+    except (ValueError, TypeError) as exc:
         raise HTTPException(422, str(exc)) from exc
     _invalidate()
     return res
@@ -725,20 +887,22 @@ def api_ingest_sessions(payload: dict = Body(...)):
 
 @app.get("/api/ingest/pending", summary="Fetch unanalyzed session digests for an external Agent to distill")
 def api_ingest_pending(limit: int = Query(10, ge=1, le=50), tool: str | None = None, session_id: str | None = None):
-    return ingest.pending_sessions(con(), limit=limit, tool=tool, session_id=session_id)
+    with _managed_con() as c:
+        return ingest.pending_sessions(c, limit=limit, tool=tool, session_id=session_id)
 
 
 @app.post("/api/ingest/analysis", summary="Submit Agent-distilled threads and notes (decisions/promises)")
 def api_ingest_analysis(payload: dict = Body(...)):
     try:
-        res = ingest.ingest_analysis(
-            con(),
-            payload,
-            auto_embed=bool(payload.get("auto_embed", True)),
-            auto_link=bool(payload.get("auto_link", True)),
-            link_backend=config.get().backend if payload.get("use_server_llm") else "agent",
-        )
-    except ValueError as exc:
+        with _managed_con() as c:
+            res = ingest.ingest_analysis(
+                c,
+                payload,
+                auto_embed=bool(payload.get("auto_embed", True)),
+                auto_link=bool(payload.get("auto_link", True)),
+                link_backend=config.get().backend if payload.get("use_server_llm") else "agent",
+            )
+    except (ValueError, TypeError) as exc:
         raise HTTPException(422, str(exc)) from exc
     _invalidate()
     return res
@@ -747,7 +911,8 @@ def api_ingest_analysis(payload: dict = Body(...)):
 @app.get("/api/ingest/pending-links", summary="Fetch multi-session thread clusters for an Agent to consolidate")
 def api_ingest_pending_links(limit: int = Query(20, ge=1, le=100)):
     try:
-        return link.pending_consolidations(con(), limit=limit)
+        with _managed_con() as c, ingest._ingest_lock:
+            return link.pending_consolidations(c, limit=limit)
     except Exception as exc:
         raise HTTPException(502, str(exc)) from exc
 
@@ -755,8 +920,9 @@ def api_ingest_pending_links(limit: int = Query(20, ge=1, le=100)):
 @app.post("/api/ingest/links", summary="Submit Agent-consolidated multi-session ideas and rebuild the board")
 def api_ingest_links(payload: dict = Body(...)):
     try:
-        res = ingest.ingest_links(con(), payload)
-    except ValueError as exc:
+        with _managed_con() as c:
+            res = ingest.ingest_links(c, payload)
+    except (ValueError, TypeError) as exc:
         raise HTTPException(422, str(exc)) from exc
     _invalidate()
     return res
@@ -765,8 +931,9 @@ def api_ingest_links(payload: dict = Body(...)):
 @app.post("/api/ingest/bundle", summary="One-shot Agent push: sessions + distilled threads/notes + embed + link")
 def api_ingest_bundle(payload: dict = Body(...)):
     try:
-        res = ingest.ingest_bundle(con(), payload)
-    except ValueError as exc:
+        with _managed_con() as c:
+            res = ingest.ingest_bundle(c, payload)
+    except (ValueError, TypeError) as exc:
         raise HTTPException(422, str(exc)) from exc
     _invalidate()
     return res
@@ -855,9 +1022,8 @@ def _compute_next_run(sched: dict, now_utc: dt.datetime | None = None) -> str | 
     return nxt.isoformat(timespec="seconds")
 
 
-def _load_schedule(c, compute: bool = True) -> dict:
-    with _schedule_lock:
-        row = c.execute("SELECT value, updated FROM settings WHERE key='schedule'").fetchone()
+def _load_schedule_unlocked(c, compute: bool = True) -> dict:
+    row = c.execute("SELECT value, updated FROM settings WHERE key='schedule'").fetchone()
     sched = dict(_DEFAULT_SCHEDULE)
     if row:
         try:
@@ -878,20 +1044,30 @@ def _load_schedule(c, compute: bool = True) -> dict:
     return sched
 
 
-def _save_schedule(c, sched: dict):
+def _load_schedule(c, compute: bool = True) -> dict:
+    with _schedule_lock:
+        return _load_schedule_unlocked(c, compute=compute)
+
+
+def _save_schedule_unlocked(c, sched: dict):
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     keep = {k: sched.get(k, _DEFAULT_SCHEDULE[k]) for k in _DEFAULT_SCHEDULE}
     keep["updated"] = now
-    with _schedule_lock:
-        c.execute("INSERT OR REPLACE INTO settings(key, value, updated) VALUES ('schedule', ?, ?)",
-                  (json.dumps(keep, ensure_ascii=False), now))
-        c.commit()
+    c.execute("INSERT OR REPLACE INTO settings(key, value, updated) VALUES ('schedule', ?, ?)",
+              (json.dumps(keep, ensure_ascii=False), now))
+    c.commit()
     return keep
+
+
+def _save_schedule(c, sched: dict):
+    with _schedule_lock:
+        return _save_schedule_unlocked(c, sched)
 
 
 @app.get("/api/schedule", summary="Get automatic scheduled sync/organize policy and status")
 def get_schedule():
-    return _load_schedule(con())
+    with _managed_con() as c:
+        return _load_schedule(c)
 
 
 @app.put("/api/schedule", summary="Update automatic scheduled sync/organize policy")
@@ -904,77 +1080,77 @@ def update_schedule(
 ):
     if mode == "daily" and not _TIME_RE.match(daily_time.strip()):
         raise HTTPException(422, "每日执行时间格式应为 HH:MM（00:00–23:59）")
-    c = con()
-    sched = _load_schedule(c, compute=False)
-    sched.update({
-        "enabled": bool(enabled),
-        "mode": mode,
-        "interval_minutes": int(interval_minutes),
-        "daily_time": daily_time.strip(),
-        "kind": kind,
-    })
-    _save_schedule(c, sched)
+    with _managed_con() as c, _schedule_lock:
+        sched = _load_schedule_unlocked(c, compute=False)
+        sched.update({
+            "enabled": bool(enabled),
+            "mode": mode,
+            "interval_minutes": int(interval_minutes),
+            "daily_time": daily_time.strip(),
+            "kind": kind,
+        })
+        _save_schedule_unlocked(c, sched)
+        result = _load_schedule_unlocked(c, compute=True)
     _schedule_event.set()
-    return _load_schedule(c)
+    return result
 
 
 @app.post("/api/schedule/run-now", status_code=202, summary="Run the configured scheduled job immediately")
 def run_schedule_now():
-    c = con()
-    sched = _load_schedule(c, compute=False)
+    with _managed_con() as c:
+        sched = _load_schedule(c, compute=False)
     kind = sched.get("kind") or "sync_link"
     cfg = config.get()
     if kind == "run" and not cfg.analysis_configured():
         raise HTTPException(503, "请先配置分析模型密钥，或将定时任务类型切换为「仅同步」/「同步并汇总」。")
     if kind == "sync_link" and not cfg.embed_configured():
         raise HTTPException(503, "请先配置外部向量化服务，或将定时任务类型切换为「仅同步」。")
-    job = _start(kind, trigger="schedule")
-    if job is None:
-        with _jobs_lock:
-            running = next(j for j in _jobs.values() if j["status"] == "running")
-        raise HTTPException(409, f"job {running['id']} ({running['kind']}) is still running")
+    job = _conflict_or_retry_start(kind, trigger="schedule")
     return {k: job[k] for k in ("id", "kind", "status", "started")}
 
 
 def _schedule_tick(c, now_utc: dt.datetime | None = None):
     """Evaluate due scheduled sync/organize policy once (used by watcher thread and unit tests)."""
     now = now_utc or dt.datetime.now(dt.UTC)
-    sched = _load_schedule(c, compute=False)
-    if not sched.get("enabled"):
-        return None
-    nxt = _parse_utc(_compute_next_run(sched, now_utc=now))
-    if not nxt or now < nxt:
-        return None
-    kind = sched.get("kind") or "sync_link"
-    cfg = config.get()
-    if kind == "run" and not cfg.analysis_configured():
-        sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "skipped",
-                      "last_error": "未配置分析模型密钥"})
-        _save_schedule(c, sched)
-        return None
-    if kind == "sync_link" and not cfg.embed_configured():
-        sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "skipped",
-                      "last_error": "未配置外部向量化服务"})
-        _save_schedule(c, sched)
-        return None
-    job = _start(kind, trigger="schedule")
-    if job is not None:
-        sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "running",
-                      "last_job_id": job["id"], "last_error": None})
-        _save_schedule(c, sched)
-    return job
+    with _schedule_lock:
+        sched = _load_schedule_unlocked(c, compute=False)
+        if not sched.get("enabled"):
+            return None
+        nxt = _parse_utc(_compute_next_run(sched, now_utc=now))
+        if not nxt or now < nxt:
+            return None
+        kind = sched.get("kind") or "sync_link"
+        cfg = config.get()
+        if kind == "run" and not cfg.analysis_configured():
+            sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "skipped",
+                          "last_error": "未配置分析模型密钥"})
+            _save_schedule_unlocked(c, sched)
+            return None
+        if kind == "sync_link" and not cfg.embed_configured():
+            sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "skipped",
+                          "last_error": "未配置外部向量化服务"})
+            _save_schedule_unlocked(c, sched)
+            return None
+        job = _start(kind, trigger="schedule")
+        if job is not None:
+            sched.update({"last_run": now.isoformat(timespec="seconds"), "last_status": "running",
+                          "last_job_id": job["id"], "last_error": None})
+            _save_schedule_unlocked(c, sched)
+        return job
 
 
-def _schedule_watcher():
+def _schedule_watcher(stop_event: threading.Event | None = None):
     """Periodically check whether the configured scheduled sync/organize task is due."""
-    while True:
+    while not (stop_event and stop_event.is_set()):
         _schedule_event.wait(timeout=30)
         _schedule_event.clear()
+        if stop_event and stop_event.is_set():
+            break
         try:
-            with contextlib.closing(con()) as c:
+            with _managed_con() as c:
                 _schedule_tick(c)
         except Exception:
-            pass
+            log.exception("schedule watcher tick failed")
 
 
 # ---- queue from the SessionEnd hook ------------------------------------------------------------------------
@@ -989,17 +1165,19 @@ def queue():
     return {"pending": drain.pending()}
 
 
-def _queue_watcher():
+def _queue_watcher(stop_event: threading.Event | None = None):
     """Start a drain job when sessions are queued and nothing else runs; the drain waits for the burst to end."""
     from . import drain
-    while True:
+    while not (stop_event and stop_event.is_set()):
         _queue_event.wait(timeout=60)
         _queue_event.clear()
+        if stop_event and stop_event.is_set():
+            break
         try:
             if drain.pending():
                 _start("drain")
         except Exception:  # the watcher must outlive a bad tick
-            pass
+            log.exception("queue watcher tick failed")
 
 
 @app.get("/api/jobs")
@@ -1009,7 +1187,7 @@ def jobs():
 
 
 @app.get("/api/jobs/{job_id}")
-def job(job_id: str, tail: int = Query(200, le=2000)):
+def job(job_id: str, tail: int = Query(200, ge=1, le=2000)):
     with _jobs_lock:
         j = _jobs.get(job_id)
         if not j:

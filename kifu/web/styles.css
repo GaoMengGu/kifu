@@ -157,7 +157,7 @@ code {
 }
 .icon-btn:hover { color: var(--ink); background: var(--hover); border-color: var(--line-strong); }
 
-/* ---- Auth Gate (CLIProxyAPI / Magpie Style) ---- */
+/* ---- Auth Gate ---- */
 .auth-gate {
   min-height: 100vh;
   display: flex;
@@ -1341,7 +1341,7 @@ table.data th:first-child, table.data td:first-child { text-align: left; }
 .sheet-actions { display: flex; flex-direction: column; gap: 8px; }
 .sheet-actions .btn { justify-content: flex-start; padding: 11px 14px; font-size: 14px; }
 
-/* ---- Mobile Bottom Nav (Magpie-inspired) ---- */
+/* ---- Mobile Bottom Nav ---- */
 .mobile-nav {
   position: fixed;
   left: 0;

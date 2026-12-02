@@ -39,6 +39,8 @@ def clean_prompt(text):
 
 
 def _minutes(a, b):
+    if not a or not b:
+        return 0.0
     from datetime import datetime
     parse = lambda x: datetime.fromisoformat(x.replace("Z", "+00:00"))
     return (parse(b) - parse(a)).total_seconds() / 60
@@ -379,10 +381,19 @@ def area_of(project):
 
 
 def digest_hash(turns):
+    """Content-sensitive digest over turn uuids, prompts and replies (redacted or raw)."""
     h = hashlib.sha1()
     for t in turns:
-        h.update((t["uuid"] or "").encode())
-        h.update(str(len(t["texts"])).encode())
+        h.update((t.get("uuid") or "").encode())
+        h.update(b"\x1f")
+        h.update((t.get("prompt") or "").encode())
+        h.update(b"\x1f")
+        if "reply" in t:
+            h.update((t["reply"] or "").encode())
+        else:
+            reply = _clip_reply(t["texts"]) if t.get("texts") else ""
+            h.update(reply.encode())
+        h.update(b"\x1e")
     return h.hexdigest()[:16]
 
 
@@ -419,8 +430,9 @@ def scan(con, root, force=False, log=print, host=None):
         if n % 20 == 0 or n == len(todo):
             log(f"  {n}/{len(todo)}  {project_name(sp.cwds.most_common(1)[0][0] if sp.cwds else '')}  {len(sp.turns)} turns")
         con.commit()
-    link_forks(con)
-    con.commit()
+    if todo or force:
+        link_forks(con)
+        con.commit()
     if todo:
         con.execute("PRAGMA optimize")
     return len(todo)
@@ -435,6 +447,7 @@ def scan_archive(con, force=False, log=print):
                 " AND NOT (path >= 'agent://' AND path < 'agent://\uffff')"
                 + "".join(" AND NOT (path >= ? AND path < ?)" for _ in live),
                 (archive, archive + "\uffff", *[x for root in live for x in (root, root + "\uffff")]))
+    con.commit()
     n = 0
     for src in config.get().source_list():
         root = sources.source_root(src)
@@ -475,30 +488,60 @@ def scan_agent(con, kind, root, force=False, log=print, host=None):
     return len(todo)
 
 
+def _align_unchanged_digest(con, sid, old_digest, new_digest):
+    """Keep cached analysis/notes valid when digest_hash formula upgrades without turn text changing."""
+    from . import analyze, notes
+    ana = con.execute("SELECT digest_hash, backend FROM analyzed WHERE session_id=?", (sid,)).fetchone()
+    if ana:
+        backend = ana["backend"] or ""
+        if backend.startswith("agent:") and ana["digest_hash"] == f"agent:{old_digest}":
+            target = f"agent:{new_digest}"
+            con.execute("UPDATE analyzed SET digest_hash=? WHERE session_id=?", (target, sid))
+            con.execute("UPDATE threads SET digest_hash=? WHERE session_id=?", (target, sid))
+        else:
+            base = backend.split(":", 1)[0]
+            if base and ana["digest_hash"] == analyze.cache_key(old_digest, base):
+                target = analyze.cache_key(new_digest, base)
+                con.execute("UPDATE analyzed SET digest_hash=? WHERE session_id=?", (target, sid))
+                con.execute("UPDATE threads SET digest_hash=? WHERE session_id=?", (target, sid))
+    noted = con.execute("SELECT digest_hash FROM noted WHERE session_id=?", (sid,)).fetchone()
+    if noted and noted["digest_hash"] == notes._key(old_digest):
+        con.execute("UPDATE noted SET digest_hash=? WHERE session_id=?", (notes._key(new_digest), sid))
+
+
 def store(con, sp, n_subagents, size, mtime, host=None):
     cwd = moved(sp.cwds.most_common(1)[0][0] if sp.cwds else None)
     automated = int(len(sp.turns) == 0 or bool(sp.automated) or sp.entrypoint == "sdk-cli"
                     or any(marker in sp.path for marker in config.get().automated_markers))
+    tokens = sp.token_totals() if sp.usage else {}
+    total = [sum(t[i] for t in tokens.values()) for i in range(3)] if tokens else [None, None, None]
+    # Secrets are removed here, before anything is stored: see redact.py.
+    turn_rows = [
+        (sp.id, t["idx"], t["ts"], t["ended"], t["uuid"], redact(t["prompt"]),
+         redact(_clip_reply(t["texts"])) if t["texts"] else "", t["n_tools"], json.dumps(t["files"]),
+         int(t.get("queued", False)), *(tokens[t["idx"]] if t["idx"] in tokens else (None, None, None)))
+        for t in sp.turns
+    ]
+    new_digest = digest_hash([{"uuid": r[4], "prompt": r[5], "reply": r[6]} for r in turn_rows])
+    prev = con.execute("SELECT digest_hash FROM sessions WHERE id=?", (sp.id,)).fetchone()
+    if prev and prev["digest_hash"] and prev["digest_hash"] != new_digest:
+        old_turns = [(r["uuid"], r["prompt"], r["reply"]) for r in con.execute(
+            "SELECT uuid, prompt, reply FROM turns WHERE session_id=? ORDER BY idx", (sp.id,))]
+        if old_turns == [(r[4], r[5], r[6]) for r in turn_rows]:
+            _align_unchanged_digest(con, sp.id, prev["digest_hash"], new_digest)
     con.execute("DELETE FROM turns WHERE session_id=?", (sp.id,))
     con.execute("DELETE FROM evidence WHERE session_id=?", (sp.id,))
     con.execute("DELETE FROM links WHERE src=? AND kind IN ('fork','teleport')", (sp.id,))
-    tokens = sp.token_totals() if sp.usage else {}
-    total = [sum(t[i] for t in tokens.values()) for i in range(3)] if tokens else [None, None, None]
     con.execute("""INSERT OR REPLACE INTO sessions(id, path, project, cwd, branch, entrypoint, started, ended, title,
                    ai_title, agent_name, n_prompts, n_turns, n_tool_calls, n_subagents, n_compactions, bytes, automated,
                    digest_hash, host, tool, tokens_in, tokens_out, tokens_cache, model)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (sp.id, sp.path, project_name(cwd), cwd, sp.branch, sp.entrypoint, sp.started, sp.ended, redact(sp.title),
                  redact(sp.ai_title), sp.agent_name, len(sp.turns), len(sp.turns), sp.meta["tool_calls"], n_subagents,
-                 sp.meta["compactions"], size, automated, digest_hash(sp.turns), host, sp.tool, *total,
+                 sp.meta["compactions"], size, automated, new_digest, host, sp.tool, *total,
                  sp.models.most_common(1)[0][0] if sp.models else None))
-    # Secrets are removed here, before anything is stored: see redact.py.
     con.executemany("""INSERT INTO turns(session_id, idx, ts, ended, uuid, prompt, reply, n_tools, files, queued,
-                       tokens_in, tokens_out, tokens_cache) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    [(sp.id, t["idx"], t["ts"], t["ended"], t["uuid"], redact(t["prompt"]),
-                      redact(_clip_reply(t["texts"])) if t["texts"] else "", t["n_tools"], json.dumps(t["files"]),
-                      int(t.get("queued", False)), *(tokens[t["idx"]] if t["idx"] in tokens else (None, None, None)))
-                     for t in sp.turns])
+                       tokens_in, tokens_out, tokens_cache) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", turn_rows)
     con.executemany("INSERT INTO evidence(session_id, turn_idx, ts, kind, value, source) VALUES (?,?,?,?,?,?)",
                     [(sp.id, idx, ts, kind, redact(moved(value) if kind == "write" else value), source)
                      for idx, ts, kind, value, source in sp.evidence])

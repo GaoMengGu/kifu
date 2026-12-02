@@ -12,6 +12,7 @@ commit. Every answer says how it was found: edit, commit or time.
 import glob
 import json
 import os
+import shlex
 import socket
 import subprocess
 
@@ -77,6 +78,8 @@ def _lines(text):
 
 
 def _epoch(ts):
+    if not ts:
+        return 0.0
     import datetime as dt
     return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
@@ -171,7 +174,7 @@ def _describe_session(con, sid, ts, turn_idx=None):
     info["asked"] = asked if asked and asked != info["prompt"] else None
     local = not s["host"] or s["host"] in _local_hosts()
     cmd = agents.resume_command({**s, "tool": s["tool"] or "claude"})
-    info["resume"] = cmd if not cmd or local else f"ssh -t {s['host']} '{cmd}'"
+    info["resume"] = cmd if not cmd or local else f"ssh -t {shlex.quote(str(s['host']))} {shlex.quote(cmd)}"
     return info
 
 
