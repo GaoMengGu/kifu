@@ -7,7 +7,7 @@ import threading
 
 from . import config
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _init_lock = threading.Lock()
 
 SCHEMA = """
@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS moves(
   id INTEGER PRIMARY KEY, session_id TEXT, first_idx INT, last_idx INT, ts_first TEXT, ts_last TEXT,
   prompts TEXT, reply_tail TEXT, n_writes INT, n_commits INT, text_hash TEXT);
 CREATE INDEX IF NOT EXISTS moves_session_idx ON moves(session_id, first_idx);
+CREATE TABLE IF NOT EXISTS moved_sessions(session_id TEXT PRIMARY KEY, digest_hash TEXT);
 CREATE TABLE IF NOT EXISTS vectors(text_hash TEXT PRIMARY KEY, vec BLOB);
 
 -- Ideas found in one session by the analyzer.
@@ -131,6 +132,55 @@ def _migrate(con):
         con.execute(stmt)
 
 
+def _ensure_fts(con):
+    """Create optional SQLite FTS5 virtual table for fast full-text idea search (trigram supports CJK & substrings)."""
+    try:
+        con.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS ideas_fts USING fts5(
+            anchor UNINDEXED, title, summary, loose_ends, verdict, next_step, project, quotes, tokenize='trigram')""")
+    except sqlite3.OperationalError:
+        try:
+            con.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS ideas_fts USING fts5(
+                anchor UNINDEXED, title, summary, loose_ends, verdict, next_step, project, quotes, tokenize='unicode61')""")
+        except sqlite3.OperationalError:
+            pass
+
+
+def sync_ideas_fts(con):
+    """Rebuild ideas_fts from lines + marks + thread quotes when FTS5 is available."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ideas_fts'").fetchone():
+        return
+    try:
+        con.execute("DELETE FROM ideas_fts")
+        con.execute("""INSERT INTO ideas_fts(anchor, title, summary, loose_ends, verdict, next_step, project, quotes)
+                       SELECT l.anchor, COALESCE(m.title, l.title, ''), COALESCE(l.summary, ''),
+                              COALESCE(l.loose_ends, ''), COALESCE(l.verdict, ''), COALESCE(l.next_step, ''),
+                              COALESCE(m.project, l.project, ''),
+                              COALESCE((SELECT GROUP_CONCAT(t.quote, ' ') FROM threads t WHERE t.line_id=l.id), '')
+                       FROM lines l LEFT JOIN marks m ON m.anchor=l.anchor""")
+    except sqlite3.OperationalError:
+        pass
+
+
+def search_ideas_fts(con, query: str) -> set[str] | None:
+    """Return matching idea anchors via FTS5 when every query token is >=3 chars; otherwise None (fallback)."""
+    words = [w.strip() for w in (query or "").split() if w.strip()]
+    if not words or any(len(w) < 3 for w in words):
+        return None
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ideas_fts'").fetchone():
+        return None
+    try:
+        fts_count = con.execute("SELECT COUNT(*) FROM ideas_fts").fetchone()[0]
+        line_count = con.execute("SELECT COUNT(*) FROM lines").fetchone()[0]
+        if fts_count != line_count:
+            sync_ideas_fts(con)
+            con.commit()
+        expr = " AND ".join('"' + w.replace('"', '""') + '"' for w in words)
+        rows = con.execute("SELECT anchor FROM ideas_fts WHERE ideas_fts MATCH ?", (expr,)).fetchall()
+        return {r[0] for r in rows}
+    except sqlite3.OperationalError:
+        return None
+
+
 def connect(path=None):
     path = path or config.get().db_path
     if path != ":memory:":
@@ -150,6 +200,7 @@ def connect(path=None):
                     con.executescript("\n".join(re.findall(r"CREATE TABLE IF NOT EXISTS \w+\(.*?\);", SCHEMA, re.S)))
                     _migrate(con)
                 con.executescript(SCHEMA)
+                _ensure_fts(con)
                 con.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
                 con.commit()
     return con

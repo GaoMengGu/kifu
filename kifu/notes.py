@@ -229,31 +229,84 @@ def recent_sessions(con, days=2):
 
 def search(con, kind, q=None, open_only=False, limit=50):
     """Decisions or promises, newest first, each once, with the first idea whose turns hold it (if any).
-    q: words that must all appear. open_only: promises still open (which needs an idea)."""
+    q: words that must all appear. open_only: promises still open (which needs an idea).
+
+    Queries SQLite directly instead of running a full report.collect() scan.
+    """
+    import socket
+
     from . import report
-    data = report.collect(con, habits_data={})
-    idea_of, open_ids = {}, set()
-    for line in data["lines"]:
-        for item in line["decisions"] + line["promises"]:
-            idea_of.setdefault(item["id"], line)
-            if item.get("open"):
-                open_ids.add(item["id"])
-    sessions = {s["id"]: s for s in data["sessions"]}
+
+    if con.execute("PRAGMA user_version").fetchone()[0] == 0:
+        con.executescript(SCHEMA_SQL)
+    note_rows = con.execute("SELECT * FROM notes WHERE kind=? ORDER BY ts DESC", (kind,)).fetchall()
+    if not note_rows:
+        return []
+
+    local_hosts = {s.host for s in config.get().source_list() if not s.ssh} or {socket.gethostname()}
+    sess_overrides = {r["session_id"]: r["project"] for r in con.execute("SELECT session_id, project FROM session_projects")}
+    sessions = {}
+    for s in con.execute("SELECT id, project, cwd, host, tool FROM sessions WHERE automated=0"):
+        host = s["host"] or ""
+        info = {"id": s["id"], "project": sess_overrides.get(s["id"]) or s["project"], "cwd": s["cwd"],
+                "host": host, "local": not host or host in local_hosts, "tool": s["tool"] or "claude"}
+        info["resume"] = report.resume_command(info)
+        sessions[s["id"]] = info
+
+    # Map line metadata & latest session per line to compute promise openness without full report.collect().
+    lines_by_id = {}
+    for l in con.execute("""SELECT l.id, l.anchor, COALESCE(m.title, l.title) AS title, l.status,
+                                   COALESCE(m.project, l.project) AS project, l.score, l.last_ts, m.state AS mark_state
+                            FROM lines l LEFT JOIN marks m ON m.anchor=l.anchor
+                            ORDER BY l.score DESC, l.last_ts DESC"""):
+        lines_by_id[l["id"]] = dict(l)
+
+    threads_by_sess = {}
+    last_sess_of_line = {}
+    for t in con.execute("SELECT session_id, first_turn, last_turn, line_id FROM threads WHERE line_id IS NOT NULL ORDER BY first_ts"):
+        lid = t["line_id"]
+        if lid not in lines_by_id:
+            continue
+        last_sess_of_line[lid] = t["session_id"]
+        threads_by_sess.setdefault(t["session_id"], []).append((t["first_turn"], t["last_turn"], lid))
+
+    # Rank order of lines (higher score, then newer last_ts) determines "first idea" when threads overlap.
+    line_rank = {lid: i for i, lid in enumerate(lines_by_id)}
+
+    words = q.lower().split() if q else []
     out = []
-    for n in con.execute("SELECT * FROM notes WHERE kind=? ORDER BY ts DESC", (kind,)):
-        if open_only and n["id"] not in open_ids:
+    for n in note_rows:
+        sid = n["session_id"]
+        best_line = None
+        is_open = False
+        matching_lids = [lid for f, la, lid in threads_by_sess.get(sid, ()) if f <= n["turn_idx"] <= la]
+        if matching_lids:
+            matching_lids.sort(key=lambda lid: line_rank[lid])
+            best_line = lines_by_id[matching_lids[0]]
+            if kind == "promise":
+                for lid in matching_lids:
+                    ln = lines_by_id[lid]
+                    finished = ln["status"] == "shipped" or ln["mark_state"] in ("done", "dismissed")
+                    if not finished and sid == last_sess_of_line.get(lid):
+                        is_open = True
+                        break
+        if open_only and not is_open:
             continue
-        line = idea_of.get(n["id"])
-        session = sessions.get(n["session_id"]) or {}
+        session = sessions.get(sid) or {}
         item = {k: n[k] for k in ("kind", "text", "because", "quote", "ts")} | {
-            "session": n["session_id"], "idea": line["title"] if line else None, "anchor": line["anchor"] if line else None,
-            "project": line["project"] if line else session.get("project"), "status": line["status"] if line else None,
-            "resume": session.get("resume")}
+            "session": sid,
+            "idea": best_line["title"] if best_line else None,
+            "anchor": best_line["anchor"] if best_line else None,
+            "project": best_line["project"] if best_line else session.get("project"),
+            "status": best_line["status"] if best_line else None,
+            "resume": session.get("resume"),
+        }
         if kind == "promise":
-            item["open"] = n["id"] in open_ids
-        hay = " ".join(str(v) for v in (item["text"], item["because"], item["quote"], item["idea"], item["project"])).lower()
-        if q and not all(w in hay for w in q.lower().split()):
-            continue
+            item["open"] = is_open
+        if words:
+            hay = " ".join(str(v) for v in (item["text"], item["because"], item["quote"], item["idea"], item["project"])).lower()
+            if not all(w in hay for w in words):
+                continue
         out.append(item)
         if len(out) == limit:
             break

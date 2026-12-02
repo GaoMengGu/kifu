@@ -167,29 +167,40 @@ def collect(con, habits_data=None):
     lines.sort(key=lambda l: l["last"], reverse=True)           # among equal scores, most recent first
     lines.sort(key=lambda l: l["score"], reverse=True)
 
-    # Build unified project directory (custom + discovered from sessions & lines).
+    # Single-pass O(S + L) project directory aggregation (custom + discovered from sessions & lines).
     proj_names = set(proj_rows)
+    sess_counts: dict[str, int] = {}
+    other_areas: set[str] = set()
     for s in sess:
-        if is_project(s["area"]):
-            proj_names.add(s["area"])
+        a = s["area"]
+        sess_counts[a] = sess_counts.get(a, 0) + 1
+        if is_project(a):
+            proj_names.add(a)
+        elif a:
+            other_areas.add(a)
+    line_total_counts: dict[str, int] = {}
+    line_open_counts: dict[str, int] = {}
     for l in lines:
+        is_open = l["score"] > 0 and not l["mark"]
         for a in l["areas"]:
+            line_total_counts[a] = line_total_counts.get(a, 0) + 1
+            if is_open:
+                line_open_counts[a] = line_open_counts.get(a, 0) + 1
             if is_project(a):
                 proj_names.add(a)
+            elif a:
+                other_areas.add(a)
     projects = []
     for name in sorted(proj_names):
         pr = proj_rows.get(name)
-        s_cnt = sum(1 for s in sess if s["area"] == name)
-        l_all = [l for l in lines if name in l["areas"]]
-        l_open = sum(1 for l in l_all if l["score"] > 0 and not l["mark"])
         projects.append({
             "name": name,
             "archived": bool(pr and pr["archived"]),
             "note": (pr or {}).get("note") or "",
             "custom": pr is not None,
-            "sessions": s_cnt,
-            "open_ideas": l_open,
-            "total_ideas": len(l_all),
+            "sessions": sess_counts.get(name, 0),
+            "open_ideas": line_open_counts.get(name, 0),
+            "total_ideas": line_total_counts.get(name, 0),
         })
     projects.sort(key=lambda p: (p["archived"], -p["open_ideas"], -p["sessions"], p["name"]))
 
@@ -216,6 +227,8 @@ def collect(con, habits_data=None):
          | {p["name"] for p in projects if not p["archived"]})
         - archived_set
     )
+    other_areas = sorted(other_areas - set(active_areas) - archived_set)
+    now_ended = con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0]
     stats = {
         "sessions": len(sess),
         "turns": sum(s["turns"] for s in sess),
@@ -226,10 +239,11 @@ def collect(con, habits_data=None):
         "marked": sum(1 for l in lines if l["mark"]),
         "areas": active_areas,
         "archived_areas": sorted(p["name"] for p in projects if p["archived"]),
+        "other_areas": other_areas,
         "tools": sorted({t for l in lines if l["score"] > 0 for t in l["tools"]}),
         "handoffs": handoffs(lines),
-        "effort": effort_by_outcome(lines, con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0]),
-        "now": con.execute("SELECT MAX(ended) FROM sessions").fetchone()[0],
+        "effort": effort_by_outcome(lines, now_ended),
+        "now": now_ended,
         "timezone": config.get().timezone or "",
         "pipeline": pipeline,
     }
@@ -417,9 +431,9 @@ def quiet_days(line, now):
     return max(0, (b - a).days)
 
 
-def compact(line, data):
+def compact(line, data, sessions_by_id=None):
     """An idea in a few hundred bytes: what an agent tool or a notification needs."""
-    sessions = {s["id"]: s for s in data["sessions"]}
+    sessions = sessions_by_id if sessions_by_id is not None else {s["id"]: s for s in data["sessions"]}
     latest = sessions.get(line["threads"][-1]["session"]) if line["threads"] else None
     return {"anchor": line["anchor"], "title": line["title"], "status": line["status"], "project": line["project"],
             "tools": line["tools"], "kinds": line["kinds"],
@@ -455,15 +469,15 @@ def render_html(data_json: str | None = None) -> str:
         js_path = os.path.join(WEB_DIR, "app.js")
         if os.path.isfile(css_path):
             with open(css_path, encoding="utf-8") as fh:
-                html = html.replace("/*__KIFU_CSS__*/", fh.read())
+                html = html.replace("/*__KIFU_CSS__*/", fh.read(), 1)
         if os.path.isfile(js_path):
             with open(js_path, encoding="utf-8") as fh:
-                html = html.replace("/*__KIFU_JS__*/", fh.read())
+                html = html.replace("/*__KIFU_JS__*/", fh.read(), 1)
     else:
         with open(TEMPLATE_PATH, encoding="utf-8") as fh:
             html = fh.read()
     if data_json is not None:
-        html = html.replace("/*__KIFU_DATA__*/null", data_json)
+        html = html.replace("/*__KIFU_DATA__*/null", data_json, 1)
     return html
 
 

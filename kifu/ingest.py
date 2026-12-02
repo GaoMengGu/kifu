@@ -62,8 +62,16 @@ def ingest_sessions(con, items: list[dict], *, auto_embed: bool = True,
             sp, host, explicit_project = _build_session_parse(item, default_host=default_host, default_tool=default_tool)
             payload_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
             extract.store(con, sp, n_subagents=0, size=payload_bytes, mtime=now, host=host)
-            if explicit_project and not sp.cwds:
-                con.execute("UPDATE sessions SET project=? WHERE id=?", (redact(explicit_project), sp.id))
+            if explicit_project:
+                clean_proj = redact(explicit_project)
+                if not sp.cwds:
+                    con.execute("UPDATE sessions SET project=? WHERE id=?", (clean_proj, sp.id))
+                else:
+                    now_iso = _now_iso()
+                    con.execute("""INSERT INTO projects(name, archived, note, created, updated) VALUES (?,0,'',?,?)
+                                   ON CONFLICT(name) DO NOTHING""", (clean_proj, now_iso, now_iso))
+                    con.execute("INSERT OR REPLACE INTO session_projects(session_id, project, updated) VALUES (?,?,?)",
+                                (sp.id, clean_proj, now_iso))
             session_ids.append(sp.id)
         con.commit()
 
@@ -72,7 +80,7 @@ def ingest_sessions(con, items: list[dict], *, auto_embed: bool = True,
         embed_error = None
         if auto_embed:
             try:
-                moves_embedded = embed.embed_moves(con, log=lambda _m: None)
+                moves_embedded = embed.embed_moves(con, log=lambda _m: None, session_ids=session_ids)
             except Exception as exc:
                 embed_error = str(exc)
     return {

@@ -62,9 +62,11 @@ def embed_threads(con):
     for i in range(0, len(rows), 128):
         chunk = rows[i:i + 128]
         vecs = embed.embed_texts([thread_text(t) for t in chunk])
+        if vecs.ndim == 2 and vecs.shape[0]:
+            embed.record_signature(con, int(vecs.shape[1]))
         con.executemany("UPDATE threads SET embedding=? WHERE id=?",
                         [(v.tobytes(), t["id"]) for t, v in zip(chunk, vecs)])
-    con.commit()
+        con.commit()
     return len(rows)
 
 
@@ -88,42 +90,203 @@ def apply_corrections(con, rows, labels):
         members = [i for k in json.loads(c["keys"]) for i in index.get(k, [])]
         if c["kind"] == "detach":
             for i in members:
+                old_label = labels[i]
                 labels[i], fresh = fresh, fresh + 1
-                forced.discard(labels[i])
+                forced.discard(old_label)
         elif c["kind"] == "merge" and len(members) > 1:
             target = labels[members[0]]
-            for old in {labels[i] for i in members}:
-                labels = [target if x == old else x for x in labels]
+            old_set = {labels[i] for i in members}
+            if len(old_set) > 1:
+                labels = [target if x in old_set else x for x in labels]
+                for old in old_set:
+                    if old != target:
+                        forced.discard(old)
             forced.add(target)
     return labels, forced
 
 
-def group(con):
-    from sklearn.cluster import AgglomerativeClustering
+def _upgma_cluster(dist: np.ndarray, threshold: float) -> list[int]:
+    """Exact average-linkage (UPGMA) agglomerative clustering on a symmetric distance matrix.
 
+    Produces the same clusters as sklearn.cluster.AgglomerativeClustering(
+        n_clusters=None, metric="precomputed", linkage="average", distance_threshold=threshold
+    ) using pure NumPy in O(N^2) time with incremental per-row minima.
+    """
+    n = dist.shape[0]
+    if n < 2:
+        return [0] * n
+    d = np.array(dist, dtype=np.float64, copy=True)
+    d = 0.5 * (d + d.T)
+    np.fill_diagonal(d, np.inf)
+    active = np.ones(n, dtype=bool)
+    sizes = np.ones(n, dtype=np.int64)
+    members = [[i] for i in range(n)]
+    row_min_idx = np.argmin(d, axis=1)
+    row_min_val = d[np.arange(n), row_min_idx]
+
+    while True:
+        i = int(np.argmin(row_min_val))
+        min_dist = float(row_min_val[i])
+        if not np.isfinite(min_dist) or min_dist >= threshold:
+            break
+        j = int(row_min_idx[i])
+        if not active[j] or i == j:
+            # Refresh stale pointer
+            row_min_idx[i] = int(np.argmin(d[i]))
+            row_min_val[i] = d[i, row_min_idx[i]]
+            continue
+        if i > j:
+            i, j = j, i
+        si, sj = int(sizes[i]), int(sizes[j])
+        new_size = si + sj
+        merged = (si * d[i] + sj * d[j]) / new_size
+        merged[i] = np.inf
+        merged[j] = np.inf
+        merged[~active] = np.inf
+        d[i] = merged
+        d[:, i] = merged
+        d[j, :] = np.inf
+        d[:, j] = np.inf
+        active[j] = False
+        row_min_val[j] = np.inf
+        sizes[i] = new_size
+        members[i].extend(members[j])
+        members[j] = []
+
+        # Recompute argmin only for cluster i and active rows whose previous nearest neighbor was i or j.
+        row_min_idx[i] = int(np.argmin(merged))
+        row_min_val[i] = merged[row_min_idx[i]]
+        stale = active & ((row_min_idx == i) | (row_min_idx == j))
+        stale[i] = False
+        for k in np.flatnonzero(stale):
+            idx_k = int(np.argmin(d[k]))
+            row_min_idx[k] = idx_k
+            row_min_val[k] = d[k, idx_k]
+        better = active & (merged < row_min_val)
+        better[i] = False
+        if np.any(better):
+            row_min_idx[better] = i
+            row_min_val[better] = merged[better]
+
+    labels = [0] * n
+    cid = 0
+    for i in range(n):
+        if active[i]:
+            for idx in members[i]:
+                labels[idx] = cid
+            cid += 1
+    return labels
+
+
+def _connected_components(mat: np.ndarray, related_pairs: list[tuple[int, int]], threshold: float, block: int = 512) -> list[list[int]]:
+    """Exact connected components of the threshold graph {(u, v) : dist(u, v) < threshold}.
+
+    Any two components with zero cross-edges below `threshold` can never merge under average linkage,
+    so clustering each component independently is mathematically exact and avoids O(N^2) dense memory.
+    """
+    n = mat.shape[0]
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    min_sim = 1.0 - threshold
+    for start in range(0, n, block):
+        end = min(n, start + block)
+        sims = mat[start:end] @ mat.T
+        rows_i, cols_j = np.where(sims > min_sim)
+        for ri, cj in zip(rows_i.tolist(), cols_j.tolist()):
+            u = start + ri
+            if u < cj:
+                union(u, cj)
+    for u, v in related_pairs:
+        union(u, v)
+
+    comps: dict[int, list[int]] = {}
+    for i in range(n):
+        comps.setdefault(find(i), []).append(i)
+    return list(comps.values())
+
+
+def group(con):
     rows = con.execute("SELECT id, session_id, first_turn, title, embedding FROM threads "
                        "WHERE embedding IS NOT NULL ORDER BY id").fetchall()
     if len(rows) < 2:
         return {r["id"]: 0 for r in rows}, set()
-    mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
+    raw_vecs = [np.frombuffer(r["embedding"], dtype=np.float32) for r in rows]
+    target_dim = embed.dominant_dim(con, raw_vecs)
+    valid_idx = [i for i, v in enumerate(raw_vecs) if v.shape[0] == target_dim]
+    if len(valid_idx) < 2:
+        labels = list(range(len(rows)))
+        labels, forced = apply_corrections(con, rows, labels)
+        return {r["id"]: lab for r, lab in zip(rows, labels)}, forced
+
+    mat = np.vstack([raw_vecs[i] for i in valid_idx])
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
     mat = np.divide(mat, norms, out=np.zeros_like(mat), where=norms > 0)
-    dist = np.clip(1.0 - mat @ mat.T, 0.0, 2.0)
-    sessions = [r["session_id"] for r in rows]
+
+    valid_rows = [rows[i] for i in valid_idx]
+    sessions = [r["session_id"] for r in valid_rows]
     related = {}
     for l in con.execute("SELECT src, dst FROM links WHERE kind='fork'"):
         related.setdefault(l["src"], set()).add(l["dst"])
         related.setdefault(l["dst"], set()).add(l["src"])
-    index = {}
+    sess_index = {}
     for i, s in enumerate(sessions):
-        index.setdefault(s, []).append(i)
+        sess_index.setdefault(s, []).append(i)
+    fork_edges: list[tuple[int, int]] = []
+    fork_set: set[tuple[int, int]] = set()
     for s, others in related.items():
         for o in others:
-            for i in index.get(s, []):
-                for j in index.get(o, []):
-                    dist[i, j] = max(0.0, dist[i, j] - FORK_BONUS)
-    labels = AgglomerativeClustering(n_clusters=None, metric="precomputed", linkage="average",
-                                     distance_threshold=DISTANCE).fit_predict(dist)
+            for i in sess_index.get(s, []):
+                for j in sess_index.get(o, []):
+                    if i < j and (i, j) not in fork_set:
+                        fork_set.add((i, j))
+                        fork_edges.append((i, j))
+
+    # Exact component decomposition keeps memory tiny even for 10k+ threads.
+    comps = _connected_components(mat, fork_edges, DISTANCE + FORK_BONUS)
+    valid_labels = [0] * len(valid_idx)
+    next_cid = 0
+    for comp in comps:
+        if len(comp) == 1:
+            valid_labels[comp[0]] = next_cid
+            next_cid += 1
+            continue
+        sub = mat[comp]
+        dist = np.clip(1.0 - sub @ sub.T, 0.0, 2.0)
+        if fork_set:
+            pos = {g: li for li, g in enumerate(comp)}
+            for g1 in comp:
+                for g2 in comp:
+                    if g1 < g2 and (g1, g2) in fork_set:
+                        l1, l2 = pos[g1], pos[g2]
+                        dval = max(0.0, float(dist[l1, l2]) - FORK_BONUS)
+                        dist[l1, l2] = dist[l2, l1] = dval
+        sub_labels = _upgma_cluster(dist, DISTANCE)
+        for li, lab in enumerate(sub_labels):
+            valid_labels[comp[li]] = next_cid + lab
+        next_cid += (max(sub_labels) + 1)
+
+    labels = [0] * len(rows)
+    valid_map = {orig_i: lab for orig_i, lab in zip(valid_idx, valid_labels)}
+    for i in range(len(rows)):
+        if i in valid_map:
+            labels[i] = valid_map[i]
+        else:
+            labels[i] = next_cid
+            next_cid += 1
     labels, forced = apply_corrections(con, rows, labels)
     return {r["id"]: lab for r, lab in zip(rows, labels)}, forced
 
@@ -145,8 +308,19 @@ def score_line(status, kinds, n_loose, n_sessions, last_ts, now_ts, tools=("clau
                  * (0.5 + quiet) * (0.7 if status == "parked" else 1.0), 2)
 
 
-def group_key(thread_ids):
-    """Threads are re-inserted with new ids whenever their session is analyzed again, so ids identify content."""
+def group_key(members):
+    """Content-based cache key for a cluster of threads (stable across rowid changes)."""
+    if members and not isinstance(members[0], int):
+        sig = sorted(
+            f"{thread_key(t)}|{t['status']}|{hashlib.sha1(((t['summary'] or '') + (t['loose_ends'] or '')).encode()).hexdigest()[:8]}"
+            for t in members
+        )
+    else:
+        sig = sorted(members)
+    return hashlib.sha1(json.dumps([sig, config.get().language]).encode()).hexdigest()[:16]
+
+
+def _legacy_group_key(thread_ids):
     return hashlib.sha1(json.dumps([sorted(thread_ids), config.get().language]).encode()).hexdigest()[:16]
 
 
@@ -186,39 +360,42 @@ def pending_consolidations(con, limit=20):
         groups.setdefault(lab, []).append(threads[tid])
     old = {r["input_hash"]: r for r in con.execute("SELECT * FROM lines WHERE input_hash IS NOT NULL")}
     pending = []
+    total_pending = 0
     for label, members in groups.items():
-        if len(members) < 2 and len({t["session_id"] for t in members}) < 2:
+        if len(members) < 2:
             continue
         members.sort(key=lambda t: t["first_ts"])
-        h = group_key([t["id"] for t in members])
-        if (h in old and old[h]["title"]) or (h + ":split" in old and label not in forced):
+        h = group_key(members)
+        legacy_h = _legacy_group_key([t["id"] for t in members])
+        if ((h in old and old[h]["title"]) or (legacy_h in old and old[legacy_h]["title"])
+                or ((h + ":split" in old or legacy_h + ":split" in old) and label not in forced)):
             continue
-        pending.append({
-            "input_hash": h,
-            "forced": label in forced,
-            "thread_ids": [t["id"] for t in members],
-            "members": [
-                {
-                    "id": t["id"],
-                    "session_id": t["session_id"],
-                    "project": t["project"],
-                    "tool": t["tool"] or "claude",
-                    "first_ts": t["first_ts"],
-                    "last_ts": t["last_ts"],
-                    "title": t["title"],
-                    "kind": t["kind"],
-                    "status": t["status"],
-                    "summary": t["summary"],
-                    "quote": t["quote"],
-                    "loose_ends": json.loads(t["loose_ends"] or "[]"),
-                    "next_step": t["next_step"],
-                }
-                for t in members
-            ],
-        })
-        if len(pending) >= limit:
-            break
-    return {"total_pending": len(pending), "clusters": pending, "schema": LINE_SCHEMA}
+        total_pending += 1
+        if len(pending) < limit:
+            pending.append({
+                "input_hash": h,
+                "forced": label in forced,
+                "thread_ids": [t["id"] for t in members],
+                "members": [
+                    {
+                        "id": t["id"],
+                        "session_id": t["session_id"],
+                        "project": t["project"],
+                        "tool": t["tool"] or "claude",
+                        "first_ts": t["first_ts"],
+                        "last_ts": t["last_ts"],
+                        "title": t["title"],
+                        "kind": t["kind"],
+                        "status": t["status"],
+                        "summary": t["summary"],
+                        "quote": t["quote"],
+                        "loose_ends": json.loads(t["loose_ends"] or "[]"),
+                        "next_step": t["next_step"],
+                    }
+                    for t in members
+                ],
+            })
+    return {"total_pending": total_pending, "clusters": pending, "schema": LINE_SCHEMA}
 
 
 def build_lines(con, backend=None, workers=None, log=print, overrides=None):
@@ -250,20 +427,23 @@ def build_lines(con, backend=None, workers=None, log=print, overrides=None):
             row.update(title=latest["title"], summary=latest["summary"], status=latest["status"],
                        loose_ends=json.loads(latest["loose_ends"] or "[]"), next_step=latest["next_step"], verdict="")
         else:
-            h = group_key([t["id"] for t in members])
+            h = group_key(members)
+            legacy_h = _legacy_group_key([t["id"] for t in members])
             row["input_hash"] = h
-            if h in overrides:
-                out = overrides[h]
+            hit_override = overrides.get(h) if h in overrides else overrides.get(legacy_h)
+            hit_old = old.get(h) if (h in old and old[h]["title"]) else (old.get(legacy_h) if (legacy_h in old and old[legacy_h]["title"]) else None)
+            if hit_override is not None:
+                out = hit_override
                 if not out.get("same_idea", True) and not row["forced"]:
                     row["split"] = True
                 else:
                     row.update(title=out["title"], summary=out["summary"], status=out["status"],
                                loose_ends=out["loose_ends"], next_step=out["next_step"], verdict=out["verdict"])
-            elif h in old and old[h]["title"]:
-                o = old[h]
+            elif hit_old is not None:
+                o = hit_old
                 row.update(title=o["title"], summary=o["summary"], status=o["status"],
                            loose_ends=json.loads(o["loose_ends"] or "[]"), next_step=o["next_step"], verdict=o["verdict"])
-            elif h + ":split" in old and not row["forced"]:
+            elif (h + ":split" in old or legacy_h + ":split" in old) and not row["forced"]:
                 row["split"] = True
             elif not no_llm:
                 jobs.append((row, members))
@@ -298,16 +478,20 @@ def build_lines(con, backend=None, workers=None, log=print, overrides=None):
                 if n % 10 == 0 or n == len(jobs):
                     log(f"  {n}/{len(jobs)}")
 
-    for row in [r for r in rows if r.pop("split", False)]:
-        rows.remove(row)
+    expanded_rows = []
+    for row in rows:
+        if not row.pop("split", False):
+            expanded_rows.append(row)
+            continue
         for tid in row["thread_ids"]:
             t = threads[tid]
-            rows.append({"thread_ids": [tid], "areas": [area_of(t["project"])], "project": t["project"],
-                         "first_ts": t["first_ts"], "last_ts": t["last_ts"], "n_sessions": 1, "kinds": [t["kind"]],
-                         "tools": [t["tool"] or "claude"],
-                         "title": t["title"], "summary": t["summary"], "status": t["status"],
-                         "loose_ends": json.loads(t["loose_ends"] or "[]"), "next_step": t["next_step"], "verdict": "",
-                         "input_hash": row.get("input_hash") + ":split" if row.get("input_hash") else None})
+            expanded_rows.append({"thread_ids": [tid], "areas": [area_of(t["project"])], "project": t["project"],
+                                  "first_ts": t["first_ts"], "last_ts": t["last_ts"], "n_sessions": 1, "kinds": [t["kind"]],
+                                  "tools": [t["tool"] or "claude"],
+                                  "title": t["title"], "summary": t["summary"], "status": t["status"],
+                                  "loose_ends": json.loads(t["loose_ends"] or "[]"), "next_step": t["next_step"], "verdict": "",
+                                  "input_hash": row.get("input_hash") + ":split" if row.get("input_hash") else None})
+    rows = expanded_rows
 
     con.execute("DELETE FROM lines")
     con.execute("UPDATE threads SET line_id=NULL")
@@ -327,5 +511,7 @@ def build_lines(con, backend=None, workers=None, log=print, overrides=None):
                            row["n_sessions"], score, row["verdict"], json.dumps(row["loose_ends"]), row["next_step"],
                            json.dumps(row["areas"]), row.get("input_hash"), json.dumps(row["thread_ids"]), anchor))
         con.executemany("UPDATE threads SET line_id=? WHERE id=?", [(cur.lastrowid, tid) for tid in row["thread_ids"]])
+    from . import db as _db
+    _db.sync_ideas_fts(con)
     con.commit()
     marks.reattach(con, log=log)

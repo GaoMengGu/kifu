@@ -50,8 +50,16 @@ def index(con):
                LEFT JOIN projects p ON p.name=COALESCE(m.project, l.project)
                WHERE t.embedding IS NOT NULL AND COALESCE(t.kind, '') != 'personal' AND COALESCE(p.archived, 0) = 0""")]
         if rows:
-            mat = np.vstack([np.frombuffer(r.pop("embedding"), dtype=np.float32) for r in rows])
-            mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
+            raw_vecs = [np.frombuffer(r.pop("embedding"), dtype=np.float32) for r in rows]
+            dim = embed.dominant_dim(con, raw_vecs)
+            keep = [(r, v) for r, v in zip(rows, raw_vecs) if v.shape[0] == dim]
+            if keep:
+                rows = [r for r, _ in keep]
+                mat = np.vstack([v for _, v in keep])
+                mat /= np.linalg.norm(mat, axis=1, keepdims=True) + 1e-9
+            else:
+                rows = []
+                mat = np.zeros((0, 1), dtype=np.float32)
         else:
             mat = np.zeros((0, 1), dtype=np.float32)
         _index.update(key=key, mat=mat, rows=rows)

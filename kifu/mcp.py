@@ -73,6 +73,7 @@ def call(name, args):
         data = report.collect(con, habits_data={})
         if name == "kifu_ideas":
             limit = max(1, min(int(args.get("limit") or 8), 20))
+            sessions_by_id = {s["id"]: s for s in data["sessions"]}
             items = [
                 l for l in data["lines"]
                 if l["score"] > 0 and not l["mark"] and not l.get("archived") and set(l.get("kinds") or ()) != {"personal"}
@@ -83,9 +84,9 @@ def call(name, args):
                 items = [l for l in items if area_of(project) in l["areas"]]
             if args.get("query"):
                 words = args["query"].lower().split()
-                items = [l for l in items if all(w in json.dumps(report.compact(l, data)).lower() for w in words)]
+                items = [l for l in items if all(w in json.dumps(report.compact(l, data, sessions_by_id=sessions_by_id)).lower() for w in words)]
             out = {"project": area_of(project), "scope": scope, "total_open": len(items),
-                   "ideas": [report.compact(l, data) for l in items[:limit]]}
+                   "ideas": [report.compact(l, data, sessions_by_id=sessions_by_id) for l in items[:limit]]}
             if not items and scope == "project":
                 out["note"] = "No open ideas for this project; call again with scope=all."
             return out

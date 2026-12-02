@@ -7,6 +7,7 @@ Run: kifu serve   (or: uvicorn kifu.api:app --host 127.0.0.1 --port 8765)
 import collections
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import __version__, auth, config, db, embed, habits, ingest, link, marks, report
@@ -60,7 +62,8 @@ async def _lifespan(_app):
 
 
 app = FastAPI(title="kifu", version=__version__, lifespan=_lifespan,
-              description="Ideas, loose ends and work habits recovered from Claude Code sessions.")
+              description="Ideas, loose ends and work habits recovered from coding-agent sessions.")
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
@@ -161,8 +164,12 @@ def _ensure_payload_locked():
             _cache["habits_key"] = hkey
         key = _fingerprint(c, with_marks=True)
         if _cache.get("key") != key or "data" not in _cache or "json" not in _cache:
-            _cache["data"] = report.collect(c, habits_data=_cache["habits"])
-            _cache["json"] = json.dumps(_cache["data"], ensure_ascii=False).encode()
+            data = report.collect(c, habits_data=_cache["habits"])
+            raw = json.dumps(data, ensure_ascii=False).encode()
+            _cache["data"] = data
+            _cache["sessions_by_id"] = {s["id"]: s for s in data["sessions"]}
+            _cache["json"] = raw
+            _cache["etag"] = f'"{hashlib.sha256(key.encode()).hexdigest()[:16]}"'
             _cache["key"] = key
 
 
@@ -172,10 +179,22 @@ def payload():
         return _cache["data"]
 
 
+def _payload_with_meta():
+    with _cache_lock:
+        _ensure_payload_locked()
+        return _cache["data"], _cache["sessions_by_id"], _cache["etag"]
+
+
 def payload_json():
     with _cache_lock:
         _ensure_payload_locked()
         return _cache["json"]
+
+
+def _payload_json_and_etag():
+    with _cache_lock:
+        _ensure_payload_locked()
+        return _cache["json"], _cache["etag"]
 
 
 def _invalidate():
@@ -183,14 +202,42 @@ def _invalidate():
     with _cache_lock:
         _cache.pop("key", None)
         _cache.pop("data", None)
+        _cache.pop("sessions_by_id", None)
         _cache.pop("json", None)
+        _cache.pop("etag", None)
+
+
+_html_cache: dict = {}
+_html_lock = threading.Lock()
+
+
+def _cached_index_html() -> tuple[str, str]:
+    paths = [os.path.join(report.WEB_DIR, f) for f in ("index.html", "styles.css", "app.js")]
+    sig = tuple((p, os.path.getmtime(p)) for p in paths if os.path.exists(p))
+    with _html_lock:
+        if _html_cache.get("sig") != sig:
+            html = report.render_html()
+            etag = f'"{hashlib.sha256(html.encode()).hexdigest()[:16]}"'
+            _html_cache.update(sig=sig, html=html, etag=etag)
+        return _html_cache["html"], _html_cache["etag"]
+
+
+def _etag_matches(request: Request, etag: str) -> bool:
+    inm = request.headers.get("if-none-match")
+    if not inm:
+        return False
+    return any(tok.strip().removeprefix("W/") == etag for tok in inm.split(","))
 
 
 # ---- web app & auth ----------------------------------------------------------------------------------------
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
-def index():
-    return report.render_html()
+def index(request: Request):
+    html, etag = _cached_index_html()
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return HTMLResponse(content=html, headers=headers)
 
 
 @app.get("/api/auth/status", summary="Check whether access-key authentication is enabled and active")
@@ -274,8 +321,12 @@ def test_embeddings():
 
 
 @app.get("/api/report", summary="Everything the web app shows, in one payload")
-def get_report():
-    return Response(content=payload_json(), media_type="application/json")
+def get_report(request: Request):
+    raw, etag = _payload_json_and_etag()
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=raw, media_type="application/json", headers=headers)
 
 
 @app.get("/api/stats")
@@ -284,22 +335,28 @@ def stats():
 
 
 @app.get("/api/overview", summary="Header numbers, habit summary, top open ideas, questions left behind")
-def overview(top: int = Query(5, ge=0, le=50)):
-    data = payload()
+def overview(request: Request, response: Response, top: int = Query(5, ge=0, le=50)):
+    data, sessions_by_id, base_etag = _payload_with_meta()
+    job_sum = _current_job_summary()
+    etag = f'"{hashlib.sha256(f"{base_etag}:{top}:{job_sum}".encode()).hexdigest()[:16]}"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    response.headers.update(headers)
     open_lines = [l for l in data["lines"] if _open(l)]
     cfg = config.get()
     return {"stats": data["stats"], "summary": data["habits"].get("summary", {}),
-            "top": [report.compact(l, data) for l in open_lines[:top]],
+            "top": [report.compact(l, data, sessions_by_id=sessions_by_id) for l in open_lines[:top]],
             "left_behind": data["habits"].get("questions", {}).get("left_behind", [])[:10],
-            "job": _current_job_summary(),
+            "job": job_sum,
             "config": {"user": cfg.user, "timezone": data["habits"].get("timezone"),
                        "hosts": [s.host for s in cfg.source_list()], "backend": cfg.backend, "demo": cfg.demo}}
 
 
 @app.get("/api/digest", summary="Open ideas that went quiet, as structured items and as a ready message")
 def digest(quiet_days: int = Query(21, ge=0), limit: int = Query(5, ge=1, le=50)):
-    data = payload()
-    items = [report.compact(l, data) for l in data["lines"] if _open(l)]
+    data, sessions_by_id, _ = _payload_with_meta()
+    items = [report.compact(l, data, sessions_by_id=sessions_by_id) for l in data["lines"] if _open(l)]
     items = [i for i in items if i["quiet_days"] >= quiet_days
              and not (i["activity"] and i["activity"]["likely_done"])][:limit]
     language = config.get().language.lower()
@@ -332,7 +389,8 @@ def lines(status: str | None = Query(None, description="comma separated: shipped
           personal: bool = Query(False, description="include ideas that are only private conversation"),
           compact: bool = Query(False, description="short items for agents and notifications"),
           limit: int = Query(50, ge=1, le=1000), offset: int = Query(0, ge=0)):
-    items = payload()["lines"]
+    data, sessions_by_id, _ = _payload_with_meta()
+    items = data["lines"]
     if status:
         wanted = set(status.split(","))
         items = [l for l in items if l["status"] in wanted]
@@ -347,15 +405,18 @@ def lines(status: str | None = Query(None, description="comma separated: shipped
     if tool:
         items = [l for l in items if tool in l["tools"]]
     if q:
+        with _managed_con() as c:
+            fts_anchors = db.search_ideas_fts(c, q)
+        if fts_anchors is not None:
+            items = [l for l in items if l["anchor"] in fts_anchors]
         words = q.lower().split()
         def hay(l):
-            return " ".join([l["title"], l["summary"], l["verdict"], l["next"], *l["loose"],
+            return " ".join([l["title"], l["summary"], l["verdict"], l["next"], l["project"], *l["loose"],
                              *[t["quote"] or "" for t in l["threads"]]]).lower()
         items = [l for l in items if all(w in hay(l) for w in words)]
     page = items[offset:offset + limit]
     if compact:
-        data = payload()
-        page = [report.compact(l, data) for l in page]
+        page = [report.compact(l, data, sessions_by_id=sessions_by_id) for l in page]
     return {"total": len(items), "items": page}
 
 

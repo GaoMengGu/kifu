@@ -13,17 +13,36 @@ import numpy as np
 REATTACH_SIMILARITY = 0.80
 
 
-def _line_fingerprint(con, anchor):
+def _line_fingerprint(con, anchor, cache=None):
+    if cache is not None and anchor in cache:
+        return cache[anchor]
     line = con.execute("SELECT id FROM lines WHERE anchor=?", (anchor,)).fetchone()
     if not line:
-        return None, None
-    rows = con.execute("SELECT session_id, embedding FROM threads WHERE line_id=?", (line["id"],)).fetchall()
-    sessions = sorted({r["session_id"] for r in rows})
-    vecs = [np.frombuffer(r["embedding"], dtype=np.float32) for r in rows if r["embedding"]]
-    if not vecs:
-        return sessions, None
-    mean = np.mean([v / np.linalg.norm(v) for v in vecs], axis=0)
-    return sessions, (mean / np.linalg.norm(mean)).astype(np.float32)
+        res = (None, None)
+    else:
+        rows = con.execute("SELECT session_id, embedding FROM threads WHERE line_id=?", (line["id"],)).fetchall()
+        sessions = sorted({r["session_id"] for r in rows})
+        raw = [np.frombuffer(r["embedding"], dtype=np.float32) for r in rows if r["embedding"]]
+        if not raw:
+            res = (sessions, None)
+        else:
+            dim = max({v.shape[0] for v in raw}, key=lambda d: sum(1 for v in raw if v.shape[0] == d))
+            normed = []
+            for v in raw:
+                if v.shape[0] != dim:
+                    continue
+                n = float(np.linalg.norm(v))
+                if n > 0:
+                    normed.append(v / n)
+            if not normed:
+                res = (sessions, None)
+            else:
+                mean = np.mean(normed, axis=0)
+                mnorm = float(np.linalg.norm(mean))
+                res = (sessions, (mean / mnorm).astype(np.float32) if mnorm > 0 else None)
+    if cache is not None:
+        cache[anchor] = res
+    return res
 
 
 def _upsert(con, anchor, **fields):
@@ -40,6 +59,9 @@ def _upsert(con, anchor, **fields):
                     (anchor, merged["state"], merged["note"] or "", dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
                      json.dumps(sessions or []), vec.tobytes() if vec is not None else None,
                      merged["title"], merged["project"]))
+    if "title" in fields or "project" in fields:
+        from . import db as _db
+        _db.sync_ideas_fts(con)
     con.commit()
 
 
@@ -67,10 +89,11 @@ def reattach(con, log=print):
     """Move marks whose anchor disappeared in a rebuild; refresh the fingerprint of those still attached."""
     anchors = {r["anchor"] for r in con.execute("SELECT anchor FROM lines")}
     marked = {r["anchor"] for r in con.execute("SELECT anchor FROM marks")}      # any row, renames included
+    fp_cache = {}
     moved = orphaned = 0
     for m in con.execute("SELECT * FROM marks").fetchall():
         if m["anchor"] in anchors:
-            sessions, vec = _line_fingerprint(con, m["anchor"])
+            sessions, vec = _line_fingerprint(con, m["anchor"], cache=fp_cache)
             con.execute("UPDATE marks SET sessions=?, vec=? WHERE anchor=?",
                         (json.dumps(sessions), vec.tobytes() if vec is not None else m["vec"], m["anchor"]))
             continue
@@ -78,15 +101,22 @@ def reattach(con, log=print):
             orphaned += 1
             continue
         mark_vec = np.frombuffer(m["vec"], dtype=np.float32)
+        mnorm = float(np.linalg.norm(mark_vec))
+        if mnorm <= 0:
+            orphaned += 1
+            continue
+        mark_vec = mark_vec / mnorm
         best, best_sim = None, REATTACH_SIMILARITY
         for sid in json.loads(m["sessions"] or "[]"):
             for line in con.execute("SELECT DISTINCT l.anchor FROM lines l JOIN threads t ON t.line_id=l.id "
                                     "WHERE t.session_id=?", (sid,)):
                 if line["anchor"] in marked:
                     continue
-                _, vec = _line_fingerprint(con, line["anchor"])
-                if vec is not None and float(vec @ mark_vec) >= best_sim:
-                    best, best_sim = line["anchor"], float(vec @ mark_vec)
+                _, vec = _line_fingerprint(con, line["anchor"], cache=fp_cache)
+                if vec is not None and vec.shape == mark_vec.shape:
+                    sim = float(vec @ mark_vec)
+                    if sim >= best_sim:
+                        best, best_sim = line["anchor"], sim
         if best:
             con.execute("UPDATE marks SET anchor=? WHERE anchor=?", (best, m["anchor"]))
             marked.add(best)

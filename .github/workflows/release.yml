@@ -1,0 +1,122 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "指定发布版本号（例如 0.0.1；留空则按 bump 规则自动计算）"
+        required: false
+        type: string
+        default: ""
+      bump:
+        description: "版本号递增方式（首次发布选 current 使用 pyproject.toml 中的 0.0.1）"
+        required: false
+        type: choice
+        default: "current"
+        options:
+          - current
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Run test suite before tagging
+        run: |
+          pip install -e ".[dev]"
+          ruff check kifu tests hermes-plugin skills/kifu-sync/scripts/kifu_push.py
+          python -m pytest -q tests/
+
+      - name: Resolve version and sync metadata
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, tomllib
+
+          pp = pathlib.Path("pyproject.toml")
+          pj = pathlib.Path("claude-code-plugin/.claude-plugin/plugin.json")
+          cur = tomllib.loads(pp.read_text(encoding="utf-8"))["project"]["version"]
+          explicit = (os.environ.get("INPUT_VERSION") or "").strip().lstrip("v")
+          bump = (os.environ.get("INPUT_BUMP") or "current").strip()
+
+          if explicit:
+              if not re.fullmatch(r"\d+\.\d+\.\d+", explicit):
+                  raise SystemExit(f"Invalid semver version: {explicit!r}")
+              target = explicit
+          elif bump == "current":
+              target = cur
+          else:
+              maj, min_, pat = (int(x) for x in cur.split("."))
+              if bump == "major":
+                  target = f"{maj + 1}.0.0"
+              elif bump == "minor":
+                  target = f"{maj}.{min_ + 1}.0"
+              else:
+                  target = f"{maj}.{min_}.{pat + 1}"
+
+          if target != cur:
+              txt = re.sub(r'(?m)^version = "[^"]+"$', f'version = "{target}"', pp.read_text(encoding="utf-8"), count=1)
+              pp.write_text(txt, encoding="utf-8")
+              if pj.exists():
+                  data = json.loads(pj.read_text(encoding="utf-8"))
+                  data["version"] = target
+                  pj.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+          tag = f"v{target}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={target}\n")
+              out.write(f"tag={tag}\n")
+          print(f"Release version: {target} (tag: {tag})")
+          PY
+
+      - name: Commit version bump, create tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists; aborting." >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet; then
+            git add pyproject.toml claude-code-plugin/.claude-plugin/plugin.json
+            git commit -m "chore(release): bump version to ${VERSION}"
+            git push origin HEAD:main
+          fi
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
+          gh release create "$TAG" --title "Kifu $TAG" --generate-notes
+
+  docker:
+    needs: [release]
+    uses: ./.github/workflows/docker.yml
+    with:
+      ref_tag: ${{ needs.release.outputs.tag }}
+    permissions:
+      contents: read
+      packages: write
