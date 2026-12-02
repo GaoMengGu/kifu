@@ -148,7 +148,7 @@ def unquote(val):
                 if isinstance(parsed, str):
                     return parsed
             except ValueError:
-                pass
+                return s[1:-1]
         return s
     return val
 
@@ -976,6 +976,9 @@ def agy_project_dir(file_path: str, known_cwds=()) -> str | None:
     m = re.match(r"^((?:/(?:home|Users)|[A-Za-z]:/Users)/[^/]+/[^/]+/[^/]+)(?:/|$)", norm)
     if m:
         return m.group(1)
+    m_drive = re.match(r"^([A-Za-z]:/[^/]+/[^/]+)(?:/|$)", norm)
+    if m_drive:
+        return m_drive.group(1)
     return os.path.dirname(norm) or None
 
 

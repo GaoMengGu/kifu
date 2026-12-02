@@ -109,9 +109,13 @@ def _is_analyzed(row) -> bool:
 def pending_sessions(con, *, limit: int = 10, tool: str | None = None, session_id: str | None = None) -> dict:
     """Return unanalyzed (or changed) sessions with move digests ready for an external Agent to distill."""
     q = """SELECT s.*, a.digest_hash AS analyzed_hash, a.backend AS analyzed_backend
-           FROM sessions s LEFT JOIN analyzed a ON a.session_id=s.id
+           FROM sessions s
+           LEFT JOIN analyzed a ON a.session_id=s.id
+           LEFT JOIN session_marks sm ON sm.session_id=s.id
            WHERE s.automated=0"""
     params: list = []
+    if not session_id:
+        q += " AND COALESCE(sm.state, '') != 'archived'"
     if tool:
         q += " AND COALESCE(s.tool, 'claude') = ?"
         params.append(tool)

@@ -119,7 +119,7 @@ def unquote(val):
                 if isinstance(parsed, str):
                     return parsed
             except ValueError:
-                pass
+                return s[1:-1]
         return s
     return val
 
