@@ -5,7 +5,9 @@ services:
     build: .
     image: ${KIFU_IMAGE:-ghcr.io/gaomenggu/kifu:latest}
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     ports:
       - "127.0.0.1:${KIFU_PORT:-18765}:8765"
     volumes:
@@ -17,6 +19,12 @@ services:
       # - ${HOME}/.gemini/tmp:/sources/gemini:ro
       # - ${HOME}/.gemini/antigravity-cli/brain:/sources/antigravity:ro
       # - ${HOME}/.dsh/sessions:/sources/dsh:ro
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     mem_limit: 1536m
     healthcheck:
       test:

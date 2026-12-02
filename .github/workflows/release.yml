@@ -43,7 +43,8 @@ jobs:
       - name: Run test suite before tagging
         run: |
           pip install -e ".[dev]"
-          ruff check kifu tests hermes-plugin skills/kifu-sync/scripts/kifu_push.py
+          ruff check kifu tests hermes-plugin scripts skills/kifu-sync/scripts/kifu_push.py
+          python scripts/build_skill_push.py --check
           python -m pytest -q tests/
 
       - name: Resolve version and sync metadata
