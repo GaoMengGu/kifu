@@ -50,12 +50,20 @@ def _now_iso() -> str:
 
 
 def public_origin(request) -> str:
-    """Resolve the external origin (scheme + host[:port]) for OAuth metadata & resource URIs."""
-    override = (os.environ.get("KIFU_PUBLIC_URL") or "").strip().rstrip("/")
-    if override:
-        return override
+    """Resolve the external origin (scheme + host[:port]) for OAuth metadata & resource URIs.
+
+    If `KIFU_PUBLIC_URL` is configured, apply it when its hostname matches the incoming Host header
+    (e.g. a reverse proxy that drops a non-standard port) or on loopback requests; otherwise honor
+    the incoming Host + X-Forwarded-Proto so multiple public domains work simultaneously.
+    """
     scheme = "https" if auth.is_https(request) else (getattr(getattr(request, "url", None), "scheme", "") or "http")
     host = (request.headers.get("host") or getattr(getattr(request, "url", None), "netloc", "") or "127.0.0.1").strip()
+    override = (os.environ.get("KIFU_PUBLIC_URL") or "").strip().rstrip("/")
+    if override:
+        req_hn = (urllib.parse.urlsplit(f"//{host}").hostname or "").lower()
+        ov_hn = (urllib.parse.urlsplit(override).hostname or "").lower()
+        if not req_hn or req_hn in ("127.0.0.1", "localhost", "::1") or req_hn == ov_hn:
+            return override
     return f"{scheme}://{host}".rstrip("/")
 
 

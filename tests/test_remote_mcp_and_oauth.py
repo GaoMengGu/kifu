@@ -214,11 +214,19 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
     cookie_only = _rpc(client, "ping")
     assert cookie_only.status_code == 401
 
-    # 2. Metadata discovery (RFC 9728 + RFC 8414)
+    # 2. Metadata discovery (RFC 9728 + RFC 8414) — including multi-domain coexistence with KIFU_PUBLIC_URL
+    monkeypatch.setenv("KIFU_PUBLIC_URL", "https://kifu.example.com:9390")
     pr = client.get("/.well-known/oauth-protected-resource", headers={"Host": "kifu.example.com", "X-Forwarded-Proto": "https"})
     assert pr.status_code == 200
-    assert pr.json()["resource"] == "https://kifu.example.com/mcp"
-    assert pr.json()["authorization_servers"] == ["https://kifu.example.com"]
+    assert pr.json()["resource"] == "https://kifu.example.com:9390/mcp"
+    assert pr.json()["authorization_servers"] == ["https://kifu.example.com:9390"]
+
+    # Another allowed host (e.g. Tailscale Funnel *.ts.net) keeps its own origin instead of being overridden
+    monkeypatch.setattr(config.get(), "allowed_hosts", ["kifu.example.com", "node.tail.ts.net"])
+    pr_ts = client.get("/.well-known/oauth-protected-resource", headers={"Host": "node.tail.ts.net", "X-Forwarded-Proto": "https"})
+    assert pr_ts.status_code == 200
+    assert pr_ts.json()["resource"] == "https://node.tail.ts.net/mcp"
+    monkeypatch.delenv("KIFU_PUBLIC_URL", raising=False)
 
     as_meta = client.get("/.well-known/oauth-authorization-server", headers={"Host": "kifu.example.com", "X-Forwarded-Proto": "https"})
     assert as_meta.status_code == 200
