@@ -11,6 +11,7 @@ import collections
 import datetime as dt
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -49,20 +50,32 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _is_internal_host(hostname: str) -> bool:
+    if not hostname or hostname in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(hostname)
+        return addr.is_loopback or addr.is_private or addr.is_link_local or addr in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
+
+
 def public_origin(request) -> str:
     """Resolve the external origin (scheme + host[:port]) for OAuth metadata & resource URIs.
 
-    If `KIFU_PUBLIC_URL` is configured, apply it when its hostname matches the incoming Host header
-    (e.g. a reverse proxy that drops a non-standard port) or on loopback requests; otherwise honor
-    the incoming Host + X-Forwarded-Proto so multiple public domains work simultaneously.
+    Prefers `X-Forwarded-Host` over `Host`. If `KIFU_PUBLIC_URL` is configured, apply it when its
+    hostname matches the incoming host (e.g. a reverse proxy that drops a non-standard port) or when
+    the request arrived with an internal/private Host (e.g. a proxy that rewrites Host to backend IP);
+    otherwise honor the incoming host + X-Forwarded-Proto so multiple public domains work simultaneously.
     """
     scheme = "https" if auth.is_https(request) else (getattr(getattr(request, "url", None), "scheme", "") or "http")
-    host = (request.headers.get("host") or getattr(getattr(request, "url", None), "netloc", "") or "127.0.0.1").strip()
+    xf_host = (request.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip()
+    host = (xf_host or request.headers.get("host") or getattr(getattr(request, "url", None), "netloc", "") or "127.0.0.1").strip()
     override = (os.environ.get("KIFU_PUBLIC_URL") or "").strip().rstrip("/")
     if override:
         req_hn = (urllib.parse.urlsplit(f"//{host}").hostname or "").lower()
         ov_hn = (urllib.parse.urlsplit(override).hostname or "").lower()
-        if not req_hn or req_hn in ("127.0.0.1", "localhost", "::1") or req_hn == ov_hn:
+        if _is_internal_host(req_hn) or req_hn == ov_hn:
             return override
     return f"{scheme}://{host}".rstrip("/")
 

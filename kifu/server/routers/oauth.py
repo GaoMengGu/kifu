@@ -114,7 +114,9 @@ def oauth_protected_resource(request: Request):
 
 
 @router.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+@router.get("/.well-known/oauth-authorization-server/mcp", include_in_schema=False)
 @router.get("/.well-known/openid-configuration", include_in_schema=False)
+@router.get("/.well-known/openid-configuration/mcp", include_in_schema=False)
 def oauth_authorization_server(request: Request):
     origin = oauth.public_origin(request)
     return {
@@ -187,6 +189,7 @@ def oauth_authorize_get(request: Request):
     with managed_con() as con:
         client, err = _validate_authorize_params(con, params)
     if err or client is None:
+        logger.warning("oauth authorize_get rejected reason=%s", err)
         return _oauth_error("invalid_request", err or "invalid authorization request")
     if not auth.auth_required():
         return HTMLResponse(
@@ -214,6 +217,7 @@ async def oauth_authorize_post(request: Request):
     with managed_con() as con:
         client, err = _validate_authorize_params(con, params)
     if err or client is None:
+        logger.warning("oauth authorize_get rejected reason=%s", err)
         return _oauth_error("invalid_request", err or "invalid authorization request")
     if not auth.auth_required():
         return _oauth_error("server_error", "KIFU_AUTH_KEY is not configured", status_code=503)

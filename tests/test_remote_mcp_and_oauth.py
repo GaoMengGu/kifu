@@ -222,10 +222,21 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
     assert pr.json()["authorization_servers"] == ["https://kifu.example.com:9390"]
 
     # Another allowed host (e.g. Tailscale Funnel *.ts.net) keeps its own origin instead of being overridden
-    monkeypatch.setattr(config.get(), "allowed_hosts", ["kifu.example.com", "node.tail.ts.net"])
+    monkeypatch.setattr(config.get(), "allowed_hosts", ["kifu.example.com", "node.tail.ts.net", "100.64.1.2"])
     pr_ts = client.get("/.well-known/oauth-protected-resource", headers={"Host": "node.tail.ts.net", "X-Forwarded-Proto": "https"})
     assert pr_ts.status_code == 200
     assert pr_ts.json()["resource"] == "https://node.tail.ts.net/mcp"
+    # Reverse proxy rewriting Host to a private/CGNAT backend IP falls back to KIFU_PUBLIC_URL
+    pr_priv = client.get("/.well-known/oauth-protected-resource/mcp", headers={"Host": "100.64.1.2:18765", "X-Forwarded-Proto": "https"})
+    assert pr_priv.status_code == 200
+    assert pr_priv.json()["resource"] == "https://kifu.example.com:9390/mcp"
+    # X-Forwarded-Host overrides rewritten Host even for another public domain
+    pr_xfh = client.get(
+        "/.well-known/oauth-authorization-server/mcp",
+        headers={"Host": "100.64.1.2:18765", "X-Forwarded-Host": "node.tail.ts.net", "X-Forwarded-Proto": "https"},
+    )
+    assert pr_xfh.status_code == 200
+    assert pr_xfh.json()["issuer"] == "https://node.tail.ts.net"
     monkeypatch.delenv("KIFU_PUBLIC_URL", raising=False)
 
     as_meta = client.get("/.well-known/oauth-authorization-server", headers={"Host": "kifu.example.com", "X-Forwarded-Proto": "https"})

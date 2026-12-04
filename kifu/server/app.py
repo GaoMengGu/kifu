@@ -39,7 +39,7 @@ from .routers import (
 )
 from .scheduler import _queue_event, _schedule_event, queue_watcher, schedule_watcher
 
-APP_DESCRIPTION = "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。"
+APP_DESCRIPTION = "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在AI会话中遗落的想法、未完成事项、关键决策与工作习惯。"
 MAX_INGEST_BYTES = int(os.environ.get("KIFU_MAX_INGEST_BYTES") or 32 * 1024 * 1024)
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",

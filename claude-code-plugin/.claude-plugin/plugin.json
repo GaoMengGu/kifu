@@ -1,7 +1,7 @@
 {
   "name": "kifu",
   "version": "0.0.1",
-  "description": "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。",
+  "description": "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在AI会话中遗落的想法、未完成事项、关键决策与工作习惯。",
   "author": { "name": "Taro" },
   "homepage": "https://gaomenggu.github.io/kifu/",
   "repository": "https://github.com/GaoMengGu/kifu",

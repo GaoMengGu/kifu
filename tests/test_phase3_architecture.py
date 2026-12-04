@@ -30,10 +30,10 @@ def _load_module(name: str, path: Path):
 
 
 def test_unified_chinese_project_description_matches_readme():
-    expected = "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。"
+    expected = "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在AI会话中遗落的想法、未完成事项、关键决策与工作习惯。"
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     assert "Kifu（棋谱）· AI 会话归档与想法回顾" in readme
-    assert "找回你在 AI 编程助手会话中遗落的想法、未完成事项、关键决策与工作习惯。" in readme
+    assert "找回你在AI会话中遗落的想法、未完成事项、关键决策与工作习惯。" in readme
 
     pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["description"] == expected

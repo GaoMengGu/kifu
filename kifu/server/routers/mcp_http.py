@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 from fastapi import APIRouter, Request
@@ -10,6 +11,7 @@ from fastapi.responses import JSONResponse, Response
 from ... import auth, mcp, oauth
 
 router = APIRouter()
+logger = logging.getLogger("uvicorn.error")
 
 MAX_MCP_BYTES = int(os.environ.get("KIFU_MAX_MCP_BYTES") or 4 * 1024 * 1024)
 
@@ -76,6 +78,7 @@ async def mcp_post(request: Request):
         if not ok:
             if presented:
                 auth.record_failure(ip)
+                logger.warning("mcp auth failed origin=%s has_auth=%s", origin, bool(request.headers.get("authorization")))
             return _challenge_401(origin)
 
     cl = request.headers.get("content-length")
@@ -106,7 +109,17 @@ async def mcp_post(request: Request):
     if not isinstance(msg, dict):
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, status_code=400)
 
+    method = msg.get("method")
+    proto_hdr = request.headers.get("mcp-protocol-version") or ""
+    accept_hdr = request.headers.get("accept") or ""
     resp = mcp.handle(msg, remote=True)
     if resp is None:
+        logger.info("mcp rpc method=%s notif=true proto=%s accept=%s -> 202", method, proto_hdr, accept_hdr)
         return Response(status_code=202)
+    err = resp.get("error")
+    if err:
+        logger.warning("mcp rpc method=%s proto=%s error=%s", method, proto_hdr, err)
+    else:
+        res_keys = list((resp.get("result") or {}).keys()) if isinstance(resp.get("result"), dict) else []
+        logger.info("mcp rpc method=%s proto=%s accept=%s ok keys=%s", method, proto_hdr, accept_hdr, res_keys)
     return JSONResponse(resp, headers={"Cache-Control": "no-store"})
