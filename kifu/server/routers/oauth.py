@@ -126,6 +126,7 @@ def oauth_authorization_server(request: Request):
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+        "authorization_response_iss_parameter_supported": True,
         "scopes_supported": ["mcp"],
     }
 
@@ -152,6 +153,12 @@ async def oauth_register(request: Request):
     except ValueError as exc:
         return _oauth_error("invalid_redirect_uri", str(exc))
     oauth.record_dcr(ip)
+    logger.info(
+        "oauth register client=%s auth_method=%s uris=%d",
+        client["client_id"][:12],
+        client.get("token_endpoint_auth_method"),
+        len(client.get("redirect_uris") or []),
+    )
     return JSONResponse(client, status_code=201, headers={"Cache-Control": "no-store"})
 
 
@@ -216,10 +223,11 @@ async def oauth_authorize_post(request: Request):
     resource = params.get("resource") or ""
     scope = params.get("scope") or "mcp"
 
+    origin = oauth.public_origin(request)
     if params.get("action") == "deny":
         logger.info("oauth authorize denied by user client=%s", client["client_id"][:12])
         return RedirectResponse(
-            _append_query(redirect_uri, {"error": "access_denied", "state": state}),
+            _append_query(redirect_uri, {"error": "access_denied", "state": state, "iss": origin}),
             status_code=302,
         )
 
@@ -255,7 +263,6 @@ async def oauth_authorize_post(request: Request):
         )
 
     auth.clear_failures(ip)
-    origin = oauth.public_origin(request)
     code = oauth.issue_auth_code(
         client["client_id"],
         redirect_uri,
@@ -263,8 +270,8 @@ async def oauth_authorize_post(request: Request):
         resource=resource or f"{origin}/mcp",
         scope=scope,
     )
-    logger.info("oauth authorize approved client=%s resource=%s", client["client_id"][:12], resource or f"{origin}/mcp")
-    return RedirectResponse(_append_query(redirect_uri, {"code": code, "state": state}), status_code=302)
+    logger.info("oauth authorize approved client=%s iss=%s", client["client_id"][:12], origin)
+    return RedirectResponse(_append_query(redirect_uri, {"code": code, "state": state, "iss": origin}), status_code=302)
 
 
 def _extract_basic_client(request: Request) -> tuple[str | None, str | None]:

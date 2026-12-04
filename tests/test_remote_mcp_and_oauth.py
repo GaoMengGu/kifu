@@ -234,6 +234,7 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
     assert meta["authorization_endpoint"] == "https://kifu.example.com/oauth/authorize"
     assert meta["token_endpoint"] == "https://kifu.example.com/oauth/token"
     assert meta["registration_endpoint"] == "https://kifu.example.com/oauth/register"
+    assert meta["authorization_response_iss_parameter_supported"] is True
     assert "S256" in meta["code_challenge_methods_supported"]
 
     # 3. Dynamic Client Registration (RFC 7591)
@@ -299,6 +300,7 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
     loc = urllib.parse.urlsplit(ok_approve.headers["location"])
     loc_qs = urllib.parse.parse_qs(loc.query)
     assert loc_qs["state"] == ["st-123"]
+    assert loc_qs["iss"] == ["http://127.0.0.1"]
     code = loc_qs["code"][0]
 
     # Wrong PKCE verifier -> 400 invalid_grant (and code is single-use, now burned)
