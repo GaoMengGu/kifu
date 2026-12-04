@@ -1,33 +1,67 @@
-"""`kifu mcp`: an MCP server over stdio, so Claude Code can ask kifu about open ideas in the middle of a session.
+"""`kifu mcp`: an MCP server usable over both stdio (`kifu mcp`) and Streamable HTTP (`POST /mcp`).
 
-A tools-only server with no dependencies: newline-delimited JSON-RPC 2.0 on stdin/stdout, logs on stderr.
-Register it for all projects with `kifu install claude`, or: claude mcp add -s user kifu -- kifu mcp
+A tools-only server with no extra dependencies: JSON-RPC 2.0 over stdio or HTTP.
+Exposes both query/review tools (`kifu_ideas`, `kifu_brief`, `kifu_decisions`, `kifu_why`, `kifu_mark`)
+and AI distillation/consolidation tools (`kifu_ingest_status`, `kifu_pull_pending`, `kifu_push_analysis`,
+`kifu_pull_links`, `kifu_push_links`) so any MCP client (Gemini Web/Desktop, Claude, Cursor, Antigravity)
+can analyze and consolidate multi-device coding sessions without a paid server LLM API.
 """
 import json
 import os
 import sys
 
-from . import brief, db, marks, report
+from . import brief, config, db, ingest, link, marks, report
 from .extract import area_of, project_name
 
 SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
-INSTRUCTIONS = ("kifu knows the ideas left open in the user's earlier Claude Code sessions: loose ends, where each "
-                "idea started, what git shows happened since. Use kifu_ideas when the user asks what they left "
-                "unfinished or wanted to do here, kifu_brief to pick an idea up, kifu_mark only when they say an "
-                "idea is done or not worth it.")
+INSTRUCTIONS = (
+    "kifu archives the user's coding-agent sessions across devices/tools and distills open ideas, loose ends, "
+    "decisions, and promises.\n"
+    "- Query & review: use kifu_ideas to list open ideas (pass project or scope='all'), kifu_idea / kifu_brief "
+    "for full trail & resume context, kifu_decisions for past design decisions or unfulfilled promises, kifu_why "
+    "for code intent, and kifu_mark only when the user explicitly asks to mark an idea done/dismissed/open.\n"
+    "- Session distillation & cross-session consolidation (when the user asks to analyze/sync/organize sessions):\n"
+    "  1. Call kifu_ingest_status to see pending_sessions, pending_links, and the target language.\n"
+    "  2. Call kifu_pull_pending(limit=3..5) to fetch unanalyzed session digests.\n"
+    "  3. Distill each session into threads + decisions + promises following the target language and schema, "
+    "then submit via kifu_push_analysis (set analyzer to e.g. 'agent:gemini' or your client name).\n"
+    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links."
+)
 
 
 def _schema(props, required=()):
     return {"type": "object", "properties": props, "required": list(required)}
 
 
+_THREAD_SCHEMA = _schema({
+    "title": {"type": "string", "description": "Short descriptive title of the idea/thread"},
+    "kind": {"type": "string", "enum": ["idea", "bug", "task", "question", "research"]},
+    "summary": {"type": "string", "description": "1-3 sentence summary of what was discussed/done"},
+    "status": {"type": "string", "enum": ["proposed", "started", "partial", "parked", "shipped", "dropped", "answered"]},
+    "first_move": {"type": "integer", "description": "1-based move index where this thread started"},
+    "last_move": {"type": "integer", "description": "1-based move index where this thread ended"},
+    "quote": {"type": "string", "description": "Short verbatim quote from the user's prompt (<=240 chars)"},
+    "loose_ends": {"type": "array", "items": {"type": "string"}, "description": "Unfinished follow-up items"},
+    "next_step": {"type": "string", "description": "Concrete next action to pick this idea up"},
+    "keywords": {"type": "array", "items": {"type": "string"}},
+}, ["title", "summary", "status"])
+
+_NOTE_SCHEMA = _schema({
+    "text": {"type": "string", "description": "The decision made or promise given"},
+    "because": {"type": "string", "description": "Reason/rationale (mainly for decisions)"},
+    "quote": {"type": "string", "description": "Short supporting quote"},
+    "turn_idx": {"type": "integer", "description": "Optional turn index"},
+}, ["text"])
+
+
 TOOLS = [
     {"name": "kifu_ideas",
-     "description": "Open ideas from the user's earlier Claude Code sessions, most potential first, with loose ends "
-                    "and what git shows happened since. Defaults to the current project.",
+     "description": "Open ideas from the user's earlier coding sessions, most potential first, with loose ends "
+                    "and what git shows happened since. Use project='__unassigned__' for unclassified items.",
      "inputSchema": _schema({"query": {"type": "string", "description": "words that must all appear"},
-                             "scope": {"type": "string", "enum": ["project", "all"], "description": "default project"},
+                             "project": {"type": "string", "description": "optional project/area filter (or '__unassigned__')"},
+                             "scope": {"type": "string", "enum": ["project", "all"], "description": "default project (local) or all (remote)"},
                              "limit": {"type": "integer", "description": "1-20, default 8"}})},
     {"name": "kifu_idea",
      "description": "One idea's trail through sessions: quotes, all loose ends, git activity, resume commands.",
@@ -53,15 +87,137 @@ TOOLS = [
      "description": "Mark an idea done, dismissed, or open again. Only when the user says so.",
      "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
+    {"name": "kifu_ingest_status",
+     "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
+                    "multi-session consolidation clusters count, embedding status, and target output language.",
+     "inputSchema": _schema({})},
+    {"name": "kifu_pull_pending",
+     "description": "Fetch unanalyzed session digests (moves/prompts/files) for AI distillation. Recommend limit=3..5 per batch.",
+     "inputSchema": _schema({"limit": {"type": "integer", "description": "1-10, default 5"},
+                             "tool": {"type": "string", "description": "optional tool filter (claude, codex, antigravity, etc.)"},
+                             "session_id": {"type": "string", "description": "optional exact session_id to re-fetch"}})},
+    {"name": "kifu_push_analysis",
+     "description": "Submit AI-distilled threads, decisions, and promises for one or more pending sessions; "
+                    "automatically embeds threads and rebuilds the Kifu board.",
+     "inputSchema": _schema({
+         "analyzer": {"type": "string", "description": "analyzer tag, e.g. 'agent:gemini' or 'agent:mcp'"},
+         "auto_embed": {"type": "boolean", "description": "default true"},
+         "auto_link": {"type": "boolean", "description": "default true"},
+         "analyses": {
+             "type": "array",
+             "description": "List of per-session distillation results",
+             "items": _schema({
+                 "session_id": {"type": "string"},
+                 "threads": {"type": "array", "items": _THREAD_SCHEMA},
+                 "decisions": {"type": "array", "items": _NOTE_SCHEMA},
+                 "promises": {"type": "array", "items": _NOTE_SCHEMA},
+             }, ["session_id", "threads"]),
+         },
+     }, ["analyses"])},
+    {"name": "kifu_pull_links",
+     "description": "Fetch multi-session thread clusters waiting for cross-session consolidation.",
+     "inputSchema": _schema({"limit": {"type": "integer", "description": "1-20, default 10"}})},
+    {"name": "kifu_push_links",
+     "description": "Submit consolidated multi-session ideas (same_idea, title, summary, status, loose_ends, next_step, verdict) "
+                    "and rebuild the Kifu board.",
+     "inputSchema": _schema({
+         "consolidations": {
+             "type": "array",
+             "description": "List of cluster consolidation results keyed by input_hash from kifu_pull_links",
+             "items": _schema({
+                 "input_hash": {"type": "string"},
+                 "same_idea": {"type": "boolean", "description": "false to split unrelated threads"},
+                 "title": {"type": "string"},
+                 "summary": {"type": "string"},
+                 "status": {"type": "string", "enum": ["proposed", "started", "partial", "parked", "shipped", "dropped", "answered"]},
+                 "loose_ends": {"type": "array", "items": {"type": "string"}},
+                 "next_step": {"type": "string"},
+                 "verdict": {"type": "string", "description": "1-sentence synthesis of where this idea stands"},
+             }, ["input_hash", "same_idea", "title", "summary", "status", "loose_ends", "next_step", "verdict"]),
+         },
+     }, ["consolidations"])},
 ]
+
+
+def _invalidate_server_cache():
+    cache_mod = sys.modules.get("kifu.server.cache")
+    if cache_mod is not None:
+        cache_mod.invalidate()
 
 
 def _project():
     return project_name(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 
 
-def call(name, args):
+def call(name, args, *, remote: bool = False):
     with db.managed() as con:
+        if name == "kifu_ingest_status":
+            tools = [
+                {"tool": r["tool"], "sessions": r["n"], "latest": r["latest"]}
+                for r in con.execute(
+                    """SELECT COALESCE(tool, 'claude') AS tool, COUNT(*) n, MAX(ended) latest
+                       FROM sessions WHERE automated=0 GROUP BY COALESCE(tool, 'claude') ORDER BY n DESC"""
+                )
+            ]
+            pend = ingest.pending_sessions(con, limit=1)
+            cfg = config.get()
+            pending_links = 0
+            links_error = None
+            try:
+                with ingest._ingest_lock:
+                    pl = link.pending_consolidations(con, limit=1)
+                pending_links = pl["total_pending"]
+            except Exception as exc:
+                links_error = str(exc)
+            out = {
+                "tools": tools,
+                "pending_sessions": pend["total_pending"],
+                "pending_links": pending_links,
+                "embed_configured": cfg.embed_configured(),
+                "embed_model": cfg.embed_model,
+                "language": cfg.language,
+            }
+            if links_error:
+                out["pending_links_error"] = links_error
+            return out
+
+        if name == "kifu_pull_pending":
+            limit = max(1, min(int(args.get("limit") or 5), 10))
+            return ingest.pending_sessions(
+                con,
+                limit=limit,
+                tool=(args.get("tool") or "").strip() or None,
+                session_id=(args.get("session_id") or "").strip() or None,
+            )
+
+        if name == "kifu_push_analysis":
+            payload = {
+                "analyzer": (args.get("analyzer") or "agent:mcp").strip() or "agent:mcp",
+                "analyses": args.get("analyses"),
+            }
+            if "session_id" in args and payload["analyses"] is None:
+                payload = dict(args)
+                payload.setdefault("analyzer", "agent:mcp")
+            res = ingest.ingest_analysis(
+                con,
+                payload,
+                auto_embed=bool(args.get("auto_embed", True)),
+                auto_link=bool(args.get("auto_link", True)),
+                link_backend="agent",
+            )
+            _invalidate_server_cache()
+            return res
+
+        if name == "kifu_pull_links":
+            limit = max(1, min(int(args.get("limit") or 10), 20))
+            with ingest._ingest_lock:
+                return link.pending_consolidations(con, limit=limit)
+
+        if name == "kifu_push_links":
+            res = ingest.ingest_links(con, {"consolidations": args.get("consolidations")})
+            _invalidate_server_cache()
+            return res
+
         if name == "kifu_why":
             return _why(con, args)
         if name == "kifu_decisions":
@@ -76,16 +232,24 @@ def call(name, args):
             limit = max(1, min(int(args.get("limit") or 8), 20))
             sessions_by_id = {s["id"]: s for s in data["sessions"]}
             items = [l for l in data["lines"] if domain.is_open_idea(l)]
+            explicit_project = (args.get("project") or "").strip()
             project = _project()
-            scope = args.get("scope") or "project"
-            if scope == "project" and project not in ("~", "?") and not project.startswith("/"):
+            scope = args.get("scope") or ("all" if (remote or explicit_project) else "project")
+            if explicit_project:
+                known_projects = set(data["stats"].get("areas") or []) | set(data["stats"].get("archived_areas") or [])
+                if explicit_project == domain.UNASSIGNED_AREA:
+                    items = [l for l in items if domain.is_unassigned_line(l, known_projects)]
+                else:
+                    items = [l for l in items if explicit_project in l["areas"]]
+            elif scope == "project" and project not in ("~", "?") and not project.startswith("/"):
                 items = [l for l in items if area_of(project) in l["areas"]]
             if args.get("query"):
                 words = args["query"].lower().split()
                 items = [l for l in items if all(w in json.dumps(report.compact(l, data, sessions_by_id=sessions_by_id)).lower() for w in words)]
-            out = {"project": area_of(project), "scope": scope, "total_open": len(items),
+            out = {"project": explicit_project or ("all" if scope == "all" else area_of(project)), "scope": scope,
+                   "total_open": len(items),
                    "ideas": [report.compact(l, data, sessions_by_id=sessions_by_id) for l in items[:limit]]}
-            if not items and scope == "project":
+            if not items and scope == "project" and not explicit_project:
                 out["note"] = "No open ideas for this project; call again with scope=all."
             return out
         if name in ("kifu_idea", "kifu_brief"):
@@ -106,6 +270,7 @@ def call(name, args):
             if not line or line["anchor"] != args["anchor"]:
                 raise ValueError("kifu_mark needs an exact anchor from kifu_ideas")
             marks.set_mark(con, line["anchor"], state, args.get("note") or "")
+            _invalidate_server_cache()
             return {"anchor": line["anchor"], "title": line["title"], "mark": state}
         raise ValueError(f"unknown tool {name}")
 
@@ -124,8 +289,10 @@ def _why(con, args):
             "sessions": blame.by_session(result)[:10]}
 
 
-def handle(msg):
+def handle(msg, *, remote: bool = False):
     """One JSON-RPC message in, one response out (None for notifications)."""
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:
         return None
@@ -143,7 +310,7 @@ def handle(msg):
         elif method == "tools/call":
             params = msg.get("params") or {}
             try:
-                payload = call(params.get("name"), params.get("arguments") or {})
+                payload = call(params.get("name"), params.get("arguments") or {}, remote=remote)
                 result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": False}
             except Exception as exc:  # a tool error is a result the model can read, not a protocol error
                 result = {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True}

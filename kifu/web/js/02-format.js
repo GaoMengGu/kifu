@@ -1,4 +1,9 @@
 // ---- Index Synchronization, Filtering, Sorting & Formatting Chips ----
+const UNASSIGNED_AREA = "__unassigned__";
+const isKnownProject = a => Boolean(a && (S.projects.has(a) || S.archivedProjects.has(a)));
+const isUnassignedLine = l => !(l.areas || []).some(isKnownProject);
+const isUnassignedSession = s => !isKnownProject(s.area);
+
 function syncIndexes() {
   S.sessById = Object.fromEntries(DATA.sessions.map(s => [s.id, s]));
   S.lineById = Object.fromEntries(DATA.lines.map(l => [l.id, l]));
@@ -9,26 +14,23 @@ function syncIndexes() {
   S.projects = new Set(S.stats.areas || []);
   S.archivedProjects = new Set(S.stats.archived_areas || []);
   S.otherAreas = new Set(S.stats.other_areas || []);
-  for (const l of DATA.lines || []) {
-    for (const a of l.areas || []) {
-      if (a && !S.projects.has(a) && !S.archivedProjects.has(a)) S.otherAreas.add(a);
-    }
-  }
-  for (const s of DATA.sessions || []) {
-    if (s.area && !S.projects.has(s.area) && !S.archivedProjects.has(s.area)) S.otherAreas.add(s.area);
-  }
 
-  const areaLabel = a => a === "~" ? "~（主目录 / 未归类）" : a === "?" ? "?（未知目录）" : a;
+  const hasUnassigned = Boolean(
+    (S.stats.unassigned_ideas || 0) > 0 ||
+    (S.stats.unassigned_sessions || 0) > 0 ||
+    (DATA.lines || []).some(isUnassignedLine) ||
+    (DATA.sessions || []).some(isUnassignedSession)
+  );
   const areaSel = $("#area"), curArea = areaSel.value;
   const activeOpts = [...S.projects].map(a => `<option value="${esc(a)}">${esc(a)}</option>`).join("");
-  const otherOpts = S.otherAreas.size
-    ? `<optgroup label="其他 / 未归类">${[...S.otherAreas].sort().map(a => `<option value="${esc(a)}">${esc(areaLabel(a))}</option>`).join("")}</optgroup>`
-    : "";
+  const unassignedOpt = hasUnassigned ? `<option value="${UNASSIGNED_AREA}">未归类项目</option>` : "";
   const archivedOpts = S.archivedProjects.size
     ? `<optgroup label="已归档项目">${[...S.archivedProjects].map(a => `<option value="${esc(a)}">${esc(a)}（已归档）</option>`).join("")}</optgroup>`
     : "";
-  areaSel.innerHTML = '<option value="">全部项目</option>' + activeOpts + otherOpts + archivedOpts;
-  if (S.projects.has(curArea) || S.otherAreas.has(curArea) || S.archivedProjects.has(curArea)) areaSel.value = curArea;
+  areaSel.innerHTML = '<option value="">全部项目</option>' + activeOpts + unassignedOpt + archivedOpts;
+  if (S.projects.has(curArea) || S.archivedProjects.has(curArea) || (curArea === UNASSIGNED_AREA && hasUnassigned)) {
+    areaSel.value = curArea;
+  }
 
   const archWrap = $("#archived-toggle-wrap");
   if (archWrap) {
@@ -111,13 +113,26 @@ function updateFilterBadge() {
   if (dot) dot.hidden = !active;
 }
 
-const projectOf = l => l.areas.find(a => S.projects.has(a) || S.archivedProjects.has(a)) || l.project || "（未归属项目）";
+const projectOf = l => l.areas.find(isKnownProject) || "未归类";
+
+function lineProjectChip(l, suffix = "") {
+  const known = (l.areas || []).filter(isKnownProject);
+  if (known.length) {
+    return `<span class="chip${l.archived ? " is-archived" : ""}">${known.map(esc).join(", ")}${l.archived ? suffix : ""}</span>`;
+  }
+  const raw = l.project || (l.areas || []).join(", ") || "未知目录";
+  return `<span class="chip" title="${esc("未识别为项目，原目录：" + raw)}">未归类</span>`;
+}
 
 function visible(l) {
   const q = $("#q").value.trim().toLowerCase();
   const area = $("#area").value, tool = $("#tool").value;
   if (!area && !$("#show-archived")?.checked && l.archived) return false;
-  if (area && !l.areas.includes(area) && l.project !== area) return false;
+  if (area === UNASSIGNED_AREA) {
+    if (!isUnassignedLine(l)) return false;
+  } else if (area && !l.areas.includes(area) && l.project !== area) {
+    return false;
+  }
   if (tool && !(l.tools || []).includes(tool)) return false;
   if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) return false;
   if (!q) return true;

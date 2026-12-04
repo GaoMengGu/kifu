@@ -1,12 +1,25 @@
-# Kifu Agent Ingestion & Distillation Schema
+# Kifu Agent Ingestion, Distillation & Remote MCP Schema
 
-所有 `/api/ingest/*` HTTP 请求均支持以下任一鉴权头（同时接受管理密钥 `KIFU_AUTH_KEY` 与最小权限推送密钥 `KIFU_INGEST_KEY`）：
-- `Authorization: Bearer <KIFU_API_KEY>`
-- `X-Management-Key: <KIFU_API_KEY>`
-- `X-API-Key: <KIFU_API_KEY>`
-- `X-Kifu-Key: <KIFU_API_KEY>`
+Kifu 提供两套语义完全一致的 AI 接入入口：
+1. **Remote MCP（`POST /mcp`，Streamable HTTP）**：推荐用于 **Google Gemini（网页版 / Windows 桌面端）**、Claude、Cursor、Antigravity 等 MCP 客户端进行会话提炼、跨会话汇总与想法查询。支持内置 **OAuth 2.1 + PKCE (`S256`) + 动态客户端注册**（`/.well-known/oauth-protected-resource` 自动发现），也支持直接传入 `Authorization: Bearer <KEY>` 或 `X-API-Key` / `X-Kifu-Key` / `X-Management-Key`。
+2. **HTTP Ingest API（`/api/ingest/*`）**：用于多设备 `kifu_push.py collect` 本地日志推送及无 MCP 环境下的 CLI 提炼。支持以下任一鉴权头（同时接受管理密钥 `KIFU_AUTH_KEY` 与最小权限推送密钥 `KIFU_INGEST_KEY`）：
+   - `Authorization: Bearer <KIFU_API_KEY>`
+   - `X-Management-Key: <KIFU_API_KEY>`
+   - `X-API-Key: <KIFU_API_KEY>`
+   - `X-Kifu-Key: <KIFU_API_KEY>`
 
-默认单次请求体上限为 **32MB**（可通过环境变量 `KIFU_MAX_INGEST_BYTES` 调整）。
+默认 `/api/ingest/*` 单次请求体上限为 **32MB**（`KIFU_MAX_INGEST_BYTES`），`/mcp` 请求体上限为 **4MB**（`KIFU_MAX_MCP_BYTES`）。
+
+## 0. Remote MCP 工具与 HTTP 接口对照
+
+| Remote MCP 工具 | 对应 HTTP 接口 | 用途 |
+| --- | --- | --- |
+| `kifu_ingest_status` | `GET /api/ingest/status` | 查询各工具会话数、待提炼会话数、待汇总簇数与目标语言 |
+| `kifu_pull_pending` | `GET /api/ingest/pending` | 拉取待提炼会话摘要（默认 `limit=5`，最大 `10`） |
+| `kifu_push_analysis` | `POST /api/ingest/analysis` | 提交提炼结果（`analyses[]`）并自动向量化与重建看板 |
+| `kifu_pull_links` | `GET /api/ingest/pending-links` | 拉取跨设备/跨会话候选聚类簇（含 `input_hash` 与 `members[]`） |
+| `kifu_push_links` | `POST /api/ingest/links` | 提交聚类归纳结果（`consolidations[]`）并持久化到看板 |
+| `kifu_ideas` / `kifu_idea` / `kifu_brief` / `kifu_decisions` / `kifu_why` / `kifu_mark` | `/api/lines` 等 | 查询待继续想法、读取续聊简报、查决策/承诺、追溯代码意图与标记状态 |
 
 ## 1. 会话结构（`POST /api/ingest/sessions`）
 

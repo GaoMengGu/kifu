@@ -10,10 +10,21 @@ from __future__ import annotations
 
 import json
 
+from .extract import is_project
+
+UNASSIGNED_AREA = "__unassigned__"
+
 
 def is_personal_only(line: dict) -> bool:
     kinds = line.get("kinds") or ()
     return bool(kinds) and set(kinds) == {"personal"}
+
+
+def is_unassigned_line(line: dict, known_projects: set[str] | None = None) -> bool:
+    areas = line.get("areas") or ()
+    if known_projects is not None:
+        return not any(a in known_projects for a in areas)
+    return not any(is_project(a) for a in areas)
 
 
 def is_open_idea(line: dict, *, include_personal: bool = False, include_archived: bool = False) -> bool:
@@ -35,6 +46,7 @@ def filter_lines(
     marked: bool | None = None,
     area: str | None = None,
     tool: str | None = None,
+    known_projects: set[str] | None = None,
 ) -> list[dict]:
     items = lines
     if status:
@@ -46,7 +58,10 @@ def filter_lines(
     if marked is not None:
         items = [l for l in items if bool(l.get("mark")) == marked]
     if area:
-        items = [l for l in items if area in (l.get("areas") or ()) or l.get("project") == area]
+        if area == UNASSIGNED_AREA:
+            items = [l for l in items if is_unassigned_line(l, known_projects=known_projects)]
+        else:
+            items = [l for l in items if area in (l.get("areas") or ()) or l.get("project") == area]
     if tool:
         items = [l for l in items if tool in (l.get("tools") or ())]
     return items

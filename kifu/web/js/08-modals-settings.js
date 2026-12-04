@@ -352,6 +352,18 @@ async function renderSettingsAgent(container) {
       ? info.tools.map(t => `<span class="chip chip-tool" data-tool="${esc(t.tool)}">${esc(t.tool)} · ${t.sessions} 次</span>`).join(" ")
       : '<span class="u-muted-sm">尚未收到会话</span>';
 
+    const mcpUrl = `${baseUrl}/mcp`;
+    const mcpBearerSnippet = `{
+  "mcpServers": {
+    "kifu": {
+      "url": "${mcpUrl}",
+      "headers": {
+        "Authorization": "Bearer <你的访问密钥或 KIFU_INGEST_KEY>"
+      }
+    }
+  }
+}`;
+
     const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，IDE 免重启即生效）
 python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
 
@@ -359,13 +371,11 @@ python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --
 $env:KIFU_URL = "${baseUrl}"
 $env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"`;
 
-    const winRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
+    const winRun = `# 1. 增量采集本机全部 8 款 Agent 日志并推送至 Kifu（负责多设备采集）
 python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
 
-# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 亲自提炼，免服务端大模型 API）
+# 2.（若已接入远程 MCP 可跳过；内网/离线备选）通过 CLI 拉取并回传提炼结果：
 python skills\\kifu-sync\\scripts\\kifu_push.py pull-pending --limit 5
-
-# 3. 回传提炼结果并自动聚类展示到网页端
 python skills\\kifu-sync\\scripts\\kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
 
     const unixSetup = `# 推荐：一次持久化配置（写入 ~/.config/kifu-sync/config.json，权限 600）
@@ -375,13 +385,11 @@ python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --se
 export KIFU_URL="${baseUrl}"
 export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
 
-    const unixRun = `# 1. 增量采集本机全部 8 款 Agent（Antigravity / Claude / Codex / Gemini / DSH / Cline / Hermes / OpenCode）
+    const unixRun = `# 1. 增量采集本机全部 8 款 Agent 日志并推送至 Kifu（负责多设备采集）
 python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
 
-# 2. 拉取待提炼会话（供 Antigravity / Gemini / DSH 亲自提炼，免服务端大模型 API）
+# 2.（若已接入远程 MCP 可跳过；内网/离线备选）通过 CLI 拉取并回传提炼结果：
 python3 skills/kifu-sync/scripts/kifu_push.py pull-pending --limit 5
-
-# 3. 回传提炼结果并自动聚类展示到网页端
 python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
 
     const isWin = /Windows/i.test(navigator.userAgent || "");
@@ -396,8 +404,19 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
       </div>
 
       <div class="hub-section">
-        <h3>方式一：通用 Agent Skill（覆盖全部 8 款 Agent，含反重力 CLI / IDE）</h3>
-        <p>将仓库中的 <code>skills/kifu-sync/</code> 目录安装到任意设备（零第三方依赖），点击代码块即可复制：</p>
+        <h3>方式一：远程 MCP 接入（推荐：Gemini 网页/Windows 桌面端、Claude、Cursor、Antigravity）</h3>
+        <p>Kifu 内置 <b>Streamable HTTP MCP</b>（共 11 个工具，覆盖查询、提炼与跨会话汇总）及免依赖 <b>OAuth 2.1 + PKCE + 动态客户端注册</b>。点击复制端点地址：</p>
+        <pre class="hub-code" data-copy>${esc(mcpUrl)}</pre>
+        <ul class="u-plain-list">
+          <li><b>Google Gemini（网页版 / Windows 官方桌面端）</b>：需将 Kifu 通过 HTTPS 反代或 Cloudflare Tunnel 暴露公网域名并加入 <code>allowed_hosts</code>，在 Gemini <b>Connected Apps → Add a custom app</b> 中填入上方 <code>/mcp</code> 地址，弹窗中输入 <code>KIFU_AUTH_KEY</code> 完成一次 OAuth 授权后即可直接让 Gemini 提炼待分析会话与汇总跨端想法。</li>
+          <li><b>IDE / 本地 MCP 客户端（Antigravity / Cursor / Claude Code 等）</b>：可直接配置 Bearer 密钥免 OAuth 交互：</li>
+        </ul>
+        <pre class="hub-code" data-copy>${esc(mcpBearerSnippet)}</pre>
+      </div>
+
+      <div class="hub-section">
+        <h3>方式二：多设备本地采集与通用 Skill（<code>skills/kifu-sync/</code>）</h3>
+        <p>远程云端 AI 无法直接读取你各台电脑硬盘上的日志；在每台设备运行零依赖 <code>kifu_push.py collect</code> 负责多设备增量采集，提炼与汇总交给上方远程 MCP 或本机 Agent：</p>
         <div class="os-tabs" role="tablist">
           <button type="button" role="tab" data-os="win" aria-selected="${isWin ? "true" : "false"}">Windows (PowerShell / CMD)</button>
           <button type="button" role="tab" data-os="unix" aria-selected="${isWin ? "false" : "true"}">Linux / macOS</button>
@@ -414,10 +433,10 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
       </div>
 
       <div class="hub-section">
-        <h3>方式二：开放 HTTP 推送与自主提炼接口</h3>
-        <p>任意 Agent 可直接通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
+        <h3>方式三：开放 HTTP 推送与自主提炼接口</h3>
+        <p>任意脚本或 Agent 均可通过 <code>Authorization: Bearer &lt;KIFU_INGEST_KEY&gt;</code> 调用：</p>
         <ul class="u-plain-list">
-          <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、Claude UUID 去重与外部向量化）</li>
+          <li><code>POST /api/ingest/sessions</code> — 推送会话（自动脱敏、UUID 去重与外部向量化）</li>
           <li><code>GET /api/ingest/pending</code> — 拉取待提炼会话摘要与目标 Schema</li>
           <li><code>POST /api/ingest/analysis</code> — 提交 Agent 自主提炼的 threads / decisions / promises</li>
           <li><code>POST /api/ingest/bundle</code> — 一站式提交会话 + 提炼结果 + 自动聚类上墙</li>
