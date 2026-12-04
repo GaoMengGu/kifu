@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import html
+import logging
 import urllib.parse
 
 from fastapi import APIRouter, Request
@@ -12,6 +13,7 @@ from ... import auth, oauth
 from ..deps import managed_con
 
 router = APIRouter()
+logger = logging.getLogger("uvicorn.error")
 
 
 def _oauth_error(error: str, description: str, status_code: int = 400) -> JSONResponse:
@@ -62,7 +64,7 @@ def _render_consent_page(
   .err {{ background:#fef2f2; border:1px solid #fecaca; color:#b91c1c; border-radius:8px; padding:10px 12px; font-size:12.5px; margin-bottom:14px; }}
   label {{ display:block; font-size:12.5px; font-weight:600; margin-bottom:6px; }}
   input[type=password] {{ width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #d5cfc2; border-radius:8px; font-size:14px; margin-bottom:14px; }}
-  .actions {{ display:flex; gap:10px; }}
+  .actions {{ display:flex; flex-direction:row-reverse; gap:10px; }}
   button {{ flex:1; padding:10px 14px; border-radius:8px; font-size:14px; font-weight:600; cursor:pointer; border:1px solid #d5cfc2; background:#fff; color:#4b463e; }}
   button.primary {{ background:#1f1d1a; border-color:#1f1d1a; color:#fff; }}
 </style>
@@ -89,8 +91,8 @@ def _render_consent_page(
       <label for="key">Kifu 访问密钥（KIFU_AUTH_KEY）</label>
       <input id="key" name="key" type="password" autocomplete="current-password" autofocus required placeholder="输入你的访问密钥">
       <div class="actions">
-        <button type="submit" name="action" value="deny" formnovalidate>拒绝</button>
         <button class="primary" type="submit" name="action" value="approve">授权连接</button>
+        <button type="submit" name="action" value="deny" formnovalidate>拒绝</button>
       </div>
     </form>
   </div>
@@ -215,6 +217,7 @@ async def oauth_authorize_post(request: Request):
     scope = params.get("scope") or "mcp"
 
     if params.get("action") == "deny":
+        logger.info("oauth authorize denied by user client=%s", client["client_id"][:12])
         return RedirectResponse(
             _append_query(redirect_uri, {"error": "access_denied", "state": state}),
             status_code=302,
@@ -260,6 +263,7 @@ async def oauth_authorize_post(request: Request):
         resource=resource or f"{origin}/mcp",
         scope=scope,
     )
+    logger.info("oauth authorize approved client=%s resource=%s", client["client_id"][:12], resource or f"{origin}/mcp")
     return RedirectResponse(_append_query(redirect_uri, {"code": code, "state": state}), status_code=302)
 
 
@@ -308,8 +312,10 @@ async def oauth_token(request: Request):
 
     if grant_type == "authorization_code":
         if not client:
+            logger.warning("oauth token failed: unknown client_id")
             return _oauth_error("invalid_client", "unknown client_id", status_code=401)
         if not oauth.verify_client_secret(client, client_secret):
+            logger.warning("oauth token failed: invalid client_secret client=%s", client["client_id"][:12])
             return _oauth_error("invalid_client", "invalid client_secret", status_code=401)
         try:
             rec = oauth.consume_auth_code(
@@ -319,9 +325,11 @@ async def oauth_token(request: Request):
                 (params.get("code_verifier") or "").strip(),
             )
         except ValueError as exc:
+            logger.warning("oauth token invalid_grant client=%s reason=%s", client["client_id"][:12], exc)
             return _oauth_error("invalid_grant", str(exc))
         resource = (params.get("resource") or "").strip() or rec.get("resource") or f"{oauth.public_origin(request)}/mcp"
         tokens = oauth.issue_tokens(client["client_id"], resource=resource, scope=rec.get("scope") or "mcp")
+        logger.info("oauth token issued grant=authorization_code client=%s", client["client_id"][:12])
         return JSONResponse(tokens, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     if grant_type == "refresh_token":

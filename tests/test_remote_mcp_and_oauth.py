@@ -275,6 +275,8 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
     assert consent.status_code == 200
     assert "Google Gemini" in consent.text
     assert "<script" not in consent.text.lower()
+    # Pressing Enter inside the password input submits the first submit button in DOM order: must be approve, not deny!
+    assert consent.text.index('value="approve"') < consent.text.index('value="deny"')
 
     # Wrong key -> 401
     bad_approve = client.post("/oauth/authorize", data={**auth_qs, "key": "wrong-key", "action": "approve"}, follow_redirects=False)
