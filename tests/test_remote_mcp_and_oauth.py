@@ -571,3 +571,118 @@ def test_remote_mcp_distillation_and_consolidation_e2e(tmp_path, monkeypatch):
     dec_data = json.loads(dec_res.json()["result"]["content"][0]["text"])
     assert len(dec_data["items"]) == 1
     assert "零依赖" in dec_data["items"][0]["text"]
+
+
+def test_mcp_push_analysis_auto_creates_missing_gemini_session(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    mcp_headers = {"Authorization": "Bearer ingest-only-key"}
+    web_headers = {"Authorization": "Bearer super-secret-kifu-key"}
+
+    # 1. Direct @Kifu live Gemini chat archive with brand-new session_id (no prior ingest_sessions!)
+    res = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyzer": "agent:mcp",
+                "analyses": [
+                    {
+                        "session_id": "gemini-live-20261205-01",
+                        "title": "NAS 部署 MCP 网关选型讨论",
+                        "project": "kifu",
+                        "threads": [
+                            {
+                                "title": "在 NAS 上部署 MCP 聚合网关",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "对比 MCPHub 与 Bifrost，决定在 NAS 上统一托管多个 MCP 给 Gemini 使用。",
+                                "quote": "是否可以安装到 nas 上而不是开发机 ubuntu 上",
+                                "loose_ends": ["编写 hnas 上的 mcphub compose.yml"],
+                                "next_step": "配置 mcphub oauthServer 与 Kifu 内网接入",
+                                "keywords": ["mcp", "gateway", "nas"],
+                            }
+                        ],
+                        "decisions": [
+                            {
+                                "text": "MCP 网关部署在 NAS 而非开发机",
+                                "because": "NAS 7x24 稳定在线且与 Lucky 同机低延迟",
+                                "quote": "是否可以安装到 nas 上",
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        headers=mcp_headers,
+    )
+    assert res.status_code == 200
+    body = res.json()["result"]
+    assert body["isError"] is False
+    out = json.loads(body["content"][0]["text"])
+    assert out["processed"] == 1
+    assert out["results"][0]["session_id"] == "gemini-live-20261205-01"
+    assert out["results"][0]["created_session"] is True
+    assert out["linked"] is True
+
+    # Verify DB session metadata, synthetic turn, and Web API visibility
+    with db.managed() as con:
+        row = con.execute("SELECT * FROM sessions WHERE id=?", ("gemini-live-20261205-01",)).fetchone()
+        assert row is not None
+        assert row["tool"] == "gemini"
+        assert row["project"] == "kifu"
+        assert row["automated"] == 0
+        assert row["n_turns"] == 1
+
+    sess_detail = client.get("/api/sessions/gemini-live-20261205-01", headers=web_headers)
+    assert sess_detail.status_code == 200
+    assert len(sess_detail.json()["turns"]) == 1
+
+    # Should NOT appear back in pending_sessions
+    pend = json.loads(_rpc(client, "tools/call", {"name": "kifu_pull_pending", "arguments": {}}, headers=mcp_headers).json()["result"]["content"][0]["text"])
+    assert pend["total_pending"] == 0
+
+    # Appears immediately in kifu_ideas and /api/report
+    ideas = json.loads(_rpc(client, "tools/call", {"name": "kifu_ideas", "arguments": {"project": "kifu"}}, headers=mcp_headers).json()["result"]["content"][0]["text"])
+    assert ideas["total_open"] == 1
+    assert ideas["ideas"][0]["title"] == "在 NAS 上部署 MCP 聚合网关"
+
+    # 2. Updating the same session_id later succeeds idempotently without re-creating session
+    res2 = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyses": [
+                    {
+                        "session_id": "gemini-live-20261205-01",
+                        "threads": [
+                            {
+                                "title": "在 NAS 上部署 MCP 聚合网关（已启动）",
+                                "kind": "idea",
+                                "status": "started",
+                                "summary": "已拉取 mcphub 镜像并准备配置。",
+                                "quote": "已拉取 mcphub",
+                                "loose_ends": ["测试 Gemini OAuth 连接"],
+                                "next_step": "验证 mcphub DCR",
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+        headers=mcp_headers,
+    )
+    out2 = json.loads(res2.json()["result"]["content"][0]["text"])
+    assert out2["results"][0].get("created_session") is None
+
+    # 3. Direct HTTP POST /api/ingest/analysis keeps strict missing-session check unless create_missing=true
+    strict_http = client.post(
+        "/api/ingest/analysis",
+        json={"analyses": [{"session_id": "missing-id", "threads": []}]},
+        headers=mcp_headers,
+    )
+    assert strict_http.status_code == 422
+

@@ -26,7 +26,11 @@ INSTRUCTIONS = (
     "  2. Call kifu_pull_pending(limit=3..5) to fetch unanalyzed session digests.\n"
     "  3. Distill each session into threads + decisions + promises following the target language and schema, "
     "then submit via kifu_push_analysis (set analyzer to e.g. 'agent:gemini' or your client name).\n"
-    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links."
+    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links.\n"
+    "- Archiving the current live conversation directly: when the user asks to archive/save this chat into Kifu, "
+    "call kifu_push_analysis directly with a descriptive session_id (e.g. 'gemini-20261205-topic'), optional "
+    "title/project/turns, and distilled threads/decisions/promises; if session_id does not exist yet, Kifu "
+    "automatically creates the parent session record (default tool='gemini')."
 )
 
 
@@ -97,8 +101,10 @@ TOOLS = [
                              "tool": {"type": "string", "description": "optional tool filter (claude, codex, antigravity, etc.)"},
                              "session_id": {"type": "string", "description": "optional exact session_id to re-fetch"}})},
     {"name": "kifu_push_analysis",
-     "description": "Submit AI-distilled threads, decisions, and promises for one or more pending sessions; "
-                    "automatically embeds threads and rebuilds the Kifu board.",
+     "description": "Submit AI-distilled threads, decisions, and promises for one or more sessions; automatically "
+                    "embeds threads and rebuilds the Kifu board. Also supports directly archiving the current live "
+                    "conversation: if session_id does not exist yet, Kifu automatically creates the parent session "
+                    "record (default tool='gemini').",
      "inputSchema": _schema({
          "analyzer": {"type": "string", "description": "analyzer tag, e.g. 'agent:gemini' or 'agent:mcp'"},
          "auto_embed": {"type": "boolean", "description": "default true"},
@@ -107,7 +113,21 @@ TOOLS = [
              "type": "array",
              "description": "List of per-session distillation results",
              "items": _schema({
-                 "session_id": {"type": "string"},
+                 "session_id": {"type": "string", "description": "Existing session_id from kifu_pull_pending, or a new id (e.g. 'gemini-20261205-topic') to archive the current chat"},
+                 "title": {"type": "string", "description": "Optional session title when archiving a new chat"},
+                 "project": {"type": "string", "description": "Optional project name (e.g. 'kifu'); omit if unclassified"},
+                 "tool": {"type": "string", "description": "Optional tool name when creating a new session (default 'gemini')"},
+                 "host": {"type": "string", "description": "Optional source/device label (default 'mcp')"},
+                 "started": {"type": "string", "description": "Optional ISO-8601 start timestamp"},
+                 "ended": {"type": "string", "description": "Optional ISO-8601 end timestamp"},
+                 "turns": {
+                     "type": "array",
+                     "description": "Optional key prompt/reply turns when archiving a new chat",
+                     "items": _schema({
+                         "prompt": {"type": "string"},
+                         "reply": {"type": "string"},
+                     }),
+                 },
                  "threads": {"type": "array", "items": _THREAD_SCHEMA},
                  "decisions": {"type": "array", "items": _NOTE_SCHEMA},
                  "promises": {"type": "array", "items": _NOTE_SCHEMA},
@@ -195,7 +215,7 @@ def call(name, args, *, remote: bool = False):
                 "analyzer": (args.get("analyzer") or "agent:mcp").strip() or "agent:mcp",
                 "analyses": args.get("analyses"),
             }
-            if "session_id" in args and payload["analyses"] is None:
+            if payload["analyses"] is None and ("session_id" in args or "threads" in args):
                 payload = dict(args)
                 payload.setdefault("analyzer", "agent:mcp")
             res = ingest.ingest_analysis(
@@ -204,6 +224,7 @@ def call(name, args, *, remote: bool = False):
                 auto_embed=bool(args.get("auto_embed", True)),
                 auto_link=bool(args.get("auto_link", True)),
                 link_backend="agent",
+                create_missing=bool(args.get("create_missing", True)),
             )
             _invalidate_server_cache()
             return res
