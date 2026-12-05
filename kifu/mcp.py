@@ -26,12 +26,20 @@ INSTRUCTIONS = (
     "  2. Call kifu_pull_pending(limit=3..5) to fetch unanalyzed session digests.\n"
     "  3. Distill each session into threads + decisions + promises following the target language and schema, "
     "then submit via kifu_push_analysis (set analyzer to e.g. 'agent:gemini' or your client name).\n"
-    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links."
+    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links.\n"
+    "- Archiving the current live conversation directly: when the user asks to archive/save this chat into Kifu, "
+    "call kifu_push_analysis directly (do NOT call kifu_ingest_status or kifu_pull_pending first) with a descriptive "
+    "session_id (e.g. 'gemini-20261205-topic'), optional title/project/turns, and distilled threads/decisions/promises; "
+    "if session_id does not exist yet, Kifu automatically creates the parent session record (default tool='gemini')."
 )
 
 
 def _schema(props, required=()):
     return {"type": "object", "properties": props, "required": list(required)}
+
+
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_WRITE_SAFE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 
 _THREAD_SCHEMA = _schema({
@@ -59,21 +67,25 @@ TOOLS = [
     {"name": "kifu_ideas",
      "description": "Open ideas from the user's earlier coding sessions, most potential first, with loose ends "
                     "and what git shows happened since. Use project='__unassigned__' for unclassified items.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"query": {"type": "string", "description": "words that must all appear"},
                              "project": {"type": "string", "description": "optional project/area filter (or '__unassigned__')"},
                              "scope": {"type": "string", "enum": ["project", "all"], "description": "default project (local) or all (remote)"},
                              "limit": {"type": "integer", "description": "1-20, default 8"}})},
     {"name": "kifu_idea",
      "description": "One idea's trail through sessions: quotes, all loose ends, git activity, resume commands.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"anchor": {"type": "string"}}, ["anchor"])},
     {"name": "kifu_brief",
      "description": "A compact brief to continue an idea in this session: open loose ends, what changed since, "
                     "files to look at. Accepts an anchor or search words.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"idea": {"type": "string", "description": "anchor or words from the title"}}, ["idea"])},
     {"name": "kifu_decisions",
      "description": "Decisions made in the user's earlier sessions and why (\"SQLite instead of Postgres, because…\"), "
                     "or what the assistant promised to do later and never did. Use before reversing a design choice, "
                     "or when the user asks why something was done a certain way.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"query": {"type": "string", "description": "words that must all appear"},
                              "kind": {"type": "string", "enum": ["decision", "promise"], "description": "default decision"},
                              "limit": {"type": "integer", "description": "1-30, default 10"}})},
@@ -81,24 +93,31 @@ TOOLS = [
      "description": "Why code exists: for lines of a file, the earlier session and the user's own prompt that "
                     "wrote them, the idea they belonged to, and the commit. Use before changing code whose intent "
                     "is unclear, or when the user asks why something is the way it is.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"file": {"type": "string", "description": "path, absolute or relative to the project"},
                              "start": {"type": "integer"}, "end": {"type": "integer"}}, ["file"])},
     {"name": "kifu_mark",
      "description": "Mark an idea done, dismissed, or open again. Only when the user says so.",
+     "annotations": _WRITE_SAFE,
      "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
                     "multi-session consolidation clusters count, embedding status, and target output language.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({})},
     {"name": "kifu_pull_pending",
      "description": "Fetch unanalyzed session digests (moves/prompts/files) for AI distillation. Recommend limit=3..5 per batch.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"limit": {"type": "integer", "description": "1-10, default 5"},
                              "tool": {"type": "string", "description": "optional tool filter (claude, codex, antigravity, etc.)"},
                              "session_id": {"type": "string", "description": "optional exact session_id to re-fetch"}})},
     {"name": "kifu_push_analysis",
-     "description": "Submit AI-distilled threads, decisions, and promises for one or more pending sessions; "
-                    "automatically embeds threads and rebuilds the Kifu board.",
+     "description": "Submit AI-distilled threads, decisions, and promises for one or more sessions; automatically "
+                    "embeds threads and rebuilds the Kifu board. Also supports directly archiving the current live "
+                    "conversation: if session_id does not exist yet, Kifu automatically creates the parent session "
+                    "record (default tool='gemini').",
+     "annotations": _WRITE_SAFE,
      "inputSchema": _schema({
          "analyzer": {"type": "string", "description": "analyzer tag, e.g. 'agent:gemini' or 'agent:mcp'"},
          "auto_embed": {"type": "boolean", "description": "default true"},
@@ -107,7 +126,21 @@ TOOLS = [
              "type": "array",
              "description": "List of per-session distillation results",
              "items": _schema({
-                 "session_id": {"type": "string"},
+                 "session_id": {"type": "string", "description": "Existing session_id from kifu_pull_pending, or a new id (e.g. 'gemini-20261205-topic') to archive the current chat"},
+                 "title": {"type": "string", "description": "Optional session title when archiving a new chat"},
+                 "project": {"type": "string", "description": "Optional project name (e.g. 'kifu'); omit if unclassified"},
+                 "tool": {"type": "string", "description": "Optional tool name when creating a new session (default 'gemini')"},
+                 "host": {"type": "string", "description": "Optional source/device label (default 'mcp')"},
+                 "started": {"type": "string", "description": "Optional ISO-8601 start timestamp"},
+                 "ended": {"type": "string", "description": "Optional ISO-8601 end timestamp"},
+                 "turns": {
+                     "type": "array",
+                     "description": "Optional key prompt/reply turns when archiving a new chat",
+                     "items": _schema({
+                         "prompt": {"type": "string"},
+                         "reply": {"type": "string"},
+                     }),
+                 },
                  "threads": {"type": "array", "items": _THREAD_SCHEMA},
                  "decisions": {"type": "array", "items": _NOTE_SCHEMA},
                  "promises": {"type": "array", "items": _NOTE_SCHEMA},
@@ -116,10 +149,12 @@ TOOLS = [
      }, ["analyses"])},
     {"name": "kifu_pull_links",
      "description": "Fetch multi-session thread clusters waiting for cross-session consolidation.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"limit": {"type": "integer", "description": "1-20, default 10"}})},
     {"name": "kifu_push_links",
      "description": "Submit consolidated multi-session ideas (same_idea, title, summary, status, loose_ends, next_step, verdict) "
                     "and rebuild the Kifu board.",
+     "annotations": _WRITE_SAFE,
      "inputSchema": _schema({
          "consolidations": {
              "type": "array",
@@ -195,7 +230,7 @@ def call(name, args, *, remote: bool = False):
                 "analyzer": (args.get("analyzer") or "agent:mcp").strip() or "agent:mcp",
                 "analyses": args.get("analyses"),
             }
-            if "session_id" in args and payload["analyses"] is None:
+            if payload["analyses"] is None and ("session_id" in args or "threads" in args):
                 payload = dict(args)
                 payload.setdefault("analyzer", "agent:mcp")
             res = ingest.ingest_analysis(
@@ -204,6 +239,7 @@ def call(name, args, *, remote: bool = False):
                 auto_embed=bool(args.get("auto_embed", True)),
                 auto_link=bool(args.get("auto_link", True)),
                 link_backend="agent",
+                create_missing=bool(args.get("create_missing", True)),
             )
             _invalidate_server_cache()
             return res

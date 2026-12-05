@@ -189,24 +189,107 @@ def _normalize_thread(raw: dict, n_moves: int) -> dict:
     }
 
 
-def _store_one_analysis(con, item: dict, *, default_analyzer: str) -> dict:
+def _infer_tool_from_analyzer(analyzer: str) -> str:
+    """Infer a default session tool name from an analyzer tag (defaults to 'gemini' for generic MCP/skill)."""
+    tag = (analyzer or "").strip().lower()
+    if tag.startswith("agent:"):
+        tag = tag.split(":", 1)[1].strip()
+    if tag and tag not in ("mcp", "skill", "agent", "custom"):
+        return tag
+    return "gemini"
+
+
+def _create_missing_session(con, sid: str, item: dict, *, analyzer: str) -> dict:
+    """Auto-create a parent session record when archiving a live AI chat (e.g. @Kifu in Gemini) directly."""
+    tool = (item.get("tool") or "").strip().lower() or _infer_tool_from_analyzer(analyzer)
+    host = (item.get("host") or "").strip() or "mcp"
+    raw_threads = [t for t in (item.get("threads") or []) if isinstance(t, dict)]
+    first_title = (raw_threads[0].get("title") or "").strip() if raw_threads else ""
+    title = redact((item.get("title") or first_title or f"{tool} 对话归档").strip())
+    started = agents.iso(item.get("started")) or _now_iso()
+    ended = agents.iso(item.get("ended")) or started
+    project = redact((item.get("project") or "").strip()) or "?"
+    cwd = (item.get("cwd") or "").strip() or None
+    if project == "?" and cwd:
+        project = extract.project_name(cwd)
+
+    raw_turns = item.get("turns") or item.get("messages") or []
+    turn_rows = []
+    if isinstance(raw_turns, list) and raw_turns:
+        for idx, t in enumerate(raw_turns):
+            if not isinstance(t, dict):
+                continue
+            prompt = redact((t.get("prompt") or t.get("user") or "").strip())
+            reply = redact((t.get("reply") or t.get("assistant") or "").strip())
+            if not prompt and not reply:
+                continue
+            ts = agents.iso(t.get("ts")) or started
+            t_end = agents.iso(t.get("ended")) or ended
+            files_json = json.dumps([redact(str(f)) for f in (t.get("files") or []) if str(f).strip()])
+            turn_rows.append((sid, idx, ts, t_end, f"{sid}:{idx}", prompt or title, reply, 0, files_json, 0, None, None, None))
+
+    if not turn_rows:
+        # Synthesize one concise turn from the distilled threads/notes so Web UI inspection & digest_hash work cleanly.
+        prompt_parts = [redact((t.get("quote") or t.get("title") or "").strip()) for t in raw_threads]
+        reply_parts = [redact((t.get("summary") or "").strip()) for t in raw_threads]
+        syn_prompt = "\n".join(p for p in prompt_parts if p)[:1000] or title
+        syn_reply = "\n\n".join(r for r in reply_parts if r)[:2000]
+        turn_rows = [(sid, 0, started, ended, f"{sid}:0", syn_prompt, syn_reply, 0, "[]", 0, None, None, None)]
+
+    digest = extract.digest_hash([{"uuid": r[4], "prompt": r[5], "reply": r[6]} for r in turn_rows])
+    synthetic_path = f"agent://{host}/{tool}/{sid}"
+    payload_bytes = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+
+    con.execute(
+        """INSERT INTO sessions(id, path, project, cwd, branch, entrypoint, started, ended, title,
+           ai_title, agent_name, n_prompts, n_turns, n_tool_calls, n_subagents, n_compactions, bytes, automated,
+           digest_hash, host, tool, tokens_in, tokens_out, tokens_cache, model)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (sid, synthetic_path, project, cwd, None, "mcp", started, ended, title,
+         None, analyzer, len(turn_rows), len(turn_rows), 0, 0, 0, payload_bytes, 0,
+         digest, host, tool, None, None, None, None),
+    )
+    con.executemany(
+        """INSERT INTO turns(session_id, idx, ts, ended, uuid, prompt, reply, n_tools, files, queued,
+           tokens_in, tokens_out, tokens_cache) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        turn_rows,
+    )
+    con.execute(
+        "INSERT OR REPLACE INTO files(path, size, mtime, session_id, kind) VALUES (?,?,?,?,?)",
+        (synthetic_path, payload_bytes, time.time(), sid, "session"),
+    )
+    return con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+
+
+def _store_one_analysis(con, item: dict, *, default_analyzer: str, create_missing: bool = False) -> dict:
     if not isinstance(item, dict):
         raise ValueError("each analysis item must be a JSON object")
+    analyzer = (item.get("analyzer") or default_analyzer or "agent:skill").strip()
+    if not analyzer.startswith("agent:"):
+        analyzer = f"agent:{analyzer}"
+
     sid = (item.get("session_id") or "").strip()
     if not sid:
-        raise ValueError("analysis item missing session_id")
+        if not create_missing:
+            raise ValueError("analysis item missing session_id")
+        tool_tag = (item.get("tool") or "").strip().lower() or _infer_tool_from_analyzer(analyzer)
+        basis = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        day = dt.datetime.now(dt.UTC).strftime("%Y%m%d")
+        sid = f"{tool_tag}-{day}-{hashlib.sha1(basis.encode()).hexdigest()[:10]}"
+
     s = con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
+    created_session = False
     if not s:
-        raise ValueError(f"session not found: {sid}")
+        if not create_missing:
+            raise ValueError(f"session not found: {sid}")
+        s = _create_missing_session(con, sid, item, analyzer=analyzer)
+        created_session = True
     moves = con.execute("SELECT * FROM moves WHERE session_id=? ORDER BY first_idx", (sid,)).fetchall()
     if not moves:
         embed.build_moves(con, session_ids=[sid])
         moves = con.execute("SELECT * FROM moves WHERE session_id=? ORDER BY first_idx", (sid,)).fetchall()
     turns = con.execute("SELECT idx, ts FROM turns WHERE session_id=? ORDER BY idx", (sid,)).fetchall()
 
-    analyzer = (item.get("analyzer") or default_analyzer or "agent:skill").strip()
-    if not analyzer.startswith("agent:"):
-        analyzer = f"agent:{analyzer}"
     agent_key = f"agent:{s['digest_hash']}"
 
     raw_threads = item.get("threads") or []
@@ -275,16 +358,20 @@ def _store_one_analysis(con, item: dict, *, default_analyzer: str) -> dict:
         con.execute("INSERT OR REPLACE INTO noted VALUES (?,?,?)", (sid, notes._key(s["digest_hash"]), len(note_rows)))
         notes_count = len(note_rows)
 
-    return {"session_id": sid, "threads": len(normalized), "notes": notes_count}
+    out = {"session_id": sid, "threads": len(normalized), "notes": notes_count}
+    if created_session:
+        out["created_session"] = True
+    return out
 
 
 def ingest_analysis(con, payload: dict, *, auto_embed: bool = True, auto_link: bool = True,
-                    link_backend: str = "agent") -> dict:
+                    link_backend: str = "agent", create_missing: bool = False) -> dict:
     """Store agent-distilled threads/notes for one or more sessions, embed threads, and optionally relink."""
     default_analyzer = (payload.get("analyzer") or "agent:skill").strip()
+    create_missing = bool(payload.get("create_missing", create_missing))
     items = payload.get("analyses")
     if items is None:
-        if "session_id" not in payload:
+        if "session_id" not in payload and not create_missing:
             raise ValueError("provide session_id or analyses[]")
         items = [payload]
     if not isinstance(items, list) or not items:
@@ -294,7 +381,10 @@ def ingest_analysis(con, payload: dict, *, auto_embed: bool = True, auto_link: b
         if con.execute("PRAGMA user_version").fetchone()[0] == 0:
             con.executescript(notes.SCHEMA_SQL)
         with con:
-            results = [_store_one_analysis(con, item, default_analyzer=default_analyzer) for item in items]
+            results = [
+                _store_one_analysis(con, item, default_analyzer=default_analyzer, create_missing=create_missing)
+                for item in items
+            ]
 
         threads_embedded = 0
         embed_error = None
