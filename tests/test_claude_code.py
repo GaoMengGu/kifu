@@ -55,7 +55,7 @@ def test_mcp_handshake_and_tools(store, monkeypatch):
     assert mcp.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
     names = [t["name"] for t in mcp.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
     assert names == [
-        "kifu_ideas", "kifu_idea", "kifu_brief", "kifu_decisions", "kifu_why", "kifu_mark",
+        "kifu_ideas", "kifu_idea", "kifu_brief", "kifu_session", "kifu_decisions", "kifu_why", "kifu_mark",
         "kifu_ingest_status", "kifu_pull_pending", "kifu_push_analysis", "kifu_pull_links", "kifu_push_links",
     ]
 

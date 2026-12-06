@@ -1280,6 +1280,7 @@ table.data th:first-child, table.data td:first-child { text-align: left; }
 .turn-box { padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius-sm); margin-bottom: 8px; background: var(--bg-subtle); }
 .turn-prompt { font-weight: 500; margin-bottom: 5px; white-space: pre-wrap; word-break: break-word; }
 .turn-reply { color: var(--muted); font-size: 12px; white-space: pre-wrap; word-break: break-word; border-top: 1px dashed var(--line); padding-top: 5px; }
+.turn-toggle-btn { margin-top: 6px; }
 .sheet-actions { display: flex; flex-direction: column; gap: 8px; }
 .sheet-actions .btn { justify-content: flex-start; padding: 11px 14px; font-size: 14px; }
 

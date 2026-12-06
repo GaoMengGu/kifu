@@ -178,11 +178,18 @@ def _upgma_cluster(dist: np.ndarray, threshold: float) -> list[int]:
     return labels
 
 
-def _connected_components(mat: np.ndarray, related_pairs: list[tuple[int, int]], threshold: float, block: int = 512) -> list[list[int]]:
+def _connected_components(
+    mat: np.ndarray,
+    related_pairs: list[tuple[int, int]],
+    threshold: float,
+    sessions: list[str] | None = None,
+    block: int = 512,
+) -> list[list[int]]:
     """Exact connected components of the threshold graph {(u, v) : dist(u, v) < threshold}.
 
     Any two components with zero cross-edges below `threshold` can never merge under average linkage,
     so clustering each component independently is mathematically exact and avoids O(N^2) dense memory.
+    Distinct threads extracted from the same session are never linked directly (cannot-link).
     """
     n = mat.shape[0]
     parent = list(range(n))
@@ -209,8 +216,12 @@ def _connected_components(mat: np.ndarray, related_pairs: list[tuple[int, int]],
         for ri, cj in zip(rows_i.tolist(), cols_j.tolist()):
             u = start + ri
             if u < cj:
+                if sessions is not None and sessions[u] == sessions[cj]:
+                    continue
                 union(u, cj)
     for u, v in related_pairs:
+        if sessions is not None and sessions[u] == sessions[v]:
+            continue
         union(u, v)
 
     comps: dict[int, list[int]] = {}
@@ -256,7 +267,10 @@ def group(con):
                         fork_edges.append((i, j))
 
     # Exact component decomposition keeps memory tiny even for 10k+ threads.
-    comps = _connected_components(mat, fork_edges, DISTANCE + FORK_BONUS)
+    # Distinct threads from the same session have a cannot-link constraint: an extractor
+    # already separated them into distinct items (e.g. P0 vs P1), so auto-clustering
+    # should only link threads across sessions. Manual user merges still apply afterwards.
+    comps = _connected_components(mat, fork_edges, DISTANCE + FORK_BONUS, sessions=sessions)
     valid_labels = [0] * len(valid_idx)
     next_cid = 0
     for comp in comps:
@@ -265,7 +279,7 @@ def group(con):
             next_cid += 1
             continue
         sub = mat[comp]
-        dist = np.clip(1.0 - sub @ sub.T, 0.0, 2.0)
+        dist = np.clip(1.0 - sub @ sub.T, 0.0, 2.0).astype(np.float64, copy=False)
         if fork_set:
             pos = {g: li for li, g in enumerate(comp)}
             for g1 in comp:
@@ -274,6 +288,16 @@ def group(con):
                         l1, l2 = pos[g1], pos[g2]
                         dval = max(0.0, float(dist[l1, l2]) - FORK_BONUS)
                         dist[l1, l2] = dist[l2, l1] = dval
+        # Enforce transitive same-session cannot-link in UPGMA via +inf pairwise distance.
+        comp_sess_pos: dict[str, list[int]] = {}
+        for li, g in enumerate(comp):
+            comp_sess_pos.setdefault(sessions[g], []).append(li)
+        for idxs in comp_sess_pos.values():
+            if len(idxs) > 1:
+                for a_i in range(len(idxs)):
+                    for b_i in range(a_i + 1, len(idxs)):
+                        l1, l2 = idxs[a_i], idxs[b_i]
+                        dist[l1, l2] = dist[l2, l1] = np.inf
         sub_labels = _upgma_cluster(dist, DISTANCE)
         for li, lab in enumerate(sub_labels):
             valid_labels[comp[li]] = next_cid + lab

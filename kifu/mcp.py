@@ -19,7 +19,8 @@ INSTRUCTIONS = (
     "kifu archives the user's coding-agent sessions across devices/tools and distills open ideas, loose ends, "
     "decisions, and promises.\n"
     "- Query & review: use kifu_ideas to list open ideas (pass project or scope='all'), kifu_idea / kifu_brief "
-    "for full trail & resume context, kifu_decisions for past design decisions or unfulfilled promises, kifu_why "
+    "for full trail & resume context, kifu_session to retrieve full archived session turns/content by session_id "
+    "or search words, kifu_decisions for past design decisions or unfulfilled promises, kifu_why "
     "for code intent, and kifu_mark only when the user explicitly asks to mark an idea done/dismissed/open.\n"
     "- Session distillation & cross-session consolidation (when the user asks to analyze/sync/organize sessions):\n"
     "  1. Call kifu_ingest_status to see pending_sessions, pending_links, and the target language.\n"
@@ -30,7 +31,9 @@ INSTRUCTIONS = (
     "- Archiving the current live conversation directly: when the user asks to archive/save this chat into Kifu, "
     "call kifu_push_analysis directly (do NOT call kifu_ingest_status or kifu_pull_pending first) with a descriptive "
     "session_id (e.g. 'gemini-20261205-topic'), optional title/project/turns, and distilled threads/decisions/promises; "
-    "if session_id does not exist yet, Kifu automatically creates the parent session record (default tool='gemini')."
+    "to preserve full conversation details/reports for later retrieval via kifu_session, include the complete key "
+    "prompt/reply turns in turns[] (untruncated). Re-calling kifu_push_analysis with the same session_id updates turns "
+    "and threads in place."
 )
 
 
@@ -81,6 +84,17 @@ TOOLS = [
                     "files to look at. Accepts an anchor or search words.",
      "annotations": _READ_ONLY,
      "inputSchema": _schema({"idea": {"type": "string", "description": "anchor or words from the title"}}, ["idea"])},
+    {"name": "kifu_session",
+     "description": "Retrieve full archived session content (metadata, complete turns with prompts & replies, "
+                    "distilled threads, and decisions/promises). Pass an exact session_id, or search by query/project/tool.",
+     "annotations": _READ_ONLY,
+     "inputSchema": _schema({
+         "session_id": {"type": "string", "description": "Exact session_id (e.g. from kifu_idea trail or kifu_pull_pending)"},
+         "query": {"type": "string", "description": "Optional keywords to search session titles/turns when session_id is unknown"},
+         "project": {"type": "string", "description": "Optional project filter"},
+         "tool": {"type": "string", "description": "Optional tool filter (gemini, claude, codex, antigravity, etc.)"},
+         "limit_turns": {"type": "integer", "description": "Max turns to return (1-100, default 50)"},
+     })},
     {"name": "kifu_decisions",
      "description": "Decisions made in the user's earlier sessions and why (\"SQLite instead of Postgres, because…\"), "
                     "or what the assistant promised to do later and never did. Use before reversing a design choice, "
@@ -135,7 +149,7 @@ TOOLS = [
                  "ended": {"type": "string", "description": "Optional ISO-8601 end timestamp"},
                  "turns": {
                      "type": "array",
-                     "description": "Optional key prompt/reply turns when archiving a new chat",
+                     "description": "Key prompt/reply turns (stored untruncated for full later retrieval via kifu_session; pass full discussion/reports when archiving a chat)",
                      "items": _schema({
                          "prompt": {"type": "string"},
                          "reply": {"type": "string"},
@@ -254,6 +268,9 @@ def call(name, args, *, remote: bool = False):
             _invalidate_server_cache()
             return res
 
+        if name == "kifu_session":
+            return _session_detail(con, args)
+
         if name == "kifu_why":
             return _why(con, args)
         if name == "kifu_decisions":
@@ -309,6 +326,122 @@ def call(name, args, *, remote: bool = False):
             _invalidate_server_cache()
             return {"anchor": line["anchor"], "title": line["title"], "mark": state}
         raise ValueError(f"unknown tool {name}")
+
+
+def _session_detail(con, args):
+    """kifu_session: fetch full stored turns, threads, and notes for one session (by exact id or search)."""
+    sid = (args.get("session_id") or "").strip()
+    query = (args.get("query") or "").strip()
+    project = (args.get("project") or "").strip()
+    tool = (args.get("tool") or "").strip()
+    limit_turns = max(1, min(int(args.get("limit_turns") or 50), 100))
+
+    row = None
+    if sid:
+        row = con.execute(
+            """SELECT s.*, COALESCE(sp.project, s.project) AS effective_project
+               FROM sessions s LEFT JOIN session_projects sp ON sp.session_id=s.id
+               WHERE s.id=?""",
+            (sid,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"session not found: {sid}")
+    else:
+        sql = """SELECT s.*, COALESCE(sp.project, s.project) AS effective_project
+                 FROM sessions s LEFT JOIN session_projects sp ON sp.session_id=s.id
+                 WHERE s.automated=0"""
+        params: list = []
+        if project:
+            sql += " AND (COALESCE(sp.project, s.project) = ? OR COALESCE(sp.project, s.project) LIKE ?)"
+            params.extend([project, f"{project}/%"])
+        if tool:
+            sql += " AND COALESCE(s.tool, 'claude') = ?"
+            params.append(tool)
+        sql += " ORDER BY s.ended DESC LIMIT 80"
+        candidates = con.execute(sql, params).fetchall()
+        if query:
+            words = query.lower().split()
+            matched = []
+            for c in candidates:
+                hay = f"{c['id']} {c['title'] or ''} {c['ai_title'] or ''} {c['effective_project'] or ''}".lower()
+                if all(w in hay for w in words):
+                    matched.append(c)
+                    continue
+                turn_text = " ".join(
+                    f"{t['prompt'] or ''} {t['reply'] or ''}"
+                    for t in con.execute("SELECT prompt, reply FROM turns WHERE session_id=? LIMIT 20", (c["id"],))
+                ).lower()
+                if all(w in (hay + " " + turn_text) for w in words):
+                    matched.append(c)
+            candidates = matched
+        if not candidates:
+            raise ValueError("no session matches the given criteria")
+        row = candidates[0]
+        if len(candidates) > 1 and not sid:
+            other_matches = [
+                {"session_id": c["id"], "title": c["title"] or c["ai_title"] or "", "project": c["effective_project"],
+                 "tool": c["tool"] or "claude", "ended": c["ended"], "n_turns": c["n_turns"]}
+                for c in candidates[1:6]
+            ]
+        else:
+            other_matches = []
+    if sid:
+        other_matches = []
+
+    turns = [
+        {
+            "idx": t["idx"],
+            "ts": t["ts"],
+            "prompt": t["prompt"] or "",
+            "reply": t["reply"] or "",
+            "files": json.loads(t["files"] or "[]"),
+        }
+        for t in con.execute(
+            "SELECT idx, ts, prompt, reply, files FROM turns WHERE session_id=? ORDER BY idx LIMIT ?",
+            (row["id"], limit_turns),
+        )
+    ]
+    threads = [
+        {
+            "title": t["title"],
+            "kind": t["kind"],
+            "status": t["status"],
+            "summary": t["summary"] or "",
+            "quote": t["quote"] or "",
+            "loose_ends": json.loads(t["loose_ends"] or "[]"),
+            "next_step": t["next_step"] or "",
+        }
+        for t in con.execute(
+            "SELECT title, kind, status, summary, quote, loose_ends, next_step FROM threads WHERE session_id=? ORDER BY id",
+            (row["id"],),
+        )
+    ]
+    notes_rows = [
+        {"kind": n["kind"], "text": n["text"], "because": n["because"] or "", "quote": n["quote"] or ""}
+        for n in con.execute(
+            "SELECT kind, text, because, quote FROM notes WHERE session_id=? ORDER BY id",
+            (row["id"],),
+        )
+    ]
+    out = {
+        "session": {
+            "session_id": row["id"],
+            "title": row["title"] or row["ai_title"] or "",
+            "project": row["effective_project"],
+            "tool": row["tool"] or "claude",
+            "host": row["host"] or "",
+            "started": row["started"],
+            "ended": row["ended"],
+            "n_turns": row["n_turns"],
+        },
+        "turns_returned": len(turns),
+        "turns": turns,
+        "threads": threads,
+        "notes": notes_rows,
+    }
+    if other_matches:
+        out["other_matches"] = other_matches
+    return out
 
 
 def _why(con, args):
