@@ -449,3 +449,211 @@ def test_multidevice_multiagent_sync_distill_and_consolidate_e2e(store, tmp_path
     assert b_res["sessions"]["ingested"] == 1 and b_res["analysis"]["linked"] is True
     rep3 = client.get("/api/report", headers={"Authorization": "Bearer mgmt-secret-key"}).json()
     assert any(x["title"] == "验证 push-bundle 一站式提炼" for x in rep3["lines"])
+
+
+def test_dsh_v4_zstd_parsing_noise_filtering_and_warnings(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    from kifu.parsers import common, tools
+
+    dsh_root = tmp_path / "dsh_sessions"
+    sess_uuid = "e15af1f4-650e-430e-ba2d-51bcdb150f72"
+    sess_dir = dsh_root / "D-DSH-Common" / f"session-{sess_uuid}"
+    sess_dir.mkdir(parents=True)
+
+    records = [
+        {"type": "session/meta", "timestamp": "2026-12-07T02:00:00Z", "data": {"cwd": "D:/DSH/Common", "title": "DSH v4 审计"}},
+        # Harness noise without source -> must be filtered
+        {"type": "user/message", "timestamp": "2026-12-07T02:00:01Z", "data": {"content": "<system-reminder>Internal prompt</system-reminder>"}},
+        {"type": "user/message", "timestamp": "2026-12-07T02:00:02Z", "data": {"content": "Time sampled while preparing turn 1: 2026-12-07"}},
+        {"type": "user/message", "timestamp": "2026-12-07T02:00:03Z", "data": {"content": "This is an automatically generated checkpoint condensing an earlier span of the conversation"}},
+        # Non-user source -> must be skipped
+        {"type": "user/message", "timestamp": "2026-12-07T02:00:04Z", "data": {"source": {"kind": "system"}, "content": "Policy reminder"}},
+        # Turn 1: real user message + DSH v4 assistant/message with data.message.content (data.content is None!)
+        {"type": "user/message", "timestamp": "2026-12-07T02:01:00Z", "data": {"source": {"kind": "user"}, "content": "帮我排查 DSH zstd 解析问题"}},
+        {
+            "type": "assistant/message",
+            "timestamp": "2026-12-07T02:01:15Z",
+            "data": {
+                "content": None,
+                "turn": 1,
+                "step": 1,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "text": "hidden reasoning"},
+                        {"type": "text", "text": "已定位根因：assistant 正文位于 data.message.content。"},
+                    ],
+                },
+            },
+        },
+        # Turn 2: real user message where only assistant/attempt exists -> must fallback instead of empty reply
+        {"type": "user/message", "timestamp": "2026-12-07T02:02:00Z", "data": {"source": {"kind": "user"}, "content": "顺便看看空回复原因"}},
+        {
+            "type": "assistant/attempt",
+            "timestamp": "2026-12-07T02:02:10Z",
+            "data": {"turn": 2, "step": 1, "message": {"content": [{"type": "text", "text": "部分轮次只有 assistant/attempt 记录，需兜底提取。"}]}},
+        },
+        # Turn 3: agent/inbox/spliced user prompt + streaming assistant chunks
+        {
+            "type": "agent/inbox/spliced",
+            "timestamp": "2026-12-07T02:03:00Z",
+            "data": {"inserted": [{"source": {"kind": "user"}, "role": "user", "content": "测试流式输出合并"}]},
+        },
+        {"type": "assistant/message", "timestamp": "2026-12-07T02:03:05Z", "data": {"turn": 3, "step": 1, "stream": True, "message": {"content": [{"type": "text", "text": "第一段，"}]}}},
+        {"type": "assistant/message", "timestamp": "2026-12-07T02:03:06Z", "data": {"turn": 3, "step": 1, "stream": True, "message": {"content": [{"type": "text", "text": "第二段完成。"}]}}},
+    ]
+    jsonl_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n"
+
+    # Write plain .jsonl first to verify parsing unconditionally, plus .jsonl.zstd when zstd is available
+    plain_path = sess_dir / "session.v4.jsonl"
+    plain_path.write_text(jsonl_text, encoding="utf-8")
+
+    warns: list[str] = []
+    items = tools.collect_dsh(str(dsh_root), "cmiebim-win", warnings=warns)
+    assert len(items) == 1
+    assert warns == []
+    _, _, _, wire = items[0]
+    assert wire["id"] == sess_uuid  # bare UUID from session-<uuid> parent directory
+    assert wire["cwd"] == "D:/DSH/Common"
+    assert len(wire["turns"]) == 3
+    assert wire["turns"][0]["prompt"] == "帮我排查 DSH zstd 解析问题"
+    assert "data.message.content" in wire["turns"][0]["reply"]
+    assert "hidden reasoning" not in wire["turns"][0]["reply"]
+    assert "assistant/attempt" in wire["turns"][1]["reply"]
+    assert wire["turns"][2]["prompt"] == "测试流式输出合并"
+    assert wire["turns"][2]["reply"] == "第一段，第二段完成。"
+
+    # Verify .jsonl.zstd compression path when a backend is present
+    plain_path.unlink()
+    zstd_path = sess_dir / "session.v4.jsonl.zstd"
+    if shutil.which("zstd"):
+        subprocess.run(["zstd", "-q", "-o", str(zstd_path)], input=jsonl_text.encode("utf-8"), check=True)
+        z_items = tools.collect_dsh(str(dsh_root), "cmiebim-win", warnings=[])
+        assert len(z_items) == 1 and z_items[0][3]["id"] == sess_uuid and len(z_items[0][3]["turns"]) == 3
+    else:
+        zstd_path.write_bytes(b"fake-zstd")
+
+    # Verify explicit warning (never silent skip) when zstd backend is unavailable
+    def _boom(_path):
+        raise common.ZstdUnavailableError("no zstd")
+
+    monkeypatch.setattr(tools, "open_text_stream", _boom)
+    miss_warns: list[str] = []
+    assert tools.collect_dsh(str(dsh_root), "cmiebim-win", warnings=miss_warns) == []
+    assert any("compressed .zst/.zstd" in w for w in miss_warns)
+
+    # Verify explicit warning when directory is non-empty but matches 0 known session patterns
+    weird_dir = tmp_path / "dsh_unknown"
+    weird_dir.mkdir()
+    (weird_dir / "notes.bin").write_bytes(b"123")
+    empty_warns: list[str] = []
+    assert tools.collect_dsh(str(weird_dir), "cmiebim-win", warnings=empty_warns) == []
+    assert any("matched 0 known session files" in w for w in empty_warns)
+
+
+def test_kifu_push_status_ingest_key_global_flags_and_mcp_local(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from kifu import db, ingest, report
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'data_dir = "{data_dir.as_posix()}"\n'
+        f'language = "简体中文"\n'
+        f'embed_url = "http://mock-embed.local/v1"\n'
+        f'allowed_hosts = ["127.0.0.1", "localhost"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KIFU_CONFIG", str(cfg_file))
+    monkeypatch.setenv("KIFU_AUTH_KEY", "mgmt-secret-key")
+    monkeypatch.setenv("KIFU_INGEST_KEY", "ingest-only-key")
+    config.set_current(config.load(str(cfg_file)))
+    with db.managed() as con:
+        assert con.execute("SELECT 1").fetchone()[0] == 1
+    api._invalidate()
+    monkeypatch.setattr(embed, "embed_texts", _deterministic_embed)
+    monkeypatch.setattr(ingest.embed, "embed_texts", _deterministic_embed)
+    monkeypatch.setattr(report, "habits", type("H", (), {"compute": staticmethod(lambda _c: {})})())
+
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    push = _load_push_cli()
+
+    def _bridge_http(base_url, api_key, method, path, body=None, timeout=120, no_proxy=False):
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        r = client.request(method, path, json=body, headers=headers)
+        if r.status_code >= 400:
+            raise push.KifuHttpError(f"HTTP {r.status_code}: {r.text}", status=r.status_code)
+        return r.json()
+
+    monkeypatch.setattr(push, "_http", _bridge_http)
+
+    # 1. P5 + P6: status with least-privilege KIFU_INGEST_KEY AND global flags AFTER subcommand
+    push.main(["status", "--url", "http://127.0.0.1", "--key", "ingest-only-key", "--no-proxy"])
+    st_out = json.loads(capsys.readouterr().out)
+    assert st_out["health"]["authenticated"] is False
+    assert st_out["health"]["ingest_authenticated"] is True
+    assert st_out["ingest_authenticated"] is True
+    assert st_out["ingest"]["pending_sessions"] == 0
+
+    # Also works with global flags BEFORE subcommand
+    push.main(["--url", "http://127.0.0.1", "--key", "ingest-only-key", "status"])
+    st_out2 = json.loads(capsys.readouterr().out)
+    assert st_out2["ingest_authenticated"] is True
+
+    # 2. mcp-local stdio MCP server: initialize -> tools/list -> kifu_local_status -> kifu_collect_local
+    dsh_dir = tmp_path / "dsh_local"
+    sdir = dsh_dir / "demo" / "session-11111111-2222-3333-4444-555555555555"
+    sdir.mkdir(parents=True)
+    (sdir / "session.v4.jsonl").write_text(
+        json.dumps({"type": "user/message", "timestamp": "2026-12-07T03:00:00Z", "data": {"source": {"kind": "user"}, "content": "通过 mcp-local 采集本地 DSH 会话"}})
+        + "\n"
+        + json.dumps({"type": "assistant/message", "timestamp": "2026-12-07T03:00:05Z", "data": {"message": {"content": [{"type": "text", "text": "已完成本地采集。"}]}}})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    state_file = str(tmp_path / "mcp_local_state.json")
+    rpc_lines = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kifu_local_status", "arguments": {}}},
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "kifu_collect_local", "arguments": {"tool": "dsh", "path": str(dsh_dir)}},
+        },
+    ]
+    import io as _io
+
+    monkeypatch.setattr(sys, "stdin", _io.StringIO("\n".join(json.dumps(x) for x in rpc_lines) + "\n"))
+    push.main(["mcp-local", "--url", "http://127.0.0.1", "--key", "ingest-only-key", "--host", "win-box", "--state", state_file])
+    resps = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
+    assert [r["id"] for r in resps] == [1, 2, 3, 4]
+    assert resps[0]["result"]["serverInfo"]["name"] == "kifu-local"
+    assert [t["name"] for t in resps[1]["result"]["tools"]] == ["kifu_local_status", "kifu_collect_local"]
+    loc_st = json.loads(resps[2]["result"]["content"][0]["text"])
+    assert loc_st["remote"]["ingest_authenticated"] is True
+    col_out = json.loads(resps[3]["result"]["content"][0]["text"])
+    assert col_out["total_pushed"] == 1
+    assert col_out["by_tool"] == {"dsh": 1}
+
+    # Verify session landed in Kifu DB (non-claude sessions are stored as '<tool>-<uuid>')
+    with db.managed() as con:
+        row = con.execute("SELECT id, tool, host FROM sessions WHERE id=?", ("dsh-11111111-2222-3333-4444-555555555555",)).fetchone()
+        assert row is not None and row["tool"] == "dsh" and row["host"] == "win-box"
+
+
+def test_skill_frontmatter_yaml_validation():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_skill_push", REPO / "scripts" / "build_skill_push.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    assert mod.check_skill_frontmatter() == []

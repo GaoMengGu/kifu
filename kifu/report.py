@@ -349,7 +349,7 @@ def outcome(line, now):
         return "dropped or dismissed"
     if line["status"] == "answered":
         return "answered"
-    if line["status"] == "parked" or (now and quiet_days(line, now) > QUIET_OPEN_DAYS):
+    if mark == "parked" or line["status"] == "parked" or (now and quiet_days(line, now) > QUIET_OPEN_DAYS):
         return "parked or gone quiet"
     return "still open"
 
@@ -405,7 +405,7 @@ def calibrate(lines):
     Each kind and each project gets a dismissal rate, smoothed toward a prior so two dismissals do not bury a
     whole category. The factor stays within [0.5, 1.2], applies to open unmarked ideas, and says why.
     """
-    marked = [l for l in lines if l["mark"]]
+    marked = [l for l in lines if l["mark"] and l["mark"].get("state") in ("done", "dismissed")]
     if len(marked) < CALIBRATE_AFTER:
         return
     stats = {}

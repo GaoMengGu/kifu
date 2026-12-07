@@ -113,6 +113,14 @@ def _resolve_no_proxy(arg: bool, cfg: dict | None = None) -> bool:
     return bool(cfg.get("no_proxy", False))
 
 
+class KifuHttpError(RuntimeError):
+    """Raised when a Kifu HTTP request fails (converted to SystemExit in CLI or isError in mcp-local)."""
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
 def _http(
     base_url: str,
     api_key: str,
@@ -135,13 +143,28 @@ def _http(
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if bypass_proxy else urllib.request.build_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {}
+            if "text/html" in ctype or raw.lstrip().lower().startswith(("<!doctype html", "<html")):
+                raise KifuHttpError(
+                    f"Unexpected HTML response from {url} (Content-Type: {ctype or 'unknown'}). "
+                    "Verify KIFU_URL points to the Kifu backend rather than an MCP gateway dashboard.",
+                    status=getattr(resp, "status", 200),
+                )
+            try:
+                return json.loads(raw)
+            except ValueError as exc:
+                raise KifuHttpError(f"Invalid JSON response from {url}: {raw[:160]}", status=getattr(resp, "status", 200)) from exc
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"HTTP {exc.code} from {url}: {detail}") from exc
+        hint = ""
+        if exc.code in (401, 403):
+            hint = " (auth_required: check --key / KIFU_API_KEY / KIFU_INGEST_KEY)"
+        raise KifuHttpError(f"HTTP {exc.code} from {url}{hint}: {detail}", status=exc.code) from exc
     except urllib.error.URLError as exc:
-        raise SystemExit(f"Cannot reach Kifu at {url}: {exc.reason}") from exc
+        raise KifuHttpError(f"Cannot reach Kifu at {url}: {exc.reason}") from exc
 
 
 def _load_state(path: str) -> dict:
@@ -222,20 +245,51 @@ def cmd_config(args):
     )
 
 
+def _status_summary(url: str, key: str, *, no_proxy: bool = False) -> dict:
+    health = _http(url, key, "GET", "/api/health", no_proxy=no_proxy)
+    ingest_st = None
+    ingest_error = None
+    can_try_ingest = bool(key) or not health.get("auth_required", False) or health.get("authenticated") or health.get("ingest_authenticated")
+    if can_try_ingest:
+        try:
+            ingest_st = _http(url, key, "GET", "/api/ingest/status", no_proxy=no_proxy)
+        except KifuHttpError as exc:
+            ingest_error = str(exc)
+    out = {
+        "url": url,
+        "health": health,
+        "ingest_authenticated": ingest_st is not None,
+        "ingest": ingest_st,
+    }
+    if ingest_error:
+        out["ingest_error"] = ingest_error
+    return out
+
+
 def cmd_status(args):
     url, key, _, no_proxy = _ctx(args)
-    health = _http(url, key, "GET", "/api/health", no_proxy=no_proxy)
-    ingest_st = _http(url, key, "GET", "/api/ingest/status", no_proxy=no_proxy) if health.get("authenticated", True) else None
-    print(json.dumps({"url": url, "health": health, "ingest": ingest_st}, indent=2, ensure_ascii=False))
+    print(json.dumps(_status_summary(url, key, no_proxy=no_proxy), indent=2, ensure_ascii=False))
 
 
-def cmd_collect(args):
-    url, key, cfg, no_proxy = _ctx(args)
-    host = args.host or cfg.get("host") or socket.gethostname()
-    state = {} if args.force else _load_state(args.state)
+def _collect_local(
+    url: str,
+    key: str,
+    host: str,
+    *,
+    tool: str = "all",
+    path: str | None = None,
+    since_days: int = 0,
+    batch: int = 10,
+    state_path: str = DEFAULT_STATE,
+    force: bool = False,
+    no_embed: bool = False,
+    dry_run: bool = False,
+    no_proxy: bool = False,
+) -> dict:
+    state = {} if force else _load_state(state_path)
     defaults = default_tool_paths()
-    tools = list(COLLECTORS) if args.tool == "all" else [args.tool]
-    cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=args.since_days)).timestamp() if args.since_days else 0
+    tools = list(COLLECTORS) if tool == "all" else [tool]
+    cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=since_days)).timestamp() if since_days else 0
 
     # Collect tools that carry explicit cwd first so Gemini/Antigravity can reuse known_cwds.
     ordered_tools = [t for t in tools if t not in ("gemini", "antigravity")] + [
@@ -244,14 +298,21 @@ def cmd_collect(args):
     candidates = []
     seen_keys: set[str] = set()
     known_cwds: set[str] = set()
-    for tool in ordered_tools:
-        roots = [args.path] if (args.path and args.tool != "all") else defaults[tool]
+    warnings: list[str] = []
+    scanned_roots: dict[str, list[str]] = {}
+    for t in ordered_tools:
+        roots = [path] if (path and tool != "all") else defaults[t]
         for raw_root in roots:
             root = os.path.expanduser(raw_root)
             if not os.path.exists(root):
                 continue
-            extra = {"known_cwds": tuple(known_cwds)} if tool in ("gemini", "antigravity") else {}
-            items = COLLECTORS[tool](root, host, state=state, cutoff=cutoff, seen_keys=seen_keys, **extra)
+            scanned_roots.setdefault(t, []).append(root)
+            extra = {}
+            if t in ("gemini", "antigravity"):
+                extra["known_cwds"] = tuple(known_cwds)
+            if t in ("codex", "dsh"):
+                extra["warnings"] = warnings
+            items = COLLECTORS[t](root, host, state=state, cutoff=cutoff, seen_keys=seen_keys, **extra)
             for state_key, sig, _mtime, session in items:
                 if state_key in seen_keys:
                     continue
@@ -261,28 +322,31 @@ def cmd_collect(args):
                 candidates.append((state_key, sig, session))
 
     if not candidates:
-        print(json.dumps({"collected": 0, "message": "No new or changed sessions found"}, ensure_ascii=False))
-        return
+        out = {"collected": 0, "message": "No new or changed sessions found"}
+        if scanned_roots:
+            out["scanned_roots"] = scanned_roots
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
-    if args.dry_run:
+    if dry_run:
         by_tool = collections.Counter(s["tool"] for _, _, s in candidates)
-        print(
-            json.dumps(
-                {
-                    "dry_run": True,
-                    "would_push": len(candidates),
-                    "by_tool": dict(by_tool),
-                    "sessions": [{"tool": s["tool"], "id": s["id"], "turns": len(s.get("turns") or [])} for _, _, s in candidates],
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
-        return
+        out = {
+            "dry_run": True,
+            "would_push": len(candidates),
+            "by_tool": dict(by_tool),
+            "scanned_roots": scanned_roots,
+            "sessions": [{"tool": s["tool"], "id": s["id"], "turns": len(s.get("turns") or [])} for _, _, s in candidates],
+        }
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     pushed = []
-    for i in range(0, len(candidates), args.batch):
-        chunk = candidates[i : i + args.batch]
+    by_tool = collections.Counter(s["tool"] for _, _, s in candidates)
+    step = max(1, int(batch or 10))
+    for i in range(0, len(candidates), step):
+        chunk = candidates[i : i + step]
         res = _http(
             url,
             key,
@@ -290,7 +354,7 @@ def cmd_collect(args):
             "/api/ingest/sessions",
             {
                 "host": host,
-                "auto_embed": not args.no_embed,
+                "auto_embed": not no_embed,
                 "sessions": [s for _, _, s in chunk],
             },
             no_proxy=no_proxy,
@@ -298,9 +362,32 @@ def cmd_collect(args):
         pushed.append(res)
         for state_key, sig, _ in chunk:
             state[state_key] = sig
-        _save_state(args.state, state)
+        _save_state(state_path, state)
 
-    print(json.dumps({"batches": len(pushed), "total_pushed": len(candidates), "results": pushed}, indent=2, ensure_ascii=False))
+    out = {"batches": len(pushed), "total_pushed": len(candidates), "by_tool": dict(by_tool), "results": pushed}
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def cmd_collect(args):
+    url, key, cfg, no_proxy = _ctx(args)
+    host = args.host or cfg.get("host") or socket.gethostname()
+    res = _collect_local(
+        url,
+        key,
+        host,
+        tool=args.tool,
+        path=args.path,
+        since_days=args.since_days,
+        batch=args.batch,
+        state_path=args.state,
+        force=args.force,
+        no_embed=args.no_embed,
+        dry_run=args.dry_run,
+        no_proxy=no_proxy,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_push_session(args):
@@ -366,6 +453,153 @@ def cmd_push_bundle(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+# ---- Local stdio MCP collector (`kifu_push.py mcp-local`) ---------------------------------------------------
+
+_LOCAL_MCP_SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_LOCAL_MCP_INSTRUCTIONS = (
+    "kifu-local scans coding-agent session logs on THIS machine (claude, codex, gemini, antigravity, dsh, cline, "
+    "hermes, opencode) and pushes them directly to the remote Kifu server over HTTP without passing raw transcripts "
+    "through the LLM context. Call kifu_collect_local to sync local logs, then use the remote Kifu MCP "
+    "(kifu_pull_pending / kifu_push_analysis / kifu_pull_links / kifu_push_links) to distill and consolidate."
+)
+_LOCAL_MCP_TOOLS = [
+    {
+        "name": "kifu_local_status",
+        "description": "Inspect local kifu-sync configuration, detected local agent log directories, and remote Kifu server connectivity.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "kifu_collect_local",
+        "description": "Incrementally scan local coding-agent sessions on this machine and push them directly to the remote Kifu server.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {
+                    "type": "string",
+                    "enum": ["all", *COLLECTORS],
+                    "description": "Agent tool to collect (default 'all')",
+                },
+                "since_days": {"type": "integer", "description": "Only collect files modified within the last N days (0 = all)"},
+                "batch": {"type": "integer", "description": "Sessions per HTTP batch (default 10)"},
+                "dry_run": {"type": "boolean", "description": "Preview matching sessions without pushing (default false)"},
+                "force": {"type": "boolean", "description": "Ignore incremental state file and re-push matched sessions (default false)"},
+                "path": {"type": "string", "description": "Optional directory/db override when tool != 'all'"},
+            },
+            "required": [],
+        },
+    },
+]
+
+
+def _local_mcp_handle(msg: dict, args) -> dict | None:
+    mid, method = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None and isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        req_ver = params.get("protocolVersion")
+        ver = req_ver if req_ver in _LOCAL_MCP_SUPPORTED else _LOCAL_MCP_SUPPORTED[0]
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "kifu-local", "version": "1.0.0"},
+                "instructions": _LOCAL_MCP_INSTRUCTIONS,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": _LOCAL_MCP_TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        targs = params.get("arguments") or {}
+        try:
+            url, key, cfg, no_proxy = _ctx(args)
+            host = getattr(args, "host", None) or cfg.get("host") or socket.gethostname()
+            state_path = getattr(args, "state", None) or DEFAULT_STATE
+            if name == "kifu_local_status":
+                defaults = default_tool_paths()
+                detected = {
+                    t: [os.path.expanduser(p) for p in paths if os.path.exists(os.path.expanduser(p))]
+                    for t, paths in defaults.items()
+                }
+                detected = {t: p for t, p in detected.items() if p}
+                out = {
+                    "host": host,
+                    "url": url,
+                    "key_configured": bool(key),
+                    "no_proxy": no_proxy,
+                    "state_path": state_path,
+                    "detected_roots": detected,
+                }
+                try:
+                    out["remote"] = _status_summary(url, key, no_proxy=no_proxy)
+                except KifuHttpError as exc:
+                    out["remote_error"] = str(exc)
+            elif name == "kifu_collect_local":
+                tool = str(targs.get("tool") or "all")
+                if tool != "all" and tool not in COLLECTORS:
+                    raise ValueError(f"unsupported tool {tool!r}")
+                out = _collect_local(
+                    url,
+                    key,
+                    host,
+                    tool=tool,
+                    path=targs.get("path"),
+                    since_days=int(targs.get("since_days") or 0),
+                    batch=int(targs.get("batch") or 10),
+                    state_path=state_path,
+                    force=bool(targs.get("force", False)),
+                    dry_run=bool(targs.get("dry_run", False)),
+                    no_proxy=no_proxy,
+                )
+            else:
+                raise ValueError(f"unknown tool {name}")
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": False},
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True},
+            }
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
+
+
+def cmd_mcp_local(args):
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}) + "\n")
+            sys.stdout.flush()
+            continue
+        resp = _local_mcp_handle(msg, args)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+def _sub_global_parser() -> argparse.ArgumentParser:
+    """Allow global connection flags (--url/--key/--config/--no-proxy) after subcommands too without clobbering top-level values."""
+    gp = argparse.ArgumentParser(add_help=False)
+    gp.add_argument("--url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    gp.add_argument("--key", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    gp.add_argument("--config", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    gp.add_argument("--no-proxy", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    return gp
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -374,14 +608,18 @@ def main(argv=None):
             except OSError:
                 pass
 
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Global flags (--url/--key/--config/--no-proxy) may be placed before or after the subcommand.",
+    )
     p.add_argument("--url", help="Kifu server base URL (priority: --url > $KIFU_URL > config.json)")
     p.add_argument("--key", help="Kifu access/ingest key (priority: --key > $KIFU_API_KEY > config.json)")
     p.add_argument("--config", help="Override local config file path (or $KIFU_SYNC_CONFIG)")
     p.add_argument("--no-proxy", action="store_true", help="Bypass OS/environment HTTP proxy (useful on Windows LAN/Tailscale)")
+    sub_common = [_sub_global_parser()]
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    cfg_p = sub.add_parser("config", help="Save or inspect persistent local Kifu URL/key config (works across all shells & IDEs)")
+    cfg_p = sub.add_parser("config", parents=sub_common, help="Save or inspect persistent local Kifu URL/key config (works across all shells & IDEs)")
     cfg_p.add_argument("--set-url", dest="set_url", help="Save Kifu server URL to local config")
     cfg_p.add_argument("--set-key", dest="set_key", help="Save Kifu API/ingest key to local config")
     cfg_p.add_argument("--set-host", dest="set_host", help="Save default machine label to local config")
@@ -394,9 +632,9 @@ def main(argv=None):
     )
     cfg_p.add_argument("--clear", action="store_true", help="Delete saved local config file")
 
-    sub.add_parser("status", help="Check Kifu server status and pending counts")
+    sub.add_parser("status", parents=sub_common, help="Check Kifu server status and pending counts")
 
-    c = sub.add_parser("collect", help="Incrementally collect local agent sessions and push to Kifu")
+    c = sub.add_parser("collect", parents=sub_common, help="Incrementally collect local agent sessions and push to Kifu")
     c.add_argument("--tool", choices=["all", *COLLECTORS], default="all")
     c.add_argument("--path", help="Override default session directory/db for a single --tool")
     c.add_argument("--host", help="Machine label (default: hostname)")
@@ -407,44 +645,52 @@ def main(argv=None):
     c.add_argument("--no-embed", action="store_true", help="Skip immediate server-side embedding")
     c.add_argument("--dry-run", action="store_true", help="List sessions without pushing")
 
-    ps = sub.add_parser("push-session", help="Push session JSON from file or stdin ('-')")
+    ml = sub.add_parser("mcp-local", parents=sub_common, help="Run a lightweight local stdio MCP server for local session collection")
+    ml.add_argument("--host", help="Override machine label (default: config host or hostname)")
+    ml.add_argument("--state", default=DEFAULT_STATE, help="Incremental sync state file")
+
+    ps = sub.add_parser("push-session", parents=sub_common, help="Push session JSON from file or stdin ('-')")
     ps.add_argument("file", help="JSON file path or '-' for stdin")
     ps.add_argument("--no-embed", action="store_true")
 
-    pp = sub.add_parser("pull-pending", help="Pull unanalyzed session digests for Agent distillation")
+    pp = sub.add_parser("pull-pending", parents=sub_common, help="Pull unanalyzed session digests for Agent distillation")
     pp.add_argument("--limit", type=int, default=5)
     pp.add_argument("--tool")
     pp.add_argument("--session-id")
     pp.add_argument("--out", help="Write JSON output to file")
 
-    pa = sub.add_parser("push-analysis", help="Push Agent-distilled threads and notes")
+    pa = sub.add_parser("push-analysis", parents=sub_common, help="Push Agent-distilled threads and notes")
     pa.add_argument("file", help="JSON file path or '-' for stdin")
     pa.add_argument("--analyzer", default="agent:skill", help="Analyzer tag, e.g. agent:gemini, agent:antigravity or agent:dsh")
     pa.add_argument("--no-embed", action="store_true")
     pa.add_argument("--no-link", action="store_true")
 
-    pl = sub.add_parser("pull-links", help="Pull multi-session clusters needing consolidation")
+    pl = sub.add_parser("pull-links", parents=sub_common, help="Pull multi-session clusters needing consolidation")
     pl.add_argument("--limit", type=int, default=10)
     pl.add_argument("--out")
 
-    plk = sub.add_parser("push-links", help="Push Agent-consolidated multi-session ideas")
+    plk = sub.add_parser("push-links", parents=sub_common, help="Push Agent-consolidated multi-session ideas")
     plk.add_argument("file", help="JSON file path or '-' for stdin")
 
-    pb = sub.add_parser("push-bundle", help="One-shot push of sessions + inline threads/notes")
+    pb = sub.add_parser("push-bundle", parents=sub_common, help="One-shot push of sessions + inline threads/notes")
     pb.add_argument("file", help="JSON file path or '-' for stdin")
 
     args = p.parse_args(argv)
-    {
-        "config": cmd_config,
-        "status": cmd_status,
-        "collect": cmd_collect,
-        "push-session": cmd_push_session,
-        "pull-pending": cmd_pull_pending,
-        "push-analysis": cmd_push_analysis,
-        "pull-links": cmd_pull_links,
-        "push-links": cmd_push_links,
-        "push-bundle": cmd_push_bundle,
-    }[args.cmd](args)
+    try:
+        {
+            "config": cmd_config,
+            "status": cmd_status,
+            "collect": cmd_collect,
+            "mcp-local": cmd_mcp_local,
+            "push-session": cmd_push_session,
+            "pull-pending": cmd_pull_pending,
+            "push-analysis": cmd_push_analysis,
+            "pull-links": cmd_pull_links,
+            "push-links": cmd_push_links,
+            "push-bundle": cmd_push_bundle,
+        }[args.cmd](args)
+    except KifuHttpError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":

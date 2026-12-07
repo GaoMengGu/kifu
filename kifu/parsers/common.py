@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import importlib
+import io
 import json
 import os
 import re
 import sqlite3
+import subprocess
 from pathlib import Path
 
 REPLY_KEEP = 2400
@@ -28,9 +31,18 @@ HERMES_INJECTED = (
     "[Your active task list was preserved",
     "### Task:\nSuggest 3-5 relevant follow-up",
 )
+DSH_INJECTED = (
+    "<system-reminder>",
+    "Time sampled while preparing",
+    "<skill_content",
+    "The user changed the approval policy",
+    "<send_user_message_question_reply",
+    "This is an automatically generated checkpoint condensing",
+)
 
 _TAG_BLOCKS = re.compile(
-    r"<(ide_opened_file|ide_selection|system-reminder|local-command-stdout|local-command-stderr)>.*?</\1>",
+    r"<(ide_opened_file|ide_selection|system-reminder|local-command-stdout|local-command-stderr|"
+    r"skill_content|send_user_message_question_reply)(?:\s[^>]*)?>.*?</\1>",
     re.S,
 )
 _NOT_PROMPTS = (
@@ -38,7 +50,68 @@ _NOT_PROMPTS = (
     "<local-command",
     "Caveat: The messages below",
     "This session is being continued from a previous conversation",
+    "This is an automatically generated checkpoint condensing",
 )
+
+
+class ZstdUnavailableError(RuntimeError):
+    """Raised when a .zst/.zstd session archive cannot be decompressed in the current environment."""
+
+
+def open_text_stream(path: str):
+    """Yield UTF-8 text lines from plain files or .zst/.zstd archives.
+
+    Decompression priority for .zst/.zstd:
+      1. Python 3.14+ stdlib `compression.zstd`
+      2. Optional third-party `zstandard` package
+      3. System `zstd` CLI (`zstd -dc -- <path>`)
+    """
+    if not path.endswith((".zst", ".zstd")):
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            yield from stream
+        return
+
+    try:
+        _stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        _stdlib_zstd = None
+    if _stdlib_zstd is not None:
+        with _stdlib_zstd.open(path, mode="rt", encoding="utf-8", errors="replace") as stream:
+            yield from stream
+        return
+
+    try:
+        _zstd = importlib.import_module("zstandard")
+    except ImportError:
+        _zstd = None
+    if _zstd is not None:
+        with (
+            open(path, "rb") as raw,
+            _zstd.ZstdDecompressor().stream_reader(raw) as reader,
+            io.TextIOWrapper(reader, encoding="utf-8", errors="replace") as stream,
+        ):
+            yield from stream
+        return
+
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", "--", path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:
+        raise ZstdUnavailableError(
+            f"Cannot decompress {path}: install Python 3.14+ (compression.zstd), 'pip install zstandard', or the 'zstd' CLI"
+        ) from exc
+    with proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        yield from proc.stdout
+        error = proc.stderr.read()
+        if proc.wait():
+            raise ValueError(f"Cannot decompress {path}: {error.strip()}")
 
 
 def clean_prompt(text: str) -> str:

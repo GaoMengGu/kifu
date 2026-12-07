@@ -24,6 +24,8 @@ import contextlib
 import datetime as dt
 import glob
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
@@ -57,9 +59,18 @@ HERMES_INJECTED = (
     "[Your active task list was preserved",
     "### Task:\nSuggest 3-5 relevant follow-up",
 )
+DSH_INJECTED = (
+    "<system-reminder>",
+    "Time sampled while preparing",
+    "<skill_content",
+    "The user changed the approval policy",
+    "<send_user_message_question_reply",
+    "This is an automatically generated checkpoint condensing",
+)
 
 _TAG_BLOCKS = re.compile(
-    r"<(ide_opened_file|ide_selection|system-reminder|local-command-stdout|local-command-stderr)>.*?</\1>",
+    r"<(ide_opened_file|ide_selection|system-reminder|local-command-stdout|local-command-stderr|"
+    r"skill_content|send_user_message_question_reply)(?:\s[^>]*)?>.*?</\1>",
     re.S,
 )
 _NOT_PROMPTS = (
@@ -67,7 +78,68 @@ _NOT_PROMPTS = (
     "<local-command",
     "Caveat: The messages below",
     "This session is being continued from a previous conversation",
+    "This is an automatically generated checkpoint condensing",
 )
+
+
+class ZstdUnavailableError(RuntimeError):
+    """Raised when a .zst/.zstd session archive cannot be decompressed in the current environment."""
+
+
+def open_text_stream(path: str):
+    """Yield UTF-8 text lines from plain files or .zst/.zstd archives.
+
+    Decompression priority for .zst/.zstd:
+      1. Python 3.14+ stdlib `compression.zstd`
+      2. Optional third-party `zstandard` package
+      3. System `zstd` CLI (`zstd -dc -- <path>`)
+    """
+    if not path.endswith((".zst", ".zstd")):
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            yield from stream
+        return
+
+    try:
+        _stdlib_zstd = importlib.import_module("compression.zstd")
+    except ImportError:
+        _stdlib_zstd = None
+    if _stdlib_zstd is not None:
+        with _stdlib_zstd.open(path, mode="rt", encoding="utf-8", errors="replace") as stream:
+            yield from stream
+        return
+
+    try:
+        _zstd = importlib.import_module("zstandard")
+    except ImportError:
+        _zstd = None
+    if _zstd is not None:
+        with (
+            open(path, "rb") as raw,
+            _zstd.ZstdDecompressor().stream_reader(raw) as reader,
+            io.TextIOWrapper(reader, encoding="utf-8", errors="replace") as stream,
+        ):
+            yield from stream
+        return
+
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", "--", path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:
+        raise ZstdUnavailableError(
+            f"Cannot decompress {path}: install Python 3.14+ (compression.zstd), 'pip install zstandard', or the 'zstd' CLI"
+        ) from exc
+    with proc:
+        assert proc.stdout is not None and proc.stderr is not None
+        yield from proc.stdout
+        error = proc.stderr.read()
+        if proc.wait():
+            raise ValueError(f"Cannot decompress {path}: {error.strip()}")
 
 
 def clean_prompt(text: str) -> str:
@@ -378,22 +450,7 @@ def codex_items(root: str) -> dict:
 
 
 def codex_lines(path: str):
-    if path.endswith((".zst", ".zstd")):
-        with subprocess.Popen(
-            ["zstd", "-dc", "--", path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        ) as proc:
-            yield from proc.stdout
-            error = proc.stderr.read()
-            if proc.wait():
-                raise ValueError(f"Cannot decompress {path}: {error.strip()}")
-    else:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            yield from stream
+    yield from open_text_stream(path)
 
 
 def parse_codex(sid: str, path: str, **_) -> dict:
@@ -456,9 +513,16 @@ def parse_codex(sid: str, path: str, **_) -> dict:
 
 
 def collect_codex(
-    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+    root: str,
+    host: str,
+    *,
+    state: dict | None = None,
+    cutoff: float = 0,
+    seen_keys: set[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[tuple[str, list, float, dict]]:
     out = []
+    zstd_skipped = 0
     for sid, (_, path) in codex_items(root).items():
         try:
             sig, mtime = file_sig(path)
@@ -468,10 +532,18 @@ def collect_codex(
             continue
         try:
             raw = parse_codex(sid, path)
+        except ZstdUnavailableError:
+            zstd_skipped += 1
+            continue
         except (OSError, ValueError):
             continue
         if raw["turns"] and not raw["automated"]:
             out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    if zstd_skipped and warnings is not None:
+        warnings.append(
+            f"codex: skipped {zstd_skipped} compressed .zst/.zstd archive(s) under {root} "
+            "(install Python 3.14+, 'pip install zstandard', or the 'zstd' CLI)"
+        )
     return out
 
 
@@ -858,12 +930,99 @@ def collect_opencode(
 
 # ---- DSH ----------------------------------------------------------------------------------------------------
 
+_DSH_DIR_UUID = re.compile(r"session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+_DSH_ANY_UUID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+
+
+def _dsh_session_id(path: str) -> str:
+    """Derive a stable session ID from DSH v4 (`.../session-<uuid>/session.v4.jsonl.zstd`) or legacy filenames."""
+    norm = path.replace("\\", "/")
+    m = _DSH_DIR_UUID.search(norm)
+    if m:
+        return m.group(1).lower()
+    base = os.path.basename(norm)
+    for ext in (".jsonl.zstd", ".jsonl.zst", ".json.zstd", ".json.zst", ".jsonl", ".json"):
+        if base.lower().endswith(ext):
+            base = base[: -len(ext)]
+            break
+    if base.lower().startswith("session"):
+        parent = os.path.basename(os.path.dirname(norm))
+        m_any = _DSH_ANY_UUID.search(parent)
+        if m_any:
+            return m_any.group(1).lower()
+        if parent and parent not in (".", "sessions"):
+            return parent
+    return base
+
+
+def _dsh_clean_prompt(text: str) -> str:
+    """Remove DSH harness injections (`<system-reminder>`, time samples, skill payloads, checkpoints)."""
+    cleaned = clean_prompt(text)
+    if not cleaned:
+        return ""
+    kept_lines = []
+    for ln in cleaned.splitlines():
+        s = ln.lstrip()
+        if s.startswith(DSH_INJECTED):
+            continue
+        kept_lines.append(ln)
+    out = "\n".join(kept_lines).strip()
+    if not out or out.lstrip().startswith(DSH_INJECTED):
+        return ""
+    return out
+
+
+def _dsh_extract_text(content) -> str:
+    """Extract readable assistant/user text from DSH v4 content lists, dicts, or strings (skipping thinking/tool blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                itype = (item.get("type") or "").lower()
+                if itype in ("thinking", "reasoning", "redacted_thinking", "tool_use", "tool_call", "tool_result"):
+                    continue
+                if item.get("text"):
+                    parts.append(str(item["text"]))
+                elif item.get("content") and isinstance(item["content"], str):
+                    parts.append(item["content"])
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, dict):
+        if content.get("content") is not None:
+            return _dsh_extract_text(content["content"])
+        if content.get("text"):
+            return str(content["text"])
+    return ""
+
+
+def _dsh_record_tools(cur, raw, calls, ts, cwd):
+    for call in calls or []:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = (fn.get("name") or "").lower()
+        args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        if any(k in name for k in ("write", "edit", "patch", "replace")):
+            record_write(cur, raw["events"], args.get("file_path") or args.get("path"), ts, cwd)
+        elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
+            record_command(cur, raw["events"], args.get("command") or args.get("cmd"), ts)
+
 
 def dsh_items(root: str) -> dict:
     out = {}
-    for pattern in ("*.jsonl", "*.json"):
+    for pattern in ("*.jsonl.zstd", "*.jsonl.zst", "*.jsonl", "*.json"):
         for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
-            sid = os.path.splitext(os.path.basename(path))[0]
+            sid = _dsh_session_id(path)
             if sid:
                 out.setdefault(sid, (file_stat(path), path))
     return out
@@ -872,82 +1031,202 @@ def dsh_items(root: str) -> dict:
 def parse_dsh(sid: str, path: str, **_) -> dict:
     raw = _new_raw("dsh", sid, path)
     cur = None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for n, line in enumerate(fh):
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            ts = iso(r.get("timestamp") or r.get("ts") or r.get("created_at"))
-            if ts:
-                raw["started"], raw["ended"] = raw["started"] or ts, ts
-            if r.get("cwd"):
-                raw["cwds"][r["cwd"]] += 1
-            if r.get("branch"):
-                raw["branch"] = r["branch"]
-            if r.get("title") and not raw["title"]:
-                raw["title"] = r["title"]
-            role = (r.get("role") or r.get("type") or "").lower()
-            cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
-            if role in ("user", "human", "user_message"):
-                prompt = clean_prompt(any_text(r.get("content") or r.get("text") or r.get("message")))
+    stream_buf: dict[tuple[int, object], list[str]] = {}
+    attempt_buf: dict[int, list[tuple[str, str | None]]] = {}
+
+    def _flush_turn_buffers(turn_obj: dict | None) -> None:
+        if turn_obj is None:
+            return
+        t_idx = turn_obj["idx"]
+        # Flush any buffered streaming chunks for this turn first.
+        for key in list(stream_buf):
+            if key[0] == t_idx:
+                joined = "".join(stream_buf.pop(key)).strip()
+                if joined:
+                    append_reply(turn_obj, joined, turn_obj.get("ended"))
+        # Fallback to assistant/attempt text only if the turn still has no reply text.
+        if not turn_obj["texts"] and t_idx in attempt_buf:
+            for att_text, att_ts in attempt_buf.pop(t_idx):
+                append_reply(turn_obj, att_text, att_ts)
+        else:
+            attempt_buf.pop(t_idx, None)
+
+    for n, line in enumerate(open_text_stream(path)):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        data = r.get("data") if isinstance(r.get("data"), dict) else {}
+        msg = data.get("message") if isinstance(data.get("message"), dict) else (
+            r.get("message") if isinstance(r.get("message"), dict) else {}
+        )
+        ts = iso(
+            r.get("timestamp")
+            or r.get("ts")
+            or r.get("created_at")
+            or data.get("timestamp")
+            or data.get("ts")
+        )
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        for cwd_cand in (r.get("cwd"), data.get("cwd"), data.get("workdir"), data.get("working_directory")):
+            if isinstance(cwd_cand, str) and cwd_cand.strip():
+                raw["cwds"][cwd_cand.strip()] += 1
+                break
+        branch = r.get("branch") or data.get("branch") or data.get("git_branch")
+        if isinstance(branch, str) and branch.strip():
+            raw["branch"] = branch.strip()
+        title = r.get("title") or data.get("title")
+        if isinstance(title, str) and title.strip() and not raw["title"]:
+            raw["title"] = title.strip()
+        model = r.get("model") or data.get("model") or msg.get("model")
+        if isinstance(model, str) and model.strip():
+            raw["models"][model.strip()] += 1
+
+        etype = (r.get("type") or "").lower()
+        role = (r.get("role") or msg.get("role") or data.get("role") or etype).lower()
+        cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
+
+        if etype == "agent/inbox/spliced":
+            for ins in data.get("inserted") or []:
+                if not isinstance(ins, dict):
+                    continue
+                src = ins.get("source")
+                if isinstance(src, dict) and src.get("kind") and str(src["kind"]).lower() not in ("user", "human"):
+                    continue
+                ins_role = (ins.get("role") or (ins.get("message") or {}).get("role") or "user").lower() if isinstance(ins.get("message"), dict) else (ins.get("role") or "user").lower()
+                if ins_role not in ("user", "human"):
+                    continue
+                prompt = _dsh_clean_prompt(_dsh_extract_text(ins.get("content") or ins.get("message")))
                 if prompt:
+                    _flush_turn_buffers(cur)
                     cur = new_raw_turn(
-                        raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), r.get("id") or f"dsh-{sid}-{n}", prompt
+                        raw["turns"],
+                        iso(ins.get("timestamp") or ins.get("ts")) or ts or dt.datetime.now(dt.UTC).isoformat(),
+                        ins.get("id") or f"dsh-{sid}-{n}",
+                        prompt,
                     )
-            elif role in ("assistant", "model", "agent", "agent_message"):
-                append_reply(cur, any_text(r.get("content") or r.get("text") or r.get("message")), ts)
-                for call in r.get("tool_calls") or r.get("toolCalls") or []:
-                    fn = call.get("function") or call
-                    name = (fn.get("name") or "").lower()
-                    args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except ValueError:
-                            args = {}
-                    if any(k in name for k in ("write", "edit", "patch", "replace")):
-                        record_write(cur, raw["events"], args.get("file_path") or args.get("path"), ts, cwd)
-                    elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
-                        record_command(cur, raw["events"], args.get("command") or args.get("cmd"), ts)
+            continue
+
+        if etype in ("user/message", "user_message") or role in ("user", "human", "user_message"):
+            src = data.get("source") if isinstance(data.get("source"), dict) else r.get("source")
+            if isinstance(src, dict) and src.get("kind") and str(src["kind"]).lower() not in ("user", "human"):
+                continue
+            raw_content = (
+                data.get("content")
+                if data.get("content") is not None
+                else (msg.get("content") if msg.get("content") is not None else (r.get("content") or r.get("text") or r.get("message")))
+            )
+            prompt = _dsh_clean_prompt(_dsh_extract_text(raw_content))
+            if prompt:
+                _flush_turn_buffers(cur)
+                cur = new_raw_turn(
+                    raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), r.get("id") or f"dsh-{sid}-{n}", prompt
+                )
+        elif etype in ("assistant/message", "assistant/attempt", "assistant/delta", "agent_message") or role in (
+            "assistant",
+            "model",
+            "agent",
+            "agent_message",
+        ):
+            reply_text = (
+                _dsh_extract_text(msg.get("content"))
+                or _dsh_extract_text(data.get("content"))
+                or _dsh_extract_text(data.get("response") or data.get("output") or data.get("delta") or data.get("text"))
+                or _dsh_extract_text(r.get("content") or r.get("text") or r.get("message"))
+            )
+            if cur is not None:
+                step_key = (cur["idx"], data.get("turn"), data.get("step"))
+                if etype == "assistant/delta" or (etype == "assistant/message" and data.get("stream") is True):
+                    if reply_text:
+                        stream_buf.setdefault((cur["idx"], step_key), []).append(reply_text)
+                        if ts:
+                            cur["ended"] = ts
+                elif etype == "assistant/attempt":
+                    if reply_text and reply_text.strip():
+                        attempt_buf.setdefault(cur["idx"], []).append((reply_text, ts))
+                        if ts:
+                            cur["ended"] = ts
+                else:
+                    if reply_text and reply_text.strip():
+                        append_reply(cur, reply_text, ts)
+            # Extract tool calls from top-level, data, message, or Anthropic-style tool_use blocks
+            tool_calls = (
+                msg.get("tool_calls")
+                or msg.get("toolCalls")
+                or data.get("tool_calls")
+                or r.get("tool_calls")
+                or r.get("toolCalls")
+                or []
+            )
+            _dsh_record_tools(cur, raw, tool_calls, ts, cwd)
+            msg_blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            block_calls = [b for b in msg_blocks if isinstance(b, dict) and (b.get("type") or "").lower() in ("tool_use", "tool_call")]
+            _dsh_record_tools(cur, raw, block_calls, ts, cwd)
+
+    _flush_turn_buffers(cur)
     return _finalize_raw(raw)
 
 
 def collect_dsh(
-    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+    root: str,
+    host: str,
+    *,
+    state: dict | None = None,
+    cutoff: float = 0,
+    seen_keys: set[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[tuple[str, list, float, dict]]:
     out = []
-    for pattern in ("*.jsonl", "*.json"):
-        for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
+    zstd_skipped = 0
+    matched_files = 0
+    for sid, (_, path) in dsh_items(root).items():
+        matched_files += 1
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        if path.endswith(".json"):
             try:
-                sig, mtime = file_sig(path)
-            except OSError:
-                continue
-            if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
-                continue
-            sid = Path(path).stem
-            if path.endswith(".json"):
-                try:
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        data = json.load(fh)
-                except (OSError, ValueError):
-                    continue
-                if isinstance(data, dict):
-                    raw_id = data.get("id") or data.get("session_id") or sid
-                    item = {
-                        **data,
-                        "id": scoped_id(raw_id, host),
-                        "tool": data.get("tool") or "dsh",
-                        "host": data.get("host") or host,
-                    }
-                    out.append((path, sig, mtime, item))
-                continue
-            try:
-                raw = parse_dsh(sid, path)
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    data = json.load(fh)
             except (OSError, ValueError):
                 continue
-            if raw["turns"]:
-                out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+            if isinstance(data, dict):
+                raw_id = data.get("id") or data.get("session_id") or sid
+                item = {
+                    **data,
+                    "id": scoped_id(raw_id, host),
+                    "tool": data.get("tool") or "dsh",
+                    "host": data.get("host") or host,
+                }
+                out.append((path, sig, mtime, item))
+            continue
+        try:
+            raw = parse_dsh(sid, path)
+        except ZstdUnavailableError:
+            zstd_skipped += 1
+            continue
+        except (OSError, ValueError):
+            continue
+        if raw["turns"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    if zstd_skipped and warnings is not None:
+        warnings.append(
+            f"dsh: skipped {zstd_skipped} compressed .zst/.zstd archive(s) under {root} "
+            "(install Python 3.14+, 'pip install zstandard', or the 'zstd' CLI)"
+        )
+    elif matched_files == 0 and warnings is not None and os.path.isdir(root):
+        try:
+            has_entries = any(os.scandir(root))
+        except OSError:
+            has_entries = False
+        if has_entries:
+            warnings.append(f"dsh: directory {root} is non-empty but matched 0 known session files (*.jsonl/.jsonl.zstd/.json)")
     return out
 
 
@@ -1279,6 +1558,14 @@ def _resolve_no_proxy(arg: bool, cfg: dict | None = None) -> bool:
     return bool(cfg.get("no_proxy", False))
 
 
+class KifuHttpError(RuntimeError):
+    """Raised when a Kifu HTTP request fails (converted to SystemExit in CLI or isError in mcp-local)."""
+
+    def __init__(self, message: str, *, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
 def _http(
     base_url: str,
     api_key: str,
@@ -1301,13 +1588,28 @@ def _http(
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if bypass_proxy else urllib.request.build_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {}
+            if "text/html" in ctype or raw.lstrip().lower().startswith(("<!doctype html", "<html")):
+                raise KifuHttpError(
+                    f"Unexpected HTML response from {url} (Content-Type: {ctype or 'unknown'}). "
+                    "Verify KIFU_URL points to the Kifu backend rather than an MCP gateway dashboard.",
+                    status=getattr(resp, "status", 200),
+                )
+            try:
+                return json.loads(raw)
+            except ValueError as exc:
+                raise KifuHttpError(f"Invalid JSON response from {url}: {raw[:160]}", status=getattr(resp, "status", 200)) from exc
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise SystemExit(f"HTTP {exc.code} from {url}: {detail}") from exc
+        hint = ""
+        if exc.code in (401, 403):
+            hint = " (auth_required: check --key / KIFU_API_KEY / KIFU_INGEST_KEY)"
+        raise KifuHttpError(f"HTTP {exc.code} from {url}{hint}: {detail}", status=exc.code) from exc
     except urllib.error.URLError as exc:
-        raise SystemExit(f"Cannot reach Kifu at {url}: {exc.reason}") from exc
+        raise KifuHttpError(f"Cannot reach Kifu at {url}: {exc.reason}") from exc
 
 
 def _load_state(path: str) -> dict:
@@ -1388,20 +1690,51 @@ def cmd_config(args):
     )
 
 
+def _status_summary(url: str, key: str, *, no_proxy: bool = False) -> dict:
+    health = _http(url, key, "GET", "/api/health", no_proxy=no_proxy)
+    ingest_st = None
+    ingest_error = None
+    can_try_ingest = bool(key) or not health.get("auth_required", False) or health.get("authenticated") or health.get("ingest_authenticated")
+    if can_try_ingest:
+        try:
+            ingest_st = _http(url, key, "GET", "/api/ingest/status", no_proxy=no_proxy)
+        except KifuHttpError as exc:
+            ingest_error = str(exc)
+    out = {
+        "url": url,
+        "health": health,
+        "ingest_authenticated": ingest_st is not None,
+        "ingest": ingest_st,
+    }
+    if ingest_error:
+        out["ingest_error"] = ingest_error
+    return out
+
+
 def cmd_status(args):
     url, key, _, no_proxy = _ctx(args)
-    health = _http(url, key, "GET", "/api/health", no_proxy=no_proxy)
-    ingest_st = _http(url, key, "GET", "/api/ingest/status", no_proxy=no_proxy) if health.get("authenticated", True) else None
-    print(json.dumps({"url": url, "health": health, "ingest": ingest_st}, indent=2, ensure_ascii=False))
+    print(json.dumps(_status_summary(url, key, no_proxy=no_proxy), indent=2, ensure_ascii=False))
 
 
-def cmd_collect(args):
-    url, key, cfg, no_proxy = _ctx(args)
-    host = args.host or cfg.get("host") or socket.gethostname()
-    state = {} if args.force else _load_state(args.state)
+def _collect_local(
+    url: str,
+    key: str,
+    host: str,
+    *,
+    tool: str = "all",
+    path: str | None = None,
+    since_days: int = 0,
+    batch: int = 10,
+    state_path: str = DEFAULT_STATE,
+    force: bool = False,
+    no_embed: bool = False,
+    dry_run: bool = False,
+    no_proxy: bool = False,
+) -> dict:
+    state = {} if force else _load_state(state_path)
     defaults = default_tool_paths()
-    tools = list(COLLECTORS) if args.tool == "all" else [args.tool]
-    cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=args.since_days)).timestamp() if args.since_days else 0
+    tools = list(COLLECTORS) if tool == "all" else [tool]
+    cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(days=since_days)).timestamp() if since_days else 0
 
     # Collect tools that carry explicit cwd first so Gemini/Antigravity can reuse known_cwds.
     ordered_tools = [t for t in tools if t not in ("gemini", "antigravity")] + [
@@ -1410,14 +1743,21 @@ def cmd_collect(args):
     candidates = []
     seen_keys: set[str] = set()
     known_cwds: set[str] = set()
-    for tool in ordered_tools:
-        roots = [args.path] if (args.path and args.tool != "all") else defaults[tool]
+    warnings: list[str] = []
+    scanned_roots: dict[str, list[str]] = {}
+    for t in ordered_tools:
+        roots = [path] if (path and tool != "all") else defaults[t]
         for raw_root in roots:
             root = os.path.expanduser(raw_root)
             if not os.path.exists(root):
                 continue
-            extra = {"known_cwds": tuple(known_cwds)} if tool in ("gemini", "antigravity") else {}
-            items = COLLECTORS[tool](root, host, state=state, cutoff=cutoff, seen_keys=seen_keys, **extra)
+            scanned_roots.setdefault(t, []).append(root)
+            extra = {}
+            if t in ("gemini", "antigravity"):
+                extra["known_cwds"] = tuple(known_cwds)
+            if t in ("codex", "dsh"):
+                extra["warnings"] = warnings
+            items = COLLECTORS[t](root, host, state=state, cutoff=cutoff, seen_keys=seen_keys, **extra)
             for state_key, sig, _mtime, session in items:
                 if state_key in seen_keys:
                     continue
@@ -1427,28 +1767,31 @@ def cmd_collect(args):
                 candidates.append((state_key, sig, session))
 
     if not candidates:
-        print(json.dumps({"collected": 0, "message": "No new or changed sessions found"}, ensure_ascii=False))
-        return
+        out = {"collected": 0, "message": "No new or changed sessions found"}
+        if scanned_roots:
+            out["scanned_roots"] = scanned_roots
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
-    if args.dry_run:
+    if dry_run:
         by_tool = collections.Counter(s["tool"] for _, _, s in candidates)
-        print(
-            json.dumps(
-                {
-                    "dry_run": True,
-                    "would_push": len(candidates),
-                    "by_tool": dict(by_tool),
-                    "sessions": [{"tool": s["tool"], "id": s["id"], "turns": len(s.get("turns") or [])} for _, _, s in candidates],
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
-        )
-        return
+        out = {
+            "dry_run": True,
+            "would_push": len(candidates),
+            "by_tool": dict(by_tool),
+            "scanned_roots": scanned_roots,
+            "sessions": [{"tool": s["tool"], "id": s["id"], "turns": len(s.get("turns") or [])} for _, _, s in candidates],
+        }
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     pushed = []
-    for i in range(0, len(candidates), args.batch):
-        chunk = candidates[i : i + args.batch]
+    by_tool = collections.Counter(s["tool"] for _, _, s in candidates)
+    step = max(1, int(batch or 10))
+    for i in range(0, len(candidates), step):
+        chunk = candidates[i : i + step]
         res = _http(
             url,
             key,
@@ -1456,7 +1799,7 @@ def cmd_collect(args):
             "/api/ingest/sessions",
             {
                 "host": host,
-                "auto_embed": not args.no_embed,
+                "auto_embed": not no_embed,
                 "sessions": [s for _, _, s in chunk],
             },
             no_proxy=no_proxy,
@@ -1464,9 +1807,32 @@ def cmd_collect(args):
         pushed.append(res)
         for state_key, sig, _ in chunk:
             state[state_key] = sig
-        _save_state(args.state, state)
+        _save_state(state_path, state)
 
-    print(json.dumps({"batches": len(pushed), "total_pushed": len(candidates), "results": pushed}, indent=2, ensure_ascii=False))
+    out = {"batches": len(pushed), "total_pushed": len(candidates), "by_tool": dict(by_tool), "results": pushed}
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+def cmd_collect(args):
+    url, key, cfg, no_proxy = _ctx(args)
+    host = args.host or cfg.get("host") or socket.gethostname()
+    res = _collect_local(
+        url,
+        key,
+        host,
+        tool=args.tool,
+        path=args.path,
+        since_days=args.since_days,
+        batch=args.batch,
+        state_path=args.state,
+        force=args.force,
+        no_embed=args.no_embed,
+        dry_run=args.dry_run,
+        no_proxy=no_proxy,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_push_session(args):
@@ -1532,6 +1898,153 @@ def cmd_push_bundle(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+# ---- Local stdio MCP collector (`kifu_push.py mcp-local`) ---------------------------------------------------
+
+_LOCAL_MCP_SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_LOCAL_MCP_INSTRUCTIONS = (
+    "kifu-local scans coding-agent session logs on THIS machine (claude, codex, gemini, antigravity, dsh, cline, "
+    "hermes, opencode) and pushes them directly to the remote Kifu server over HTTP without passing raw transcripts "
+    "through the LLM context. Call kifu_collect_local to sync local logs, then use the remote Kifu MCP "
+    "(kifu_pull_pending / kifu_push_analysis / kifu_pull_links / kifu_push_links) to distill and consolidate."
+)
+_LOCAL_MCP_TOOLS = [
+    {
+        "name": "kifu_local_status",
+        "description": "Inspect local kifu-sync configuration, detected local agent log directories, and remote Kifu server connectivity.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "kifu_collect_local",
+        "description": "Incrementally scan local coding-agent sessions on this machine and push them directly to the remote Kifu server.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tool": {
+                    "type": "string",
+                    "enum": ["all", *COLLECTORS],
+                    "description": "Agent tool to collect (default 'all')",
+                },
+                "since_days": {"type": "integer", "description": "Only collect files modified within the last N days (0 = all)"},
+                "batch": {"type": "integer", "description": "Sessions per HTTP batch (default 10)"},
+                "dry_run": {"type": "boolean", "description": "Preview matching sessions without pushing (default false)"},
+                "force": {"type": "boolean", "description": "Ignore incremental state file and re-push matched sessions (default false)"},
+                "path": {"type": "string", "description": "Optional directory/db override when tool != 'all'"},
+            },
+            "required": [],
+        },
+    },
+]
+
+
+def _local_mcp_handle(msg: dict, args) -> dict | None:
+    mid, method = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if mid is None and isinstance(method, str) and method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        req_ver = params.get("protocolVersion")
+        ver = req_ver if req_ver in _LOCAL_MCP_SUPPORTED else _LOCAL_MCP_SUPPORTED[0]
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": ver,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "kifu-local", "version": "1.0.0"},
+                "instructions": _LOCAL_MCP_INSTRUCTIONS,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": mid, "result": {"tools": _LOCAL_MCP_TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        targs = params.get("arguments") or {}
+        try:
+            url, key, cfg, no_proxy = _ctx(args)
+            host = getattr(args, "host", None) or cfg.get("host") or socket.gethostname()
+            state_path = getattr(args, "state", None) or DEFAULT_STATE
+            if name == "kifu_local_status":
+                defaults = default_tool_paths()
+                detected = {
+                    t: [os.path.expanduser(p) for p in paths if os.path.exists(os.path.expanduser(p))]
+                    for t, paths in defaults.items()
+                }
+                detected = {t: p for t, p in detected.items() if p}
+                out = {
+                    "host": host,
+                    "url": url,
+                    "key_configured": bool(key),
+                    "no_proxy": no_proxy,
+                    "state_path": state_path,
+                    "detected_roots": detected,
+                }
+                try:
+                    out["remote"] = _status_summary(url, key, no_proxy=no_proxy)
+                except KifuHttpError as exc:
+                    out["remote_error"] = str(exc)
+            elif name == "kifu_collect_local":
+                tool = str(targs.get("tool") or "all")
+                if tool != "all" and tool not in COLLECTORS:
+                    raise ValueError(f"unsupported tool {tool!r}")
+                out = _collect_local(
+                    url,
+                    key,
+                    host,
+                    tool=tool,
+                    path=targs.get("path"),
+                    since_days=int(targs.get("since_days") or 0),
+                    batch=int(targs.get("batch") or 10),
+                    state_path=state_path,
+                    force=bool(targs.get("force", False)),
+                    dry_run=bool(targs.get("dry_run", False)),
+                    no_proxy=no_proxy,
+                )
+            else:
+                raise ValueError(f"unknown tool {name}")
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": False},
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True},
+            }
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}}
+
+
+def cmd_mcp_local(args):
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}) + "\n")
+            sys.stdout.flush()
+            continue
+        resp = _local_mcp_handle(msg, args)
+        if resp is not None:
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+
+def _sub_global_parser() -> argparse.ArgumentParser:
+    """Allow global connection flags (--url/--key/--config/--no-proxy) after subcommands too without clobbering top-level values."""
+    gp = argparse.ArgumentParser(add_help=False)
+    gp.add_argument("--url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    gp.add_argument("--key", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    gp.add_argument("--config", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    gp.add_argument("--no-proxy", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    return gp
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1540,14 +2053,18 @@ def main(argv=None):
             except OSError:
                 pass
 
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Global flags (--url/--key/--config/--no-proxy) may be placed before or after the subcommand.",
+    )
     p.add_argument("--url", help="Kifu server base URL (priority: --url > $KIFU_URL > config.json)")
     p.add_argument("--key", help="Kifu access/ingest key (priority: --key > $KIFU_API_KEY > config.json)")
     p.add_argument("--config", help="Override local config file path (or $KIFU_SYNC_CONFIG)")
     p.add_argument("--no-proxy", action="store_true", help="Bypass OS/environment HTTP proxy (useful on Windows LAN/Tailscale)")
+    sub_common = [_sub_global_parser()]
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    cfg_p = sub.add_parser("config", help="Save or inspect persistent local Kifu URL/key config (works across all shells & IDEs)")
+    cfg_p = sub.add_parser("config", parents=sub_common, help="Save or inspect persistent local Kifu URL/key config (works across all shells & IDEs)")
     cfg_p.add_argument("--set-url", dest="set_url", help="Save Kifu server URL to local config")
     cfg_p.add_argument("--set-key", dest="set_key", help="Save Kifu API/ingest key to local config")
     cfg_p.add_argument("--set-host", dest="set_host", help="Save default machine label to local config")
@@ -1560,9 +2077,9 @@ def main(argv=None):
     )
     cfg_p.add_argument("--clear", action="store_true", help="Delete saved local config file")
 
-    sub.add_parser("status", help="Check Kifu server status and pending counts")
+    sub.add_parser("status", parents=sub_common, help="Check Kifu server status and pending counts")
 
-    c = sub.add_parser("collect", help="Incrementally collect local agent sessions and push to Kifu")
+    c = sub.add_parser("collect", parents=sub_common, help="Incrementally collect local agent sessions and push to Kifu")
     c.add_argument("--tool", choices=["all", *COLLECTORS], default="all")
     c.add_argument("--path", help="Override default session directory/db for a single --tool")
     c.add_argument("--host", help="Machine label (default: hostname)")
@@ -1573,44 +2090,52 @@ def main(argv=None):
     c.add_argument("--no-embed", action="store_true", help="Skip immediate server-side embedding")
     c.add_argument("--dry-run", action="store_true", help="List sessions without pushing")
 
-    ps = sub.add_parser("push-session", help="Push session JSON from file or stdin ('-')")
+    ml = sub.add_parser("mcp-local", parents=sub_common, help="Run a lightweight local stdio MCP server for local session collection")
+    ml.add_argument("--host", help="Override machine label (default: config host or hostname)")
+    ml.add_argument("--state", default=DEFAULT_STATE, help="Incremental sync state file")
+
+    ps = sub.add_parser("push-session", parents=sub_common, help="Push session JSON from file or stdin ('-')")
     ps.add_argument("file", help="JSON file path or '-' for stdin")
     ps.add_argument("--no-embed", action="store_true")
 
-    pp = sub.add_parser("pull-pending", help="Pull unanalyzed session digests for Agent distillation")
+    pp = sub.add_parser("pull-pending", parents=sub_common, help="Pull unanalyzed session digests for Agent distillation")
     pp.add_argument("--limit", type=int, default=5)
     pp.add_argument("--tool")
     pp.add_argument("--session-id")
     pp.add_argument("--out", help="Write JSON output to file")
 
-    pa = sub.add_parser("push-analysis", help="Push Agent-distilled threads and notes")
+    pa = sub.add_parser("push-analysis", parents=sub_common, help="Push Agent-distilled threads and notes")
     pa.add_argument("file", help="JSON file path or '-' for stdin")
     pa.add_argument("--analyzer", default="agent:skill", help="Analyzer tag, e.g. agent:gemini, agent:antigravity or agent:dsh")
     pa.add_argument("--no-embed", action="store_true")
     pa.add_argument("--no-link", action="store_true")
 
-    pl = sub.add_parser("pull-links", help="Pull multi-session clusters needing consolidation")
+    pl = sub.add_parser("pull-links", parents=sub_common, help="Pull multi-session clusters needing consolidation")
     pl.add_argument("--limit", type=int, default=10)
     pl.add_argument("--out")
 
-    plk = sub.add_parser("push-links", help="Push Agent-consolidated multi-session ideas")
+    plk = sub.add_parser("push-links", parents=sub_common, help="Push Agent-consolidated multi-session ideas")
     plk.add_argument("file", help="JSON file path or '-' for stdin")
 
-    pb = sub.add_parser("push-bundle", help="One-shot push of sessions + inline threads/notes")
+    pb = sub.add_parser("push-bundle", parents=sub_common, help="One-shot push of sessions + inline threads/notes")
     pb.add_argument("file", help="JSON file path or '-' for stdin")
 
     args = p.parse_args(argv)
-    {
-        "config": cmd_config,
-        "status": cmd_status,
-        "collect": cmd_collect,
-        "push-session": cmd_push_session,
-        "pull-pending": cmd_pull_pending,
-        "push-analysis": cmd_push_analysis,
-        "pull-links": cmd_pull_links,
-        "push-links": cmd_push_links,
-        "push-bundle": cmd_push_bundle,
-    }[args.cmd](args)
+    try:
+        {
+            "config": cmd_config,
+            "status": cmd_status,
+            "collect": cmd_collect,
+            "mcp-local": cmd_mcp_local,
+            "push-session": cmd_push_session,
+            "pull-pending": cmd_pull_pending,
+            "push-analysis": cmd_push_analysis,
+            "pull-links": cmd_pull_links,
+            "push-links": cmd_push_links,
+            "push-bundle": cmd_push_bundle,
+        }[args.cmd](args)
+    except KifuHttpError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":

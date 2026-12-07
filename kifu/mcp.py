@@ -21,7 +21,7 @@ INSTRUCTIONS = (
     "- Query & review: use kifu_ideas to list open ideas (pass project or scope='all'), kifu_idea / kifu_brief "
     "for full trail & resume context, kifu_session to retrieve full archived session turns/content by session_id "
     "or search words, kifu_decisions for past design decisions or unfulfilled promises, kifu_why "
-    "for code intent, and kifu_mark only when the user explicitly asks to mark an idea done/dismissed/open.\n"
+    "for code intent, and kifu_mark only when the user explicitly asks to mark an idea done/parked/dismissed/open.\n"
     "- Session distillation & cross-session consolidation (when the user asks to analyze/sync/organize sessions):\n"
     "  1. Call kifu_ingest_status to see pending_sessions, pending_links, and the target language.\n"
     "  2. Call kifu_pull_pending(limit=3..5) to fetch unanalyzed session digests.\n"
@@ -35,6 +35,38 @@ INSTRUCTIONS = (
     "prompt/reply turns in turns[] (untruncated). Re-calling kifu_push_analysis with the same session_id updates turns "
     "and threads in place."
 )
+
+INSTRUCTIONS_WORK = (
+    "kifu recalls open ideas, archived sessions, design decisions, unfulfilled promises, and code intent across the "
+    "user's devices and coding tools. Use kifu_ideas to list open ideas, kifu_idea / kifu_brief for resume context, "
+    "kifu_session for full archived turns, kifu_decisions for past decisions/promises, kifu_why for code intent, and "
+    "kifu_mark only when the user explicitly asks to mark an idea done/parked/dismissed/open."
+)
+
+INSTRUCTIONS_INGEST = (
+    "kifu ingestion & distillation pipeline: call kifu_ingest_status, pull unanalyzed digests with kifu_pull_pending, "
+    "submit distilled threads/decisions/promises with kifu_push_analysis (or call kifu_push_analysis directly to "
+    "archive the current live conversation), then pull and submit cross-session consolidations via kifu_pull_links "
+    "and kifu_push_links."
+)
+
+MODES = ("all", "work", "ingest")
+WORK_TOOL_NAMES = frozenset({
+    "kifu_ideas",
+    "kifu_idea",
+    "kifu_brief",
+    "kifu_session",
+    "kifu_decisions",
+    "kifu_why",
+    "kifu_mark",
+})
+INGEST_TOOL_NAMES = frozenset({
+    "kifu_ingest_status",
+    "kifu_pull_pending",
+    "kifu_push_analysis",
+    "kifu_pull_links",
+    "kifu_push_links",
+})
 
 
 def _schema(props, required=()):
@@ -111,9 +143,9 @@ TOOLS = [
      "inputSchema": _schema({"file": {"type": "string", "description": "path, absolute or relative to the project"},
                              "start": {"type": "integer"}, "end": {"type": "integer"}}, ["file"])},
     {"name": "kifu_mark",
-     "description": "Mark an idea done, dismissed, or open again. Only when the user says so.",
+     "description": "Mark an idea done, parked (snoozed without penalizing future scoring), dismissed, or open again. Only when the user says so.",
      "annotations": _WRITE_SAFE,
-     "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "dismissed", "open"]},
+     "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "parked", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
@@ -317,8 +349,8 @@ def call(name, args, *, remote: bool = False):
                 "trail": [{k: t[k] for k in ("first", "project", "title", "status", "quote", "resume")} for t in line["threads"]]}
         if name == "kifu_mark":
             state = args.get("state")
-            if state not in ("done", "dismissed", "open"):
-                raise ValueError(f"invalid mark state {state!r}; expected 'done', 'dismissed', or 'open'")
+            if state not in ("done", "parked", "dismissed", "open"):
+                raise ValueError(f"invalid mark state {state!r}; expected 'done', 'parked', 'dismissed', or 'open'")
             line = brief.find_line(data, args["anchor"])
             if not line or line["anchor"] != args["anchor"]:
                 raise ValueError("kifu_mark needs an exact anchor from kifu_ideas")
@@ -458,7 +490,27 @@ def _why(con, args):
             "sessions": blame.by_session(result)[:10]}
 
 
-def handle(msg, *, remote: bool = False):
+def tools_for_mode(mode: str = "all") -> list[dict]:
+    m = (mode or "all").strip().lower()
+    if m == "work":
+        return [t for t in TOOLS if t["name"] in WORK_TOOL_NAMES]
+    if m == "ingest":
+        return [t for t in TOOLS if t["name"] in INGEST_TOOL_NAMES]
+    if m == "all":
+        return TOOLS
+    raise ValueError(f"invalid MCP mode {mode!r}; expected 'all', 'work', or 'ingest'")
+
+
+def instructions_for_mode(mode: str = "all") -> str:
+    m = (mode or "all").strip().lower()
+    if m == "work":
+        return INSTRUCTIONS_WORK
+    if m == "ingest":
+        return INSTRUCTIONS_INGEST
+    return INSTRUCTIONS
+
+
+def handle(msg, *, remote: bool = False, mode: str = "all"):
     """One JSON-RPC message in, one response out (None for notifications)."""
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
@@ -471,15 +523,20 @@ def handle(msg, *, remote: bool = False):
             from . import __version__
             result = {"protocolVersion": asked if asked in SUPPORTED else SUPPORTED[0],
                       "capabilities": {"tools": {"listChanged": False}},
-                      "serverInfo": {"name": "kifu", "version": __version__}, "instructions": INSTRUCTIONS}
+                      "serverInfo": {"name": "kifu", "version": __version__},
+                      "instructions": instructions_for_mode(mode)}
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = {"tools": tools_for_mode(mode)}
         elif method == "tools/call":
             params = msg.get("params") or {}
+            tname = params.get("name")
+            allowed_names = {t["name"] for t in tools_for_mode(mode)}
             try:
-                payload = call(params.get("name"), params.get("arguments") or {}, remote=remote)
+                if tname not in allowed_names:
+                    raise ValueError(f"tool {tname!r} is not enabled in MCP mode {mode!r}")
+                payload = call(tname, params.get("arguments") or {}, remote=remote)
                 result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": False}
             except Exception as exc:  # a tool error is a result the model can read, not a protocol error
                 result = {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True}
@@ -490,7 +547,8 @@ def handle(msg, *, remote: bool = False):
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(exc)}}
 
 
-def serve(stdin=sys.stdin, stdout=sys.stdout):
+def serve(stdin=sys.stdin, stdout=sys.stdout, *, mode: str = "all"):
+    tools_for_mode(mode)  # fail fast on invalid mode
     for raw in stdin:
         raw = raw.strip()
         if not raw:
@@ -501,7 +559,7 @@ def serve(stdin=sys.stdin, stdout=sys.stdout):
             stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}) + "\n")
             stdout.flush()
             continue
-        response = handle(msg)
+        response = handle(msg, mode=mode)
         if response is not None:
             stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             stdout.flush()

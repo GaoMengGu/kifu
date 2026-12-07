@@ -43,9 +43,13 @@ function ideaDetailHtml(l, openTrail = true) {
 
 function markButtonsHtml(l, withKbd = false) {
   const k = key => (withKbd ? `<kbd>${key}</kbd>` : "");
-  return l.mark
-    ? `<span class="marked">${l.mark.state === "done" ? "✓ 已完成" : "已忽略"}</span><button type="button" class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}" title="撤销标记 (${l.mark.state === "done" ? "D" : "X"})">撤销${k(l.mark.state === "done" ? "D" : "X")}</button>`
-    : `<button type="button" class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}" title="标记为已完成 (D)">完成${k("D")}</button><button type="button" class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}" title="忽略此想法 (X)">忽略${k("X")}</button>`;
+  if (l.mark) {
+    const st = l.mark.state;
+    const text = st === "done" ? "✓ 已完成" : st === "parked" ? "⏸ 已暂缓" : "已忽略";
+    const key = st === "done" ? "D" : st === "parked" ? "S" : "X";
+    return `<span class="marked">${text}</span><button type="button" class="btn btn-ghost btn-xs mk" data-mark="open" data-anchor="${esc(l.anchor)}" title="撤销标记 (${key})">撤销${k(key)}</button>`;
+  }
+  return `<button type="button" class="btn btn-ghost btn-xs mk" data-mark="done" data-anchor="${esc(l.anchor)}" title="标记为已完成 (D)">完成${k("D")}</button><button type="button" class="btn btn-ghost btn-xs mk" data-mark="parked" data-anchor="${esc(l.anchor)}" title="暂缓此想法（移出默认列表，不影响评分）(S)">暂缓${k("S")}</button><button type="button" class="btn btn-ghost btn-xs mk" data-mark="dismissed" data-anchor="${esc(l.anchor)}" title="忽略此想法 (X)">忽略${k("X")}</button>`;
 }
 
 function cardMoreMenuHtml(l) {

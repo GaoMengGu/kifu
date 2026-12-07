@@ -94,12 +94,19 @@ async def mcp_post(request: Request):
     except (ValueError, UnicodeDecodeError):
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}, status_code=400)
 
+    mode = (request.query_params.get("mode") or "all").strip().lower()
+    if mode not in mcp.MODES:
+        return JSONResponse(
+            {"jsonrpc": "2.0", "id": None, "error": {"code": -32602, "message": f"invalid mode {mode!r}; expected one of {', '.join(mcp.MODES)}"}},
+            status_code=400,
+        )
+
     if isinstance(msg, list):
         if not msg:
             return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "empty batch"}}, status_code=400)
         responses = []
         for item in msg:
-            resp = mcp.handle(item, remote=True)
+            resp = mcp.handle(item, remote=True, mode=mode)
             if resp is not None:
                 responses.append(resp)
         if not responses:
@@ -112,7 +119,7 @@ async def mcp_post(request: Request):
     method = msg.get("method")
     proto_hdr = request.headers.get("mcp-protocol-version") or ""
     accept_hdr = request.headers.get("accept") or ""
-    resp = mcp.handle(msg, remote=True)
+    resp = mcp.handle(msg, remote=True, mode=mode)
     if resp is None:
         logger.info("mcp rpc method=%s notif=true proto=%s accept=%s -> 202", method, proto_hdr, accept_hdr)
         return Response(status_code=202)

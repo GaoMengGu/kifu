@@ -94,7 +94,13 @@ def auth_logout(request: Request, response: Response, revoke_all: bool = Body(Fa
 def health(request: Request):
     required = auth.auth_required()
     authed = auth.is_authenticated(request) if required else True
-    out = {"ok": True, "auth_required": required, "authenticated": authed}
+    ingest_authed = authed or (auth.is_authenticated(request, allow_ingest=True) if required else True)
+    out = {
+        "ok": True,
+        "auth_required": required,
+        "authenticated": authed,
+        "ingest_authenticated": ingest_authed,
+    }
     if not authed:
         return out
     with managed_con() as c:
