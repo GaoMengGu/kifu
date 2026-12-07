@@ -364,6 +364,7 @@ def test_oauth_21_pkce_dcr_and_mcp_streamable_http_flow(tmp_path, monkeypatch):
         "kifu_ideas",
         "kifu_idea",
         "kifu_brief",
+        "kifu_session",
         "kifu_decisions",
         "kifu_why",
         "kifu_mark",
@@ -571,3 +572,320 @@ def test_remote_mcp_distillation_and_consolidation_e2e(tmp_path, monkeypatch):
     dec_data = json.loads(dec_res.json()["result"]["content"][0]["text"])
     assert len(dec_data["items"]) == 1
     assert "零依赖" in dec_data["items"][0]["text"]
+
+
+def test_mcp_push_analysis_auto_creates_missing_gemini_session(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    mcp_headers = {"Authorization": "Bearer ingest-only-key"}
+    web_headers = {"Authorization": "Bearer super-secret-kifu-key"}
+
+    # 1. Direct @Kifu live Gemini chat archive with brand-new session_id (no prior ingest_sessions!)
+    res = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyzer": "agent:mcp",
+                "analyses": [
+                    {
+                        "session_id": "gemini-live-20261205-01",
+                        "title": "NAS 部署 MCP 网关选型讨论",
+                        "project": "kifu",
+                        "threads": [
+                            {
+                                "title": "在 NAS 上部署 MCP 聚合网关",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "对比 MCPHub 与 Bifrost，决定在 NAS 上统一托管多个 MCP 给 Gemini 使用。",
+                                "quote": "是否可以安装到 nas 上而不是开发机 ubuntu 上",
+                                "loose_ends": ["编写 hnas 上的 mcphub compose.yml"],
+                                "next_step": "配置 mcphub oauthServer 与 Kifu 内网接入",
+                                "keywords": ["mcp", "gateway", "nas"],
+                            }
+                        ],
+                        "decisions": [
+                            {
+                                "text": "MCP 网关部署在 NAS 而非开发机",
+                                "because": "NAS 7x24 稳定在线且与 Lucky 同机低延迟",
+                                "quote": "是否可以安装到 nas 上",
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        headers=mcp_headers,
+    )
+    assert res.status_code == 200
+    body = res.json()["result"]
+    assert body["isError"] is False
+    out = json.loads(body["content"][0]["text"])
+    assert out["processed"] == 1
+    assert out["results"][0]["session_id"] == "gemini-live-20261205-01"
+    assert out["results"][0]["created_session"] is True
+    assert out["linked"] is True
+
+    # Verify DB session metadata, synthetic turn, and Web API visibility
+    with db.managed() as con:
+        row = con.execute("SELECT * FROM sessions WHERE id=?", ("gemini-live-20261205-01",)).fetchone()
+        assert row is not None
+        assert row["tool"] == "gemini"
+        assert row["project"] == "kifu"
+        assert row["automated"] == 0
+        assert row["n_turns"] == 1
+
+    sess_detail = client.get("/api/sessions/gemini-live-20261205-01", headers=web_headers)
+    assert sess_detail.status_code == 200
+    assert len(sess_detail.json()["turns"]) == 1
+
+    # Should NOT appear back in pending_sessions
+    pend = json.loads(_rpc(client, "tools/call", {"name": "kifu_pull_pending", "arguments": {}}, headers=mcp_headers).json()["result"]["content"][0]["text"])
+    assert pend["total_pending"] == 0
+
+    # Appears immediately in kifu_ideas and /api/report
+    ideas = json.loads(_rpc(client, "tools/call", {"name": "kifu_ideas", "arguments": {"project": "kifu"}}, headers=mcp_headers).json()["result"]["content"][0]["text"])
+    assert ideas["total_open"] == 1
+    assert ideas["ideas"][0]["title"] == "在 NAS 上部署 MCP 聚合网关"
+
+    # 2. Updating the same session_id later succeeds idempotently without re-creating session
+    res2 = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyses": [
+                    {
+                        "session_id": "gemini-live-20261205-01",
+                        "threads": [
+                            {
+                                "title": "在 NAS 上部署 MCP 聚合网关（已启动）",
+                                "kind": "idea",
+                                "status": "started",
+                                "summary": "已拉取 mcphub 镜像并准备配置。",
+                                "quote": "已拉取 mcphub",
+                                "loose_ends": ["测试 Gemini OAuth 连接"],
+                                "next_step": "验证 mcphub DCR",
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+        headers=mcp_headers,
+    )
+    out2 = json.loads(res2.json()["result"]["content"][0]["text"])
+    assert out2["results"][0].get("created_session") is None
+
+    # 3. Direct HTTP POST /api/ingest/analysis keeps strict missing-session check unless create_missing=true
+    strict_http = client.post(
+        "/api/ingest/analysis",
+        json={"analyses": [{"session_id": "missing-id", "threads": []}]},
+        headers=mcp_headers,
+    )
+    assert strict_http.status_code == 422
+
+
+def test_same_session_threads_do_not_merge_and_kifu_session_returns_full_turns(tmp_path, monkeypatch):
+    _setup_env(tmp_path, monkeypatch)
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    mcp_headers = {"Authorization": "Bearer ingest-only-key"}
+    web_headers = {"Authorization": "Bearer super-secret-kifu-key"}
+
+    long_reply = "详细代码审计报告：\n" + ("P0/P1/P2 逐项分析与修复建议。" * 60)
+    assert len(long_reply) > 800
+
+    # 1. Push a live Gemini archive with +09:00 timestamps and 3 semantically close threads (P0, P1, P2)
+    push1 = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyzer": "agent:gemini",
+                "analyses": [
+                    {
+                        "session_id": "gemini-20261206-audit-p012",
+                        "title": "MikeConverterTools 代码架构审计",
+                        "project": "MikeConverterTools",
+                        "started": "2026-12-06T21:00:00+09:00",
+                        "ended": "2026-12-06T21:29:00+09:00",
+                        "turns": [
+                            {
+                                "ts": "2026-12-06T21:05:00+09:00",
+                                "prompt": "审计 MikeConverterTools 架构与代码问题",
+                                "reply": "第一轮摘要回复",
+                            }
+                        ],
+                        "threads": [
+                            {
+                                "title": "MikeConverterTools 架构重构 P0：核心模块解耦与状态修复",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "MikeConverterTools 架构重构 P0 关键阻塞问题与模块解耦。",
+                                "quote": "P0 必须先解耦核心状态",
+                                "loose_ends": ["修复 P0 核心阻塞"],
+                                "next_step": "拆分核心转换器状态",
+                                "keywords": ["MikeConverterTools", "重构", "架构"],
+                            },
+                            {
+                                "title": "MikeConverterTools 架构重构 P1：核心模块解耦与测试补齐",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "MikeConverterTools 架构重构 P1 关键阻塞问题与模块测试。",
+                                "quote": "P1 需要补齐核心单元测试",
+                                "loose_ends": ["补齐 P1 单元测试"],
+                                "next_step": "增加核心转换器单测",
+                                "keywords": ["MikeConverterTools", "重构", "架构"],
+                            },
+                            {
+                                "title": "MikeConverterTools 架构重构 P2：文档与 CLI 体验优化",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "MikeConverterTools 架构重构 P2 命令行输出和文档体验。",
+                                "quote": "P2 改进文档与错误提示",
+                                "loose_ends": ["优化 CLI 提示"],
+                                "next_step": "完善 README 使用示例",
+                                "keywords": ["MikeConverterTools", "重构", "架构"],
+                            },
+                        ],
+                        "decisions": [
+                            {
+                                "text": "按 P0 -> P1 -> P2 分三阶段重构 MikeConverterTools",
+                                "because": "避免一次性大改导致回归",
+                                "quote": "分三阶段稳步推进",
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        headers=mcp_headers,
+    )
+    assert push1.status_code == 200
+    assert push1.json()["result"]["isError"] is False
+
+    # Verify UTC normalization (+09:00 -> .000Z)
+    with db.managed() as con:
+        srow = con.execute("SELECT started, ended, n_turns FROM sessions WHERE id=?", ("gemini-20261206-audit-p012",)).fetchone()
+        assert srow["started"] == "2026-12-06T12:00:00.000Z"
+        assert srow["ended"] == "2026-12-06T12:29:00.000Z"
+        assert srow["n_turns"] == 1
+        trow = con.execute("SELECT ts FROM turns WHERE session_id=?", ("gemini-20261206-audit-p012",)).fetchone()
+        assert trow["ts"] == "2026-12-06T12:05:00.000Z"
+
+    # Verify ALL THREE same-session threads remain 3 distinct lines on both Web report and kifu_ideas!
+    rep = client.get("/api/report", headers=web_headers).json()
+    titles = [ln["title"] for ln in rep["lines"]]
+    assert len(titles) == 3, titles
+    assert any("P0" in t for t in titles)
+    assert any("P1" in t for t in titles)
+    assert any("P2" in t for t in titles)
+
+    ideas = json.loads(_rpc(client, "tools/call", {"name": "kifu_ideas", "arguments": {"project": "MikeConverterTools"}}, headers=mcp_headers).json()["result"]["content"][0]["text"])
+    assert ideas["total_open"] == 3
+
+    # 2. Re-archive the same session_id with updated multi-turn full content (>800 chars)
+    push2 = _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyses": [
+                    {
+                        "session_id": "gemini-20261206-audit-p012",
+                        "title": "MikeConverterTools 代码架构审计（完整版）",
+                        "ended": "2026-12-06T21:45:00+09:00",
+                        "turns": [
+                            {
+                                "ts": "2026-12-06T21:05:00+09:00",
+                                "prompt": "审计 MikeConverterTools 架构与代码问题",
+                                "reply": long_reply,
+                            },
+                            {
+                                "ts": "2026-12-06T21:40:00+09:00",
+                                "prompt": "整理 P0/P1/P2 行动清单",
+                                "reply": "已输出分阶段清单，准备开 PR。",
+                            },
+                        ],
+                        "threads": [
+                            {
+                                "title": "MikeConverterTools 架构重构 P0：核心模块解耦与状态修复",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "MikeConverterTools 架构重构 P0 关键阻塞问题与模块解耦。",
+                                "quote": "P0 必须先解耦核心状态",
+                                "loose_ends": ["修复 P0 核心阻塞"],
+                                "next_step": "拆分核心转换器状态",
+                            },
+                            {
+                                "title": "MikeConverterTools 架构重构 P1：核心模块解耦与测试补齐",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "MikeConverterTools 架构重构 P1 关键阻塞问题与模块测试。",
+                                "quote": "P1 需要补齐核心单元测试",
+                                "loose_ends": ["补齐 P1 单元测试"],
+                                "next_step": "增加核心转换器单测",
+                            },
+                            {
+                                "title": "MikeConverterTools 架构重构 P2：文档与 CLI 体验优化",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "MikeConverterTools 架构重构 P2 命令行输出和文档体验。",
+                                "quote": "P2 改进文档与错误提示",
+                                "loose_ends": ["优化 CLI 提示"],
+                                "next_step": "完善 README 使用示例",
+                            },
+                        ],
+                    }
+                ]
+            },
+        },
+        headers=mcp_headers,
+    )
+    assert push2.status_code == 200
+    out2 = json.loads(push2.json()["result"]["content"][0]["text"])
+    assert out2["results"][0]["updated_session"] is True
+
+    # 3. Verify kifu_session retrieves full untruncated turns, threads, and notes by session_id
+    sess_res = _rpc(
+        client,
+        "tools/call",
+        {"name": "kifu_session", "arguments": {"session_id": "gemini-20261206-audit-p012"}},
+        headers=mcp_headers,
+    )
+    assert sess_res.json()["result"]["isError"] is False
+    sess_out = json.loads(sess_res.json()["result"]["content"][0]["text"])
+    assert sess_out["session"]["title"] == "MikeConverterTools 代码架构审计（完整版）"
+    assert sess_out["session"]["ended"] == "2026-12-06T12:45:00.000Z"
+    assert sess_out["session"]["n_turns"] == 2
+    assert len(sess_out["turns"]) == 2
+    assert sess_out["turns"][0]["reply"] == long_reply
+    assert len(sess_out["threads"]) == 3
+    assert len(sess_out["notes"]) == 1
+
+    # 4. Verify kifu_session search by query + project works without knowing session_id
+    by_query = _rpc(
+        client,
+        "tools/call",
+        {"name": "kifu_session", "arguments": {"query": "架构审计", "project": "MikeConverterTools"}},
+        headers=mcp_headers,
+    )
+    assert by_query.json()["result"]["isError"] is False
+    q_out = json.loads(by_query.json()["result"]["content"][0]["text"])
+    assert q_out["session"]["session_id"] == "gemini-20261206-audit-p012"
+    assert q_out["turns"][0]["reply"] == long_reply
+
+    # 5. Missing session returns clean MCP isError=True
+    miss = _rpc(
+        client,
+        "tools/call",
+        {"name": "kifu_session", "arguments": {"session_id": "does-not-exist"}},
+        headers=mcp_headers,
+    )
+    assert miss.json()["result"]["isError"] is True
+
+

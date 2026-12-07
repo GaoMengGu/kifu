@@ -19,19 +19,30 @@ INSTRUCTIONS = (
     "kifu archives the user's coding-agent sessions across devices/tools and distills open ideas, loose ends, "
     "decisions, and promises.\n"
     "- Query & review: use kifu_ideas to list open ideas (pass project or scope='all'), kifu_idea / kifu_brief "
-    "for full trail & resume context, kifu_decisions for past design decisions or unfulfilled promises, kifu_why "
+    "for full trail & resume context, kifu_session to retrieve full archived session turns/content by session_id "
+    "or search words, kifu_decisions for past design decisions or unfulfilled promises, kifu_why "
     "for code intent, and kifu_mark only when the user explicitly asks to mark an idea done/dismissed/open.\n"
     "- Session distillation & cross-session consolidation (when the user asks to analyze/sync/organize sessions):\n"
     "  1. Call kifu_ingest_status to see pending_sessions, pending_links, and the target language.\n"
     "  2. Call kifu_pull_pending(limit=3..5) to fetch unanalyzed session digests.\n"
     "  3. Distill each session into threads + decisions + promises following the target language and schema, "
     "then submit via kifu_push_analysis (set analyzer to e.g. 'agent:gemini' or your client name).\n"
-    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links."
+    "  4. Call kifu_pull_links(limit=10) to check multi-session clusters; consolidate and submit via kifu_push_links.\n"
+    "- Archiving the current live conversation directly: when the user asks to archive/save this chat into Kifu, "
+    "call kifu_push_analysis directly (do NOT call kifu_ingest_status or kifu_pull_pending first) with a descriptive "
+    "session_id (e.g. 'gemini-20261205-topic'), optional title/project/turns, and distilled threads/decisions/promises; "
+    "to preserve full conversation details/reports for later retrieval via kifu_session, include the complete key "
+    "prompt/reply turns in turns[] (untruncated). Re-calling kifu_push_analysis with the same session_id updates turns "
+    "and threads in place."
 )
 
 
 def _schema(props, required=()):
     return {"type": "object", "properties": props, "required": list(required)}
+
+
+_READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_WRITE_SAFE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
 
 
 _THREAD_SCHEMA = _schema({
@@ -59,21 +70,36 @@ TOOLS = [
     {"name": "kifu_ideas",
      "description": "Open ideas from the user's earlier coding sessions, most potential first, with loose ends "
                     "and what git shows happened since. Use project='__unassigned__' for unclassified items.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"query": {"type": "string", "description": "words that must all appear"},
                              "project": {"type": "string", "description": "optional project/area filter (or '__unassigned__')"},
                              "scope": {"type": "string", "enum": ["project", "all"], "description": "default project (local) or all (remote)"},
                              "limit": {"type": "integer", "description": "1-20, default 8"}})},
     {"name": "kifu_idea",
      "description": "One idea's trail through sessions: quotes, all loose ends, git activity, resume commands.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"anchor": {"type": "string"}}, ["anchor"])},
     {"name": "kifu_brief",
      "description": "A compact brief to continue an idea in this session: open loose ends, what changed since, "
                     "files to look at. Accepts an anchor or search words.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"idea": {"type": "string", "description": "anchor or words from the title"}}, ["idea"])},
+    {"name": "kifu_session",
+     "description": "Retrieve full archived session content (metadata, complete turns with prompts & replies, "
+                    "distilled threads, and decisions/promises). Pass an exact session_id, or search by query/project/tool.",
+     "annotations": _READ_ONLY,
+     "inputSchema": _schema({
+         "session_id": {"type": "string", "description": "Exact session_id (e.g. from kifu_idea trail or kifu_pull_pending)"},
+         "query": {"type": "string", "description": "Optional keywords to search session titles/turns when session_id is unknown"},
+         "project": {"type": "string", "description": "Optional project filter"},
+         "tool": {"type": "string", "description": "Optional tool filter (gemini, claude, codex, antigravity, etc.)"},
+         "limit_turns": {"type": "integer", "description": "Max turns to return (1-100, default 50)"},
+     })},
     {"name": "kifu_decisions",
      "description": "Decisions made in the user's earlier sessions and why (\"SQLite instead of Postgres, because…\"), "
                     "or what the assistant promised to do later and never did. Use before reversing a design choice, "
                     "or when the user asks why something was done a certain way.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"query": {"type": "string", "description": "words that must all appear"},
                              "kind": {"type": "string", "enum": ["decision", "promise"], "description": "default decision"},
                              "limit": {"type": "integer", "description": "1-30, default 10"}})},
@@ -81,24 +107,31 @@ TOOLS = [
      "description": "Why code exists: for lines of a file, the earlier session and the user's own prompt that "
                     "wrote them, the idea they belonged to, and the commit. Use before changing code whose intent "
                     "is unclear, or when the user asks why something is the way it is.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"file": {"type": "string", "description": "path, absolute or relative to the project"},
                              "start": {"type": "integer"}, "end": {"type": "integer"}}, ["file"])},
     {"name": "kifu_mark",
      "description": "Mark an idea done, dismissed, or open again. Only when the user says so.",
+     "annotations": _WRITE_SAFE,
      "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
                     "multi-session consolidation clusters count, embedding status, and target output language.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({})},
     {"name": "kifu_pull_pending",
      "description": "Fetch unanalyzed session digests (moves/prompts/files) for AI distillation. Recommend limit=3..5 per batch.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"limit": {"type": "integer", "description": "1-10, default 5"},
                              "tool": {"type": "string", "description": "optional tool filter (claude, codex, antigravity, etc.)"},
                              "session_id": {"type": "string", "description": "optional exact session_id to re-fetch"}})},
     {"name": "kifu_push_analysis",
-     "description": "Submit AI-distilled threads, decisions, and promises for one or more pending sessions; "
-                    "automatically embeds threads and rebuilds the Kifu board.",
+     "description": "Submit AI-distilled threads, decisions, and promises for one or more sessions; automatically "
+                    "embeds threads and rebuilds the Kifu board. Also supports directly archiving the current live "
+                    "conversation: if session_id does not exist yet, Kifu automatically creates the parent session "
+                    "record (default tool='gemini').",
+     "annotations": _WRITE_SAFE,
      "inputSchema": _schema({
          "analyzer": {"type": "string", "description": "analyzer tag, e.g. 'agent:gemini' or 'agent:mcp'"},
          "auto_embed": {"type": "boolean", "description": "default true"},
@@ -107,7 +140,21 @@ TOOLS = [
              "type": "array",
              "description": "List of per-session distillation results",
              "items": _schema({
-                 "session_id": {"type": "string"},
+                 "session_id": {"type": "string", "description": "Existing session_id from kifu_pull_pending, or a new id (e.g. 'gemini-20261205-topic') to archive the current chat"},
+                 "title": {"type": "string", "description": "Optional session title when archiving a new chat"},
+                 "project": {"type": "string", "description": "Optional project name (e.g. 'kifu'); omit if unclassified"},
+                 "tool": {"type": "string", "description": "Optional tool name when creating a new session (default 'gemini')"},
+                 "host": {"type": "string", "description": "Optional source/device label (default 'mcp')"},
+                 "started": {"type": "string", "description": "Optional ISO-8601 start timestamp"},
+                 "ended": {"type": "string", "description": "Optional ISO-8601 end timestamp"},
+                 "turns": {
+                     "type": "array",
+                     "description": "Key prompt/reply turns (stored untruncated for full later retrieval via kifu_session; pass full discussion/reports when archiving a chat)",
+                     "items": _schema({
+                         "prompt": {"type": "string"},
+                         "reply": {"type": "string"},
+                     }),
+                 },
                  "threads": {"type": "array", "items": _THREAD_SCHEMA},
                  "decisions": {"type": "array", "items": _NOTE_SCHEMA},
                  "promises": {"type": "array", "items": _NOTE_SCHEMA},
@@ -116,10 +163,12 @@ TOOLS = [
      }, ["analyses"])},
     {"name": "kifu_pull_links",
      "description": "Fetch multi-session thread clusters waiting for cross-session consolidation.",
+     "annotations": _READ_ONLY,
      "inputSchema": _schema({"limit": {"type": "integer", "description": "1-20, default 10"}})},
     {"name": "kifu_push_links",
      "description": "Submit consolidated multi-session ideas (same_idea, title, summary, status, loose_ends, next_step, verdict) "
                     "and rebuild the Kifu board.",
+     "annotations": _WRITE_SAFE,
      "inputSchema": _schema({
          "consolidations": {
              "type": "array",
@@ -195,7 +244,7 @@ def call(name, args, *, remote: bool = False):
                 "analyzer": (args.get("analyzer") or "agent:mcp").strip() or "agent:mcp",
                 "analyses": args.get("analyses"),
             }
-            if "session_id" in args and payload["analyses"] is None:
+            if payload["analyses"] is None and ("session_id" in args or "threads" in args):
                 payload = dict(args)
                 payload.setdefault("analyzer", "agent:mcp")
             res = ingest.ingest_analysis(
@@ -204,6 +253,7 @@ def call(name, args, *, remote: bool = False):
                 auto_embed=bool(args.get("auto_embed", True)),
                 auto_link=bool(args.get("auto_link", True)),
                 link_backend="agent",
+                create_missing=bool(args.get("create_missing", True)),
             )
             _invalidate_server_cache()
             return res
@@ -217,6 +267,9 @@ def call(name, args, *, remote: bool = False):
             res = ingest.ingest_links(con, {"consolidations": args.get("consolidations")})
             _invalidate_server_cache()
             return res
+
+        if name == "kifu_session":
+            return _session_detail(con, args)
 
         if name == "kifu_why":
             return _why(con, args)
@@ -273,6 +326,122 @@ def call(name, args, *, remote: bool = False):
             _invalidate_server_cache()
             return {"anchor": line["anchor"], "title": line["title"], "mark": state}
         raise ValueError(f"unknown tool {name}")
+
+
+def _session_detail(con, args):
+    """kifu_session: fetch full stored turns, threads, and notes for one session (by exact id or search)."""
+    sid = (args.get("session_id") or "").strip()
+    query = (args.get("query") or "").strip()
+    project = (args.get("project") or "").strip()
+    tool = (args.get("tool") or "").strip()
+    limit_turns = max(1, min(int(args.get("limit_turns") or 50), 100))
+
+    row = None
+    if sid:
+        row = con.execute(
+            """SELECT s.*, COALESCE(sp.project, s.project) AS effective_project
+               FROM sessions s LEFT JOIN session_projects sp ON sp.session_id=s.id
+               WHERE s.id=?""",
+            (sid,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"session not found: {sid}")
+    else:
+        sql = """SELECT s.*, COALESCE(sp.project, s.project) AS effective_project
+                 FROM sessions s LEFT JOIN session_projects sp ON sp.session_id=s.id
+                 WHERE s.automated=0"""
+        params: list = []
+        if project:
+            sql += " AND (COALESCE(sp.project, s.project) = ? OR COALESCE(sp.project, s.project) LIKE ?)"
+            params.extend([project, f"{project}/%"])
+        if tool:
+            sql += " AND COALESCE(s.tool, 'claude') = ?"
+            params.append(tool)
+        sql += " ORDER BY s.ended DESC LIMIT 80"
+        candidates = con.execute(sql, params).fetchall()
+        if query:
+            words = query.lower().split()
+            matched = []
+            for c in candidates:
+                hay = f"{c['id']} {c['title'] or ''} {c['ai_title'] or ''} {c['effective_project'] or ''}".lower()
+                if all(w in hay for w in words):
+                    matched.append(c)
+                    continue
+                turn_text = " ".join(
+                    f"{t['prompt'] or ''} {t['reply'] or ''}"
+                    for t in con.execute("SELECT prompt, reply FROM turns WHERE session_id=? LIMIT 20", (c["id"],))
+                ).lower()
+                if all(w in (hay + " " + turn_text) for w in words):
+                    matched.append(c)
+            candidates = matched
+        if not candidates:
+            raise ValueError("no session matches the given criteria")
+        row = candidates[0]
+        if len(candidates) > 1 and not sid:
+            other_matches = [
+                {"session_id": c["id"], "title": c["title"] or c["ai_title"] or "", "project": c["effective_project"],
+                 "tool": c["tool"] or "claude", "ended": c["ended"], "n_turns": c["n_turns"]}
+                for c in candidates[1:6]
+            ]
+        else:
+            other_matches = []
+    if sid:
+        other_matches = []
+
+    turns = [
+        {
+            "idx": t["idx"],
+            "ts": t["ts"],
+            "prompt": t["prompt"] or "",
+            "reply": t["reply"] or "",
+            "files": json.loads(t["files"] or "[]"),
+        }
+        for t in con.execute(
+            "SELECT idx, ts, prompt, reply, files FROM turns WHERE session_id=? ORDER BY idx LIMIT ?",
+            (row["id"], limit_turns),
+        )
+    ]
+    threads = [
+        {
+            "title": t["title"],
+            "kind": t["kind"],
+            "status": t["status"],
+            "summary": t["summary"] or "",
+            "quote": t["quote"] or "",
+            "loose_ends": json.loads(t["loose_ends"] or "[]"),
+            "next_step": t["next_step"] or "",
+        }
+        for t in con.execute(
+            "SELECT title, kind, status, summary, quote, loose_ends, next_step FROM threads WHERE session_id=? ORDER BY id",
+            (row["id"],),
+        )
+    ]
+    notes_rows = [
+        {"kind": n["kind"], "text": n["text"], "because": n["because"] or "", "quote": n["quote"] or ""}
+        for n in con.execute(
+            "SELECT kind, text, because, quote FROM notes WHERE session_id=? ORDER BY id",
+            (row["id"],),
+        )
+    ]
+    out = {
+        "session": {
+            "session_id": row["id"],
+            "title": row["title"] or row["ai_title"] or "",
+            "project": row["effective_project"],
+            "tool": row["tool"] or "claude",
+            "host": row["host"] or "",
+            "started": row["started"],
+            "ended": row["ended"],
+            "n_turns": row["n_turns"],
+        },
+        "turns_returned": len(turns),
+        "turns": turns,
+        "threads": threads,
+        "notes": notes_rows,
+    }
+    if other_matches:
+        out["other_matches"] = other_matches
+    return out
 
 
 def _why(con, args):

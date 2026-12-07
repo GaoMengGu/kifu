@@ -489,13 +489,25 @@ async function inspectSession(sid) {
     const res = await apiFetch(`api/sessions/${encodeURIComponent(sid)}`);
     const s = res.session;
     const cached = S.sessById[s.id];
-    const turnsHtml = (res.turns || []).map(t => `
+    const turnsHtml = (res.turns || []).map((t, i) => {
+      const reply = t.reply || "";
+      const isLong = reply.length > 600;
+      const replyHtml = reply
+        ? (isLong
+            ? `<div class="turn-reply" data-reply-idx="${i}">
+                 <div class="turn-reply-short">${esc(reply.slice(0, 600))}…</div>
+                 <div class="turn-reply-full" hidden>${esc(reply)}</div>
+                 <button type="button" class="btn btn-ghost btn-xs turn-toggle-btn" data-toggle-reply="${i}">展开全文（共 ${reply.length} 字）</button>
+               </div>`
+            : `<div class="turn-reply">${esc(reply)}</div>`)
+        : "";
+      return `
       <div class="turn-box">
         <div class="turn-meta">#${t.idx + 1} · ${esc(fmtDateTime(t.ts))}${t.n_tools ? ` · ${t.n_tools} 次工具调用` : ""}</div>
         <div class="turn-prompt">${esc(t.prompt)}</div>
-        ${t.reply ? `<div class="turn-reply">${esc(t.reply.slice(0, 600))}${t.reply.length > 600 ? "…" : ""}</div>` : ""}
-      </div>
-    `).join("") || '<div class="empty">暂无轮次记录</div>';
+        ${replyHtml}
+      </div>`;
+    }).join("") || '<div class="empty">暂无轮次记录</div>';
     openModal({
       title: `${s.title || s.ai_title || "未命名会话"} (${s.tool || "claude"})`,
       bodyHtml: `<div class="meta u-mt-0">
@@ -505,6 +517,18 @@ async function inspectSession(sid) {
         <span>${esc(fmtDateTime(s.started))}${S.tz ? ` (${esc(S.tz)})` : ""}</span>
       </div>${turnsHtml}`,
       footHtml: `<button type="button" class="btn btn-primary" data-close-modal="1">关闭</button>`,
+      onOpen: () => {
+        $("#modal-body").querySelectorAll("[data-toggle-reply]").forEach(btn => btn.addEventListener("click", () => {
+          const box = btn.closest("[data-reply-idx]");
+          const shortEl = box.querySelector(".turn-reply-short");
+          const fullEl = box.querySelector(".turn-reply-full");
+          const expanded = !fullEl.hidden;
+          fullEl.hidden = expanded;
+          shortEl.hidden = !expanded;
+          const totalLen = fullEl.textContent.length;
+          btn.textContent = expanded ? `展开全文（共 ${totalLen} 字）` : "收起全文";
+        }));
+      },
     });
   } catch (ex) {
     openModal({title: "读取失败", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
