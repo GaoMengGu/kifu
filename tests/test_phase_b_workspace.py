@@ -142,13 +142,54 @@ def test_context_rules_approval_export_and_cli_sync(tmp_path, monkeypatch, capsy
     assert len(ctx_before.json()["promises"]) == 1
     assert len(ctx_before.json()["decisions"]) == 1
 
-    # 2. Preview candidates before importing, then seed and batch-approve
+    # 2. Preview candidates must NOT dump one-off ADR decisions into AGENTS.md;
+    # instead verify cleaned recurring corrections via MCP pull_candidates + batch propose!
+    with db.managed() as dcon:
+        dcon.execute(
+            "INSERT INTO turns (session_id, idx, ts, prompt, reply) VALUES "
+            "('gemini-phaseb-ctx', 10, '2026-04-01T10:00:00Z', '不要为了单次迁移新增一次性开关参数，保持架构克制', '收到'),"
+            "('gemini-phaseb-ctx', 11, '2026-04-01T10:05:00Z', '不要在这里增加临时参数吗？', '说明'),"
+            "('gemini-phaseb-ctx', 12, '2026-04-01T10:06:00Z', '<send_user_message_question_reply>不要这样</send_user_message_question_reply>', '收到')"
+        )
+        dcon.commit()
+
     cand_prev = client.get("/api/approved-rules/candidates-preview", params={"project": "kifu"}, headers=mgmt).json()
-    assert cand_prev["total"] >= 1 and cand_prev["items"][0]["already_exists"] is False
+    assert cand_prev["total"] == 0
+    assert cand_prev["raw_corrections_count"] == 1
+
+    pull_cand = client.post(
+        "/mcp?mode=work",
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kifu_rules", "arguments": {"action": "pull_candidates", "project": "kifu"}}},
+        headers=ing,
+    )
+    assert pull_cand.status_code == 200 and pull_cand.json()["result"]["isError"] is False
+    pulled = json.loads(pull_cand.json()["result"]["content"][0]["text"])
+    assert pulled["total_corrections"] == 1
+    assert "一次性开关参数" in pulled["corrections"][0]["text"]
+
+    batch_prop = client.post(
+        "/mcp?mode=work",
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "kifu_rules",
+                "arguments": {
+                    "action": "propose",
+                    "rules": [
+                        {"rule": "不要为了单次历史迁移引入一次性兼容开关", "scope": "global", "why": "避免遗留技术债"},
+                    ],
+                },
+            },
+        },
+        headers=ing,
+    )
+    assert batch_prop.status_code == 200 and batch_prop.json()["result"]["isError"] is False
+    batch_body = json.loads(batch_prop.json()["result"]["content"][0]["text"])
+    assert batch_body["proposed_count"] == 1 and batch_body["proposed"][0]["status"] == "candidate"
 
     assert client.post("/api/approved-rules/seed", json={"project": "kifu"}, headers=ing).status_code == 401
-    seeded = client.post("/api/approved-rules/seed", json={"project": "kifu"}, headers=mgmt)
-    assert seeded.status_code == 200 and seeded.json()["seeded"] == 1
 
     listed = client.get("/api/approved-rules", headers=mgmt).json()
     assert listed["total"] == 2
@@ -283,13 +324,32 @@ def test_webhook_config_masking_provider_formats_and_test_send(tmp_path, monkeyp
     assert "&timestamp=1700000000000&sign=" in signed_dt
     kind_tg, pay_tg = notify.format_payload("telegram", "https://api.telegram.org/bot123/sendMessage", "T", "B", chat_id="-10099")
     assert kind_tg == "telegram" and pay_tg["chat_id"] == "-10099"
+    assert pay_tg["link_preview_options"] == {"is_disabled": True}
+    assert notify._normalize_target_url("bark", "https://api.day.app/mykey/", "", 1700000000) == "https://api.day.app/mykey"
 
-    # Mock outbound POST and fire test webhook (verify Feishu sign sent & history recorded)
+    # Official vendor JSON error-code verification (catches HTTP 200 silent failures!)
+    assert notify.check_vendor_response("feishu", '{"code":0,"msg":"success"}') is None
+    assert "19021" in (notify.check_vendor_response("feishu", '{"code":19021,"msg":"sign match fail"}') or "")
+    assert notify.check_vendor_response("wecom", '{"errcode":0,"errmsg":"ok"}') is None
+    assert "93000" in (notify.check_vendor_response("wecom", '{"errcode":93000,"errmsg":"invalid"}') or "")
+    assert notify.check_vendor_response("dingtalk", '{"errcode":0,"errmsg":"ok"}') is None
+    assert "310000" in (notify.check_vendor_response("dingtalk", '{"errcode":310000,"errmsg":"sign not match"}') or "")
+    assert notify.check_vendor_response("telegram", '{"ok":true,"result":{}}') is None
+    assert "chat not found" in (notify.check_vendor_response("telegram", '{"ok":false,"description":"Bad Request: chat not found"}') or "")
+    assert notify.check_vendor_response("bark", '{"code":200,"message":"success"}') is None
+    assert "400" in (notify.check_vendor_response("bark", '{"code":400,"message":"device token empty"}') or "")
+
+    # Mock outbound POST: first verify Feishu HTTP 200 business error is caught as 502 error
+    monkeypatch.setattr(notify, "_post_json", lambda url, payload, timeout=10: (200, '{"code":19021,"msg":"sign match fail"}'))
+    fail_res = client.post("/api/webhook/test", headers=mgmt)
+    assert fail_res.status_code == 502 and "19021" in fail_res.json()["detail"]
+
+    # Then verify valid Feishu HTTP 200 code=0 succeeds and records history
     sent_calls = []
 
     def _fake_post(url, payload, timeout=10):
         sent_calls.append((url, payload))
-        return 200, '{"ok":true}'
+        return 200, '{"code":0,"msg":"success"}'
 
     monkeypatch.setattr(notify, "_post_json", _fake_post)
     test_res = client.post("/api/webhook/test", headers=mgmt)
@@ -305,7 +365,7 @@ def test_webhook_config_masking_provider_formats_and_test_send(tmp_path, monkeyp
 
     after = client.get("/api/webhook", headers=mgmt).json()
     assert after["last_status"] == "ok" and after["last_sent"] is not None
-    assert len(after["history"]) == 1 and after["history"][0]["provider"] == "feishu"
+    assert len(after["history"]) == 2 and after["history"][0]["status"] == "ok" and after["history"][1]["status"] == "error"
 
 
 def test_cursor_sqlite_collector_and_web_chat_export_import(tmp_path, monkeypatch):

@@ -173,7 +173,7 @@ def rules_meta(con) -> dict:
 
 
 def preview_rule_candidates(con, *, project: str | None = None, limit: int = 20) -> list[dict]:
-    """Preview selectable candidate rules from recorded decisions and cached `kifu rules` runs (zero LLM calls)."""
+    """Preview genuinely distilled standing rule candidates from `rule_runs` (excludes one-off task decisions/ADRs)."""
     _ensure_table(con)
     existing = {
         (r["rule"].strip().lower(), r["scope"] or "global")
@@ -182,7 +182,6 @@ def preview_rule_candidates(con, *, project: str | None = None, limit: int = 20)
     out: list[dict] = []
     seen: set[tuple[str, str]] = set()
 
-    # 1. Cached recurring-correction suggestions from `rule_runs`, if present
     try:
         rr = con.execute("SELECT result FROM rule_runs ORDER BY created DESC LIMIT 1").fetchone()
     except Exception:
@@ -206,44 +205,44 @@ def preview_rule_candidates(con, *, project: str | None = None, limit: int = 20)
             out.append({
                 "rule": text,
                 "scope": sc,
-                "why": (item.get("why") or "源自高频重复纠正").strip(),
+                "why": (item.get("why") or "源自跨会话重复纠正提炼").strip(),
                 "source": "recurring",
                 "ts": "",
                 "already_exists": key in existing,
             })
-
-    # 2. Recent recorded decisions from `notes`
-    sql = """SELECT n.ts, n.text, n.because, COALESCE(sp.project, s.project) AS proj
-             FROM notes n JOIN sessions s ON s.id = n.session_id
-             LEFT JOIN session_projects sp ON sp.session_id = s.id
-             WHERE n.kind = 'decision'"""
-    params: list = []
-    if project:
-        sql += " AND (COALESCE(sp.project, s.project) = ? OR COALESCE(sp.project, s.project) LIKE ?)"
-        params.extend([project, f"{project}/%"])
-    sql += " ORDER BY n.ts DESC LIMIT ?"
-    params.append(max(1, min(limit, 50)))
-    for row in con.execute(sql, params).fetchall():
-        text = (row["text"] or "").strip()
-        if not text:
-            continue
-        area = area_of(row["proj"] or "")
-        sc = f"project:{area}" if area and area not in ("?", "~") else "global"
-        key = (text.lower(), sc)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({
-            "rule": text,
-            "scope": sc,
-            "why": (row["because"] or "源自历史会话决策记录").strip(),
-            "source": "decision",
-            "ts": (row["ts"] or "")[:10],
-            "already_exists": key in existing,
-        })
-        if len(out) >= limit:
-            break
+            if len(out) >= limit:
+                break
     return out
+
+
+def pull_correction_candidates(con, *, project: str | None = None, limit: int = 80) -> dict:
+    """Return cleaned recurring user correction prompts so an external MCP Agent can distill real AGENTS.md rules."""
+    from . import config, rules
+
+    _ensure_table(con)
+    raw = rules.candidates(con, limit=max(10, min(limit * 2, 200)))
+    if project:
+        proj_low = project.strip().lower()
+        raw = [c for c in raw if area_of(c.get("project") or "").lower() == proj_low or (c.get("project") or "").lower() == proj_low]
+    selected = raw[: max(1, min(limit, 120))]
+    existing_rules = [
+        {"rule": r["rule"], "scope": r["scope"], "status": r["status"]}
+        for r in list_rules(con, status="approved,candidate", scope=project, check_paths=False)
+    ]
+    return {
+        "language": config.get().language,
+        "total_corrections": len(selected),
+        "existing_rules": existing_rules,
+        "corrections": selected,
+        "instructions": (
+            "Distill ONLY reusable, lasting coding/workflow/communication rules suitable for AGENTS.md or global rules "
+            "that recur or clearly express a standing preference. STRICTLY EXCLUDE one-off task decisions, bug reports, "
+            "questions, temporary deployment choices, or project-specific feature specs. Classify scope conservatively: "
+            "use 'global' ONLY for cross-project personal habits (e.g. PR format, privacy, zero-tech-debt); use "
+            "'project:<name>' for repository-specific engineering rules. Submit distilled candidates via "
+            "kifu_rules(action='propose', rules=[...]) for human approval."
+        ),
+    }
 
 
 def batch_rules(con, *, action: str, ids: list[int] | None = None, status_filter: str | None = None) -> dict:

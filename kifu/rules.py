@@ -74,6 +74,28 @@ Only groups with at least {min_times} messages. Existing rules:
 JSON only."""
 
 
+_INJECTED_PREFIXES = (
+    "<send_user_message_question_reply",
+    "<system-reminder>",
+    "time sampled while preparing",
+    "<skill_content",
+)
+_RHETORICAL_CORRECTION = re.compile(
+    r"(?:为什么又|怎么又|说了多少次|以后都|今后|每次都|下次别|下次不要|记住|请记住|"
+    r"\b(?:why did you|why do you|why are you|how often|from now on|remember to|keep in mind)\b)",
+    re.I,
+)
+
+
+def _is_pure_question(text: str) -> bool:
+    s = text.strip()
+    if "吗？" in s or "吗?" in s or "要不要" in s or "是否需要" in s or "是不是必须" in s:
+        return True
+    if s.endswith(("?", "？")) and not _RHETORICAL_CORRECTION.search(s):
+        return True
+    return False
+
+
 def candidates(con, limit=MAX_CANDIDATES):
     rows = con.execute("""SELECT t.session_id, t.idx, t.ts, t.prompt, s.project, s.tool FROM turns t
                           JOIN sessions s ON s.id=t.session_id
@@ -82,9 +104,12 @@ def candidates(con, limit=MAX_CANDIDATES):
     out, seen = [], set()
     for r in rows:
         text = " ".join(r["prompt"].split())
-        if text.lower() in seen or not CUE.search(text[:300]):
+        low = text.lower()
+        if low.startswith(_INJECTED_PREFIXES):
             continue
-        seen.add(text.lower())
+        if low in seen or not CUE.search(text[:300]) or _is_pure_question(text[:300]):
+            continue
+        seen.add(low)
         out.append({"session": r["session_id"], "turn": r["idx"], "ts": r["ts"], "project": r["project"],
                     "tool": r["tool"] or "claude", "text": text[:300]})
         if len(out) == limit:

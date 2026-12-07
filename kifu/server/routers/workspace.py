@@ -49,14 +49,15 @@ def list_rules(
     return {"total": len(items), "items": items, **meta}
 
 
-@router.get("/api/approved-rules/candidates-preview", summary="Preview selectable candidate rules from decisions & recurring corrections")
+@router.get("/api/approved-rules/candidates-preview", summary="Preview distilled standing rule candidates from `kifu rules` runs")
 def preview_rule_candidates(
     project: str | None = Query(None),
     limit: int = Query(20, ge=1, le=50),
 ):
     with managed_con() as c:
         items = knowledge.preview_rule_candidates(c, project=project, limit=limit)
-    return {"total": len(items), "items": items}
+        corr = knowledge.pull_correction_candidates(c, project=project, limit=30)
+    return {"total": len(items), "items": items, "raw_corrections_count": corr["total_corrections"]}
 
 
 @router.post("/api/approved-rules/batch", summary="Batch approve, dismiss, mark stale, or delete rules")

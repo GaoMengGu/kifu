@@ -250,22 +250,28 @@ async function renderSettingsSchedule(container) {
             <span>启用定时推送</span>
           </label>
         </div>
-        <div class="settings-desc">每次定时整理结束后自动推送摘要，支持飞书/钉钉 HMAC-SHA256 加签、企业微信 Markdown、Telegram <code>chat_id</code>、Bark 跳转与通用 JSON。</div>
+        <div class="settings-desc">每次定时整理结束后自动推送摘要，已适配飞书 / 企业微信 / 钉钉 / Bark / Telegram 官方协议并校验业务错误码（拦截 HTTP 200 假成功）。</div>
 
         <div class="sched-grid">
           <div class="sched-field">
             <label for="wh-provider">推送通道</label>
             <select id="wh-provider">
               <option value="auto" ${wh.provider === "auto" ? "selected" : ""}>自动识别${wh.url_configured && wh.provider === "auto" ? `（当前：${esc(wh.detected_provider)}）` : ""}</option>
-              <option value="feishu" ${wh.provider === "feishu" ? "selected" : ""}>飞书机器人（支持加签 Secret）</option>
-              <option value="wecom" ${wh.provider === "wecom" ? "selected" : ""}>企业微信机器人（Markdown）</option>
-              <option value="dingtalk" ${wh.provider === "dingtalk" ? "selected" : ""}>钉钉机器人（支持加签 Secret）</option>
-              <option value="bark" ${wh.provider === "bark" ? "selected" : ""}>Bark（支持点击直达看板）</option>
-              <option value="telegram" ${wh.provider === "telegram" ? "selected" : ""}>Telegram Bot（需填 Chat ID）</option>
+              <option value="feishu" ${wh.provider === "feishu" ? "selected" : ""}>飞书自定义机器人（支持加签 Secret）</option>
+              <option value="wecom" ${wh.provider === "wecom" ? "selected" : ""}>企业微信群机器人（Markdown）</option>
+              <option value="dingtalk" ${wh.provider === "dingtalk" ? "selected" : ""}>钉钉自定义机器人（支持加签 Secret）</option>
+              <option value="bark" ${wh.provider === "bark" ? "selected" : ""}>Bark（JSON POST · 点击直达看板）</option>
+              <option value="telegram" ${wh.provider === "telegram" ? "selected" : ""}>Telegram Bot API（需填 Chat ID）</option>
               <option value="generic" ${wh.provider === "generic" ? "selected" : ""}>通用 JSON Webhook</option>
             </select>
           </div>
           <div class="sched-field">
+            <label for="wh-top-ideas">摘要列出 Top 想法条数</label>
+            <select id="wh-top-ideas">
+              ${[1, 2, 3, 5, 8].map(n => `<option value="${n}" ${Number(wh.top_ideas || 3) === n ? "selected" : ""}>最多 ${n} 条</option>`).join("")}
+            </select>
+          </div>
+          <div class="sched-field is-full">
             <label for="wh-url">Webhook 地址${wh.url_configured ? "（留空保持已保存地址）" : ""}</label>
             <input id="wh-url" type="url" placeholder="${wh.url_configured ? esc(wh.url_masked) : "https://open.feishu.cn/open-apis/bot/v2/hook/..."}" autocomplete="off">
           </div>
@@ -274,20 +280,16 @@ async function renderSettingsSchedule(container) {
             <input id="wh-secret" type="password" placeholder="${wh.secret_configured ? "已保存密钥（留空保持不变）" : "未启用加签可留空"}" autocomplete="new-password">
           </div>
           <div class="sched-field" id="wh-chatid-wrap">
-            <label for="wh-chatid">Telegram Chat ID（用户/群组 ID）</label>
+            <label for="wh-chatid">Telegram Chat ID（必填）</label>
             <input id="wh-chatid" type="text" value="${esc(wh.chat_id || "")}" placeholder="如 123456789 或 -100xxxx">
           </div>
           <div class="sched-field">
             <label for="wh-public-url">点击跳转看板地址（可选）</label>
             <input id="wh-public-url" type="url" value="${esc(wh.public_url || "")}" placeholder="留空默认使用服务端 KIFU_PUBLIC_URL">
           </div>
-          <div class="sched-field">
-            <label for="wh-top-ideas">优先列出 Top 想法条数</label>
-            <select id="wh-top-ideas">
-              ${[1, 2, 3, 5, 8].map(n => `<option value="${n}" ${Number(wh.top_ideas || 3) === n ? "selected" : ""}>最多 ${n} 条</option>`).join("")}
-            </select>
-          </div>
         </div>
+
+        <div class="wh-hint" id="wh-channel-hint"></div>
 
         <div class="wh-checks">
           <label class="toggle-chip"><input type="checkbox" id="wh-sec-ideas" ${sec.ideas ? "checked" : ""}><span>待继续想法</span></label>
@@ -296,6 +298,13 @@ async function renderSettingsSchedule(container) {
           <label class="toggle-chip"><input type="checkbox" id="wh-sec-pending" ${sec.pending ? "checked" : ""}><span>待提炼队列</span></label>
           <label class="toggle-chip"><input type="checkbox" id="wh-only-actionable" ${wh.only_when_actionable ? "checked" : ""}><span>无待办时静默不发</span></label>
         </div>
+
+        <div class="sched-status-box">
+          <div><span>推送状态</span><b>${wh.enabled ? "已启用" : "未启用"}</b></div>
+          <div><span>当前识别通道</span><b>${esc(wh.url_configured ? (wh.detected_provider || wh.provider) : "未配置地址")}</b></div>
+          <div><span>上次推送</span><b>${wh.last_sent ? `${esc(fmtDateTime(wh.last_sent))} (${wh.last_status === "ok" ? "成功" : "失败"})` : "尚未推送"}</b></div>
+        </div>
+        ${wh.last_error ? `<div class="auth-error u-mt-8">上次错误：${esc(wh.last_error)}</div>` : ""}
 
         <div class="wh-preview-box" id="wh-preview-box">
           <div class="u-muted-sm">正在加载推送内容实时预览…</div>
@@ -319,17 +328,54 @@ async function renderSettingsSchedule(container) {
       $("#sched-daily-wrap").hidden = !isDaily;
     });
 
+    const whGuides = {
+      feishu: {
+        ph: "https://open.feishu.cn/open-apis/bot/v2/hook/<hook_id>",
+        html: "<b>飞书配置</b>：群设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址。安全设置推荐开启「签名校验」并把密钥填到下方 <code>Secret</code>（或自定义关键词添加 <code>Kifu</code>）；返回体校验 <code>code === 0</code>。",
+      },
+      wecom: {
+        ph: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>",
+        html: "<b>企业微信配置</b>：群设置 → 群机器人 → 添加机器人，复制带 <code>key=</code> 的 Webhook 地址。采用原生 <code>markdown</code> 格式推送，无需加签密钥；返回体校验 <code>errcode === 0</code>。",
+      },
+      dingtalk: {
+        ph: "https://oapi.dingtalk.com/robot/send?access_token=<token>",
+        html: "<b>钉钉配置</b>：群设置 → 机器人 → 自定义机器人，复制带 <code>access_token=</code> 的地址。安全设置勾选「加签」并把 <code>SEC...</code> 填入下方 <code>Secret</code>（或关键词填 <code>Kifu</code>）；发送时自动附加毫秒级 <code>timestamp</code> 与 <code>sign</code>，校验 <code>errcode === 0</code>。",
+      },
+      bark: {
+        ph: "https://api.day.app/<device_key>",
+        html: "<b>Bark 配置</b>：复制 Bark App 里的设备地址（或自建 Bark 服务端根地址 + <code>/&lt;device_key&gt;</code>，末尾斜杠自动去除）。以 JSON POST 发送，填写看板地址后点击推送可直达，校验 <code>code === 200</code>。",
+      },
+      telegram: {
+        ph: "https://api.telegram.org/bot<BOT_TOKEN>/sendMessage",
+        html: "<b>Telegram 配置</b>：向 <code>@BotFather</code> 申请 Token 拼接 <code>/sendMessage</code>，并务必填写下方 <code>Chat ID</code>（可用 <code>@userinfobot</code> 或 <code>getUpdates</code> 查询）；采用 Bot API 7+ <code>link_preview_options</code>，校验 <code>ok === true</code>。",
+      },
+      generic: {
+        ph: "https://hooks.example.com/kifu-digest",
+        html: "<b>通用 JSON Webhook</b>：以 <code>POST application/json</code> 发送 <code>{event, title, body, digest}</code>，适合接入 n8n、Make、Home Assistant 或自建通知脚本。",
+      },
+      auto: {
+        ph: "粘贴飞书 / 企业微信 / 钉钉 / Bark / Telegram 或自定义 Webhook 地址",
+        html: "<b>自动识别</b>：根据 Webhook 域名自动匹配飞书、企业微信、钉钉、Bark、Telegram 或通用 JSON 协议，也可在「推送通道」手动指定以查看对应配置指引。",
+      },
+    };
+
     const syncWhFields = () => {
       const prov = $("#wh-provider").value;
       const typedUrl = $("#wh-url").value.trim().toLowerCase();
       const eff = prov === "auto"
         ? (typedUrl.includes("api.telegram.org") ? "telegram"
           : (typedUrl.includes("feishu") || typedUrl.includes("larksuite")) ? "feishu"
+          : typedUrl.includes("qyapi.weixin.qq.com") ? "wecom"
           : typedUrl.includes("dingtalk") ? "dingtalk"
-          : (wh.detected_provider || "auto"))
+          : typedUrl.includes("api.day.app") ? "bark"
+          : (wh.url_configured ? (wh.detected_provider || "auto") : "auto"))
         : prov;
       $("#wh-chatid-wrap").hidden = eff !== "telegram";
       $("#wh-secret-wrap").hidden = !["auto", "feishu", "dingtalk"].includes(eff);
+      const guide = whGuides[eff] || whGuides.auto;
+      const hintEl = $("#wh-channel-hint");
+      if (hintEl) hintEl.innerHTML = guide.html;
+      if (!wh.url_configured) $("#wh-url").placeholder = guide.ph;
     };
     syncWhFields();
 
@@ -544,7 +590,7 @@ async function renderSettingsRules(container) {
                 </div>` : ""}
             </div>`;
         }).join("")
-      : '<div class="u-muted-pad">当前筛选条件下暂无规则。可下方新增，或点击「从历史决策 / 纠正挑选导入」。</div>';
+      : '<div class="u-muted-pad">当前筛选条件下暂无规则。可下方手动新增，或点击「AI 提炼 / 导入候选规则」让已接入的 MCP Agent 从反复纠正中提炼长期规范（单次项目决策 ADR 保留在 Obsidian 导出的 Decisions.md，不混入 AGENTS.md）。</div>';
 
     container.innerHTML = `
       <div class="settings-card">
@@ -580,7 +626,7 @@ async function renderSettingsRules(container) {
           <div class="u-row-wrap u-mt-8">
             <button type="submit" class="btn btn-primary btn-xs" data-add-mode="approved">新增并直接批准</button>
             <button type="button" class="btn btn-ghost btn-xs" id="btn-add-candidate">存为待审批候选</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-picker">${st.showPicker ? "收起候选挑选器" : "从历史决策 / 纠正挑选导入…"}</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-picker">${st.showPicker ? "收起提炼与候选面板" : "AI 提炼 / 导入候选规则…"}</button>
           </div>
         </form>
 
@@ -664,11 +710,11 @@ async function renderSettingsRules(container) {
     };
     refreshExportPreview();
 
-    // ---- Candidate Picker (from Decisions + Recurring Corrections) ----
+    // ---- AI Rule Distillation (via MCP) & Distilled Candidate Picker ----
     const loadPicker = async () => {
       const slot = $("#cand-picker-slot");
       if (!slot || slot.hidden) return;
-      slot.innerHTML = '<div class="cand-picker"><div class="u-muted-sm">正在扫描历史决策与高频纠正…</div></div>';
+      slot.innerHTML = '<div class="cand-picker"><div class="u-muted-sm">正在扫描历史反复纠正线索与已提炼候选…</div></div>';
       try {
         const proj = st.scope.startsWith("project:") ? st.scope.slice(8) : "";
         const p = new URLSearchParams({limit: "25"});
@@ -676,14 +722,14 @@ async function renderSettingsRules(container) {
         const data = await apiFetch(`api/approved-rules/candidates-preview?${p.toString()}`);
         if (!slot.isConnected) return;
         const fresh = (data.items || []).filter(x => !x.already_exists);
-        if (!fresh.length) {
-          slot.innerHTML = '<div class="cand-picker"><div class="u-muted-sm">当前没有未导入的新决策或重复纠正候选。</div></div>';
-          return;
-        }
-        slot.innerHTML = `
-          <div class="cand-picker">
-            <div class="u-row-between">
-              <b>勾选要导入的条目（共 ${fresh.length} 条未导入）</b>
+        const corrCount = Number(data.raw_corrections_count || 0);
+        const scopeHint = proj ? `, project="${proj}"` : "";
+        const mcpPrompt = `请调用 Kifu MCP 工具 kifu_rules(action="pull_candidates"${scopeHint}) 读取近期清洗后的用户纠正与偏好线索。只提炼可长期复用、真正适合写入 AGENTS.md 或全局规范的工程/协作规则（严格剔除单次任务决策 ADR、临时部署选择、Bug 排查记录与纯提问），审慎区分 global（仅跨项目通用习惯）与 project:<名称>（单项目约束），调用 kifu_rules(action="propose", rules=[...]) 提交到 Kifu 待审批池供我审核，不要直接改写本地规则文件。`;
+
+        const distilledHtml = fresh.length
+          ? `
+            <div class="u-row-between u-mt-8">
+              <b>已提炼的候选规则（共 ${fresh.length} 条未导入）</b>
               <div class="u-row-wrap">
                 <button type="button" class="btn btn-ghost btn-xs" id="cand-sel-all">全选</button>
                 <button type="button" class="btn btn-ghost btn-xs" id="cand-import-cand">导入为待审批</button>
@@ -695,35 +741,48 @@ async function renderSettingsRules(container) {
                 <label class="cand-item">
                   <input type="checkbox" data-cand-idx="${idx}" checked>
                   <div>
-                    <div><span class="chip">${esc(c.scope)}</span> <span class="u-muted-sm">${esc(c.source === "recurring" ? "高频纠正" : `决策 ${c.ts}`)}</span></div>
+                    <div><span class="chip">${esc(c.scope)}</span> <span class="u-muted-sm">已提炼规范</span></div>
                     <div class="rule-text">${esc(c.rule)}</div>
                     ${c.why ? `<div class="proj-sub">${esc(c.why)}</div>` : ""}
                   </div>
                 </label>`).join("")}
+            </div>`
+          : `<div class="u-muted-sm u-mt-8">当前没有待导入的本地提炼结果。发送上方指令给任意已接入 Kifu MCP 的 Agent 提炼后，候选规范会自动出现在本页「待审批」队列中；单次项目决策（ADR）仍保留在 Obsidian 导出的 <code>Decisions.md</code>，不会污染 <code>AGENTS.md</code>。</div>`;
+
+        slot.innerHTML = `
+          <div class="cand-picker">
+            <div class="u-row-between">
+              <b>通过已接入 MCP Agent 零成本提炼长期规范</b>
+              <span class="chip">已清洗纠正线索：${corrCount} 条</span>
             </div>
+            <div class="u-muted-sm u-mt-8">复用你自己的订阅制 AI（Gemini / DSH / Claude / Codex 等，不消耗服务端 API），点击下方指令复制后发给 Agent 即可：</div>
+            <pre class="hub-code" data-copy>${esc(mcpPrompt)}</pre>
+            ${distilledHtml}
           </div>
         `;
-        $("#cand-sel-all").addEventListener("click", () => {
-          const boxes = [...slot.querySelectorAll("[data-cand-idx]")];
-          const allChecked = boxes.every(b => b.checked);
-          boxes.forEach(b => { b.checked = !allChecked; });
-        });
-        const importSelected = async targetStatus => {
-          const picked = [...slot.querySelectorAll("[data-cand-idx]:checked")].map(b => fresh[Number(b.dataset.candIdx)]);
-          if (!picked.length) { toast("请至少勾选一条", "error"); return; }
-          try {
-            for (const c of picked) {
-              await send("POST", "api/approved-rules", {
-                rule: c.rule, scope: c.scope, why: c.why, source: c.source, status: targetStatus,
-              });
-            }
-            st.showPicker = false;
-            toast(`已导入 ${picked.length} 条规则`, "ok");
-            renderSettingsRules(container);
-          } catch (ex) { toast("导入失败：" + ex.message, "error"); }
-        };
-        $("#cand-import-cand").addEventListener("click", () => importSelected("candidate"));
-        $("#cand-import-app").addEventListener("click", () => importSelected("approved"));
+        if (fresh.length) {
+          $("#cand-sel-all").addEventListener("click", () => {
+            const boxes = [...slot.querySelectorAll("[data-cand-idx]")];
+            const allChecked = boxes.every(b => b.checked);
+            boxes.forEach(b => { b.checked = !allChecked; });
+          });
+          const importSelected = async targetStatus => {
+            const picked = [...slot.querySelectorAll("[data-cand-idx]:checked")].map(b => fresh[Number(b.dataset.candIdx)]);
+            if (!picked.length) { toast("请至少勾选一条", "error"); return; }
+            try {
+              for (const c of picked) {
+                await send("POST", "api/approved-rules", {
+                  rule: c.rule, scope: c.scope, why: c.why, source: c.source, status: targetStatus,
+                });
+              }
+              st.showPicker = false;
+              toast(`已导入 ${picked.length} 条规则`, "ok");
+              renderSettingsRules(container);
+            } catch (ex) { toast("导入失败：" + ex.message, "error"); }
+          };
+          $("#cand-import-cand").addEventListener("click", () => importSelected("candidate"));
+          $("#cand-import-app").addEventListener("click", () => importSelected("approved"));
+        }
       } catch (ex) {
         if (slot.isConnected) slot.innerHTML = `<div class="cand-picker"><div class="auth-error">${esc(ex.message)}</div></div>`;
       }

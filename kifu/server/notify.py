@@ -238,7 +238,7 @@ def format_payload(
             payload["url"] = jump_url
         return kind, payload
     if kind == "telegram":
-        payload = {"text": f"{title}\n\n{body}", "disable_web_page_preview": True}
+        payload = {"text": f"{title}\n\n{body}", "link_preview_options": {"is_disabled": True}}
         if chat_id:
             payload["chat_id"] = chat_id
         return kind, payload
@@ -348,6 +348,45 @@ def preview_digest(con, *, overrides: dict | None = None) -> dict:
     }
 
 
+def check_vendor_response(kind: str, raw_body: str) -> str | None:
+    """Validate vendor JSON status fields because Feishu/WeCom/DingTalk return HTTP 200 even on auth/sign errors."""
+    text = (raw_body or "").strip()
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if kind == "feishu":
+        code = data.get("code")
+        if code is None:
+            code = data.get("StatusCode")
+        if code is not None and int(code) != 0:
+            return f"Feishu error {code}: {data.get('msg') or data.get('StatusMessage') or 'unknown'}"
+    elif kind in ("wecom", "dingtalk"):
+        errcode = data.get("errcode")
+        if errcode is not None and int(errcode) != 0:
+            return f"{kind} error {errcode}: {data.get('errmsg') or 'unknown'}"
+    elif kind == "telegram":
+        if data.get("ok") is False:
+            return f"Telegram error: {data.get('description') or 'unknown'}"
+    elif kind == "bark":
+        code = data.get("code")
+        if code is not None and int(code) != 200:
+            return f"Bark error {code}: {data.get('message') or 'unknown'}"
+    return None
+
+
+def _normalize_target_url(kind: str, url: str, secret: str, now_ts: float) -> str:
+    if kind == "dingtalk" and secret:
+        return _dingtalk_signed_url(url, secret, int(now_ts * 1000))
+    if kind == "bark":
+        return url.rstrip("/")
+    return url
+
+
 def _post_json(url: str, payload: dict, timeout: int = 10) -> tuple[int, str]:
     req = urllib.request.Request(
         url,
@@ -356,7 +395,7 @@ def _post_json(url: str, payload: dict, timeout: int = 10) -> tuple[int, str]:
         headers={"Content-Type": "application/json", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return getattr(resp, "status", 200), resp.read(512).decode("utf-8", errors="replace")
+        return getattr(resp, "status", 200), resp.read(1024).decode("utf-8", errors="replace")
 
 
 def send_digest(con, *, trigger: str = "schedule", job_status: str = "done", force: bool = False) -> dict:
@@ -395,13 +434,17 @@ def send_digest(con, *, trigger: str = "schedule", job_status: str = "done", for
     if kind == "telegram" and not chat_id:
         return {"sent": False, "skipped": False, "provider": kind, "status": "error", "error": "Telegram 通道需要填写 chat_id"}
 
-    target_url = _dingtalk_signed_url(url, secret, int(now_ts * 1000)) if (kind == "dingtalk" and secret) else url
+    target_url = _normalize_target_url(kind, url, secret, now_ts)
     now = _now_iso()
     status_str = "ok"
     err_msg = None
     http_code = None
     try:
-        http_code, _ = _post_json(target_url, payload, timeout=10)
+        http_code, resp_body = _post_json(target_url, payload, timeout=10)
+        vendor_err = check_vendor_response(kind, resp_body)
+        if vendor_err:
+            status_str = "error"
+            err_msg = vendor_err
     except urllib.error.HTTPError as exc:
         status_str = "error"
         http_code = exc.code

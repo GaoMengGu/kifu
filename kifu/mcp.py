@@ -149,13 +149,19 @@ TOOLS = [
      "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "parked", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
     {"name": "kifu_rules",
-     "description": "List human-approved coding rules or propose a new candidate rule for human approval in Kifu (never auto-approved).",
+     "description": "Manage standing AGENTS.md/global rules: 'list' approved rules, 'pull_candidates' to fetch cleaned recurring user corrections for AI rule distillation, or 'propose' distilled candidate rules (single or batch) for human approval.",
      "annotations": _WRITE_SAFE,
      "inputSchema": _schema({
-         "action": {"type": "string", "enum": ["list", "propose"], "description": "default 'list'"},
+         "action": {"type": "string", "enum": ["list", "pull_candidates", "propose"], "description": "default 'list'"},
          "scope": {"type": "string", "description": "Optional 'global' or project name"},
-         "rule": {"type": "string", "description": "Required when action='propose': one imperative rule sentence"},
-         "why": {"type": "string", "description": "Optional rationale when proposing a rule"},
+         "rule": {"type": "string", "description": "Single imperative standing rule (for action='propose')"},
+         "why": {"type": "string", "description": "Optional rationale for single rule"},
+         "rules": {
+             "type": "array",
+             "description": "Optional batch of {rule, scope, why} items when action='propose'",
+             "items": _schema({"rule": {"type": "string"}, "scope": {"type": "string"}, "why": {"type": "string"}}, ["rule"]),
+         },
+         "limit": {"type": "integer", "description": "Max raw corrections for pull_candidates (default 60)"},
      })},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
@@ -312,7 +318,28 @@ def call(name, args, *, remote: bool = False):
 
         if name == "kifu_rules":
             action = (args.get("action") or "list").strip().lower()
+            if action == "pull_candidates":
+                return knowledge.pull_correction_candidates(
+                    con,
+                    project=args.get("scope") or args.get("project"),
+                    limit=int(args.get("limit") or 60),
+                )
             if action == "propose":
+                batch = args.get("rules")
+                if isinstance(batch, list) and batch:
+                    created_list = [
+                        knowledge.create_rule(
+                            con,
+                            rule=item.get("rule") or "",
+                            scope=item.get("scope") or args.get("scope") or "global",
+                            why=item.get("why") or "",
+                            source="agent:mcp",
+                            status="candidate",
+                        )
+                        for item in batch
+                        if isinstance(item, dict) and (item.get("rule") or "").strip()
+                    ]
+                    return {"proposed_count": len(created_list), "proposed": created_list}
                 created = knowledge.create_rule(
                     con,
                     rule=args.get("rule") or "",

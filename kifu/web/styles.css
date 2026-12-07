@@ -941,6 +941,7 @@ code.cmd:hover { border-color: var(--accent); }
   gap: 10px;
   margin: 10px 0;
 }
+.sched-field.is-full { grid-column: 1 / -1; }
 .sched-field label {
   display: block;
   font-size: 12px;
@@ -948,8 +949,14 @@ code.cmd:hover { border-color: var(--accent); }
   color: var(--ink-soft);
   margin-bottom: 4px;
 }
-.sched-field select, .sched-field input[type="time"], .sched-field input[type="number"] {
+.sched-field select,
+.sched-field input[type="time"],
+.sched-field input[type="number"],
+.sched-field input[type="url"],
+.sched-field input[type="password"],
+.sched-field input[type="text"] {
   width: 100%;
+  box-sizing: border-box;
   font: inherit;
   font-size: 13px;
   color: var(--ink);
@@ -1207,6 +1214,20 @@ table.data th:first-child, table.data td:first-child { text-align: left; }
   flex-wrap: wrap;
   margin-bottom: 10px;
 }
+.rule-toolbar select {
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
+  outline: none;
+}
+.rule-toolbar select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
 .rule-tabs { display: inline-flex; flex-wrap: wrap; gap: 5px; }
 .rule-tab {
   border: 1px solid var(--line);
@@ -1295,9 +1316,9 @@ table.data th:first-child, table.data td:first-child { text-align: left; }
 .cand-picker {
   margin-top: 10px;
   padding: 10px 12px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
+  background: var(--panel);
 }
 .cand-item {
   display: flex;
@@ -1314,7 +1335,7 @@ table.data th:first-child, table.data td:first-child { text-align: left; }
   padding: 10px 12px;
   max-height: 220px;
   overflow: auto;
-  background: var(--bg-subtle);
+  background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1322,20 +1343,40 @@ table.data th:first-child, table.data td:first-child { text-align: left; }
   word-break: break-word;
   color: var(--ink-soft);
 }
+.wh-hint {
+  margin: 6px 0 10px;
+  padding: 8px 11px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+.wh-hint code { font-size: 11.5px; }
 .wh-checks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .wh-preview-box {
   margin-top: 10px;
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: var(--bg-subtle);
+  background: var(--panel);
 }
-.wh-preview-title { font-weight: 600; font-size: 13px; margin-bottom: 4px; color: var(--ink); }
+.wh-preview-box details { margin-top: 8px; }
+.wh-preview-box details summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+}
+.wh-preview-title { font-weight: 600; font-size: 13px; margin: 4px 0; color: var(--ink); }
 .wh-preview-body { font-size: 12.5px; white-space: pre-wrap; color: var(--ink-soft); line-height: 1.5; }
 .wh-history { margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .wh-hist-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); }
 .wh-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; background: var(--ok); }
 .wh-dot.is-err { background: var(--danger); }
+.settings-card .hub-code { background: var(--panel); }
 
 /* ---- Modal, OS Tabs & Mobile Action Sheet ---- */
 .modal-backdrop {
