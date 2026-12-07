@@ -189,7 +189,7 @@ def cmd_redact(args, con):
 
 def cmd_mcp(args, con):
     from . import mcp
-    mcp.serve()
+    mcp.serve(mode=getattr(args, "mode", "all"))
 
 
 def cmd_brief(args, con):
@@ -349,7 +349,9 @@ def main(argv=None):
     s.add_argument("dir")
     sub.add_parser("config", help="print the effective settings")
     sub.add_parser("redact", help="remove secrets from a database filled before redaction existed")
-    sub.add_parser("mcp", help="MCP server over stdio, for Claude Code")
+    s = sub.add_parser("mcp", help="MCP server over stdio, for Claude Code")
+    s.add_argument("--mode", choices=["all", "work", "ingest"], default="all",
+                   help="Tool preset: all (12 tools), work (7 daily tools), or ingest (5 distillation tools)")
     s = sub.add_parser("reclassify", help="move private conversation out of the ideas (chat tools by default)")
     s.add_argument("--tool", action="append", help="tool to review, repeatable (default: tools weighted below 1)")
     s.add_argument("--backend", choices=sorted(analyze.BACKENDS))

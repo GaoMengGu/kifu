@@ -329,8 +329,8 @@ def _verify_token(token: str | None, expected_type: str) -> dict | None:
 
 
 def _audience_matches(aud: str, expected_resource: str) -> bool:
-    a = (aud or "").strip().rstrip("/")
-    e = (expected_resource or "").strip().rstrip("/")
+    a = (aud or "").split("?", 1)[0].strip().rstrip("/")
+    e = (expected_resource or "").split("?", 1)[0].strip().rstrip("/")
     if not a or not e:
         return True
     return a == e or e.startswith(a + "/") or a.startswith(e + "/")

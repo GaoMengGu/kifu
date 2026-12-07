@@ -889,3 +889,119 @@ def test_same_session_threads_do_not_merge_and_kifu_session_returns_full_turns(t
     assert miss.json()["result"]["isError"] is True
 
 
+def test_mcp_modes_work_ingest_all_and_parked_mark_calibration(tmp_path, monkeypatch):
+    from kifu import oauth
+    from kifu import report as kifu_report
+
+    _setup_env(tmp_path, monkeypatch)
+    client = TestClient(api.app, base_url="http://127.0.0.1")
+    mcp_headers = {"Authorization": "Bearer ingest-only-key"}
+    web_headers = {"Authorization": "Bearer super-secret-kifu-key"}
+
+    # 1. Verify /mcp mode presets (all=12, work=7, ingest=5, invalid=400)
+    r_all = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=mcp_headers)
+    assert r_all.status_code == 200
+    assert len(r_all.json()["result"]["tools"]) == 12
+
+    r_work = client.post("/mcp?mode=work", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=mcp_headers)
+    assert r_work.status_code == 200
+    work_tools = r_work.json()["result"]["tools"]
+    assert [t["name"] for t in work_tools] == [
+        "kifu_ideas",
+        "kifu_idea",
+        "kifu_brief",
+        "kifu_session",
+        "kifu_decisions",
+        "kifu_why",
+        "kifu_mark",
+    ]
+    assert len(json.dumps(work_tools, ensure_ascii=False)) < 5000
+
+    # Ingest tool rejected cleanly in work mode
+    blocked = client.post(
+        "/mcp?mode=work",
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kifu_pull_pending", "arguments": {}}},
+        headers=mcp_headers,
+    )
+    assert blocked.status_code == 200 and blocked.json()["result"]["isError"] is True
+
+    r_ingest = client.post("/mcp?mode=ingest", json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"}, headers=mcp_headers)
+    assert r_ingest.status_code == 200
+    assert [t["name"] for t in r_ingest.json()["result"]["tools"]] == [
+        "kifu_ingest_status",
+        "kifu_pull_pending",
+        "kifu_push_analysis",
+        "kifu_pull_links",
+        "kifu_push_links",
+    ]
+
+    r_bad = client.post("/mcp?mode=bogus", json={"jsonrpc": "2.0", "id": 5, "method": "ping"}, headers=mcp_headers)
+    assert r_bad.status_code == 400
+
+    # OAuth audience matching ignores ?mode=... query string
+    tok = oauth.issue_tokens("cid-test", resource="http://127.0.0.1/mcp?mode=work")["access_token"]
+    r_oauth_work = client.post(
+        "/mcp?mode=work",
+        json={"jsonrpc": "2.0", "id": 6, "method": "ping"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert r_oauth_work.status_code == 200
+
+    # 2. Seed an idea and mark it 'parked' via REST API and MCP kifu_mark
+    _rpc(
+        client,
+        "tools/call",
+        {
+            "name": "kifu_push_analysis",
+            "arguments": {
+                "analyses": [
+                    {
+                        "session_id": "gemini-parked-test",
+                        "project": "kifu",
+                        "threads": [
+                            {
+                                "title": "未来再考虑的扩展想法",
+                                "kind": "idea",
+                                "status": "proposed",
+                                "summary": "当前不急，先暂缓。",
+                                "loose_ends": ["后续再评估"],
+                                "next_step": "下季度复盘",
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+        headers=mcp_headers,
+    )
+    rep = client.get("/api/report", headers=web_headers).json()
+    anchor = rep["lines"][0]["anchor"]
+
+    # Mark parked via REST
+    m_res = client.put(f"/api/lines/{anchor}/mark", json={"state": "parked", "note": "下个月再做"}, headers=web_headers)
+    assert m_res.status_code == 200
+    assert m_res.json()["mark"]["state"] == "parked"
+
+    # Parked idea is excluded from default open ideas
+    ideas = json.loads(_rpc(client, "tools/call", {"name": "kifu_ideas", "arguments": {"scope": "all"}}, headers=mcp_headers).json()["result"]["content"][0]["text"])
+    assert ideas["total_open"] == 0
+
+    # Re-open then park again via MCP kifu_mark
+    open_res = _rpc(client, "tools/call", {"name": "kifu_mark", "arguments": {"anchor": anchor, "state": "open"}}, headers=mcp_headers)
+    assert open_res.json()["result"]["isError"] is False
+    park_res = _rpc(client, "tools/call", {"name": "kifu_mark", "arguments": {"anchor": anchor, "state": "parked"}}, headers=mcp_headers)
+    assert park_res.json()["result"]["isError"] is False
+    assert json.loads(park_res.json()["result"]["content"][0]["text"])["mark"] == "parked"
+
+    # 3. Verify parked marks are neutral in report.calibrate() and classify as 'parked or gone quiet' in outcome()
+    synthetic_lines = [
+        {"anchor": f"p-{i}", "mark": {"state": "parked"}, "status": "proposed", "kinds": ["idea"], "areas": ["kifu"], "score": 5.0, "last": "2026-12-07T00:00:00Z"}
+        for i in range(12)
+    ]
+    open_probe = {"anchor": "open-1", "mark": None, "status": "proposed", "kinds": ["idea"], "areas": ["kifu"], "score": 10.0, "last": "2026-12-07T00:00:00Z"}
+    synthetic_lines.append(open_probe)
+    assert kifu_report.outcome(synthetic_lines[0], "2026-12-07T00:00:00Z") == "parked or gone quiet"
+    kifu_report.calibrate(synthetic_lines)
+    assert open_probe["score"] == 10.0  # parked marks must NOT shift calibration scores!
+
+

@@ -9,15 +9,16 @@ import json
 import os
 import re
 import sqlite3
-import subprocess
 from pathlib import Path
 
 from .common import (
     AGY_META_BLOCKS,
     AGY_USER_REQ,
     CODEX_REQUEST,
+    DSH_INJECTED,
     HERMES_AUTOMATED,
     HERMES_INJECTED,
+    ZstdUnavailableError,
     any_text,
     append_reply,
     clean_prompt,
@@ -26,6 +27,7 @@ from .common import (
     file_stat,
     iso,
     new_raw_turn,
+    open_text_stream,
     record_command,
     record_write,
     ro_sqlite_ctx,
@@ -110,22 +112,7 @@ def codex_items(root: str) -> dict:
 
 
 def codex_lines(path: str):
-    if path.endswith((".zst", ".zstd")):
-        with subprocess.Popen(
-            ["zstd", "-dc", "--", path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        ) as proc:
-            yield from proc.stdout
-            error = proc.stderr.read()
-            if proc.wait():
-                raise ValueError(f"Cannot decompress {path}: {error.strip()}")
-    else:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            yield from stream
+    yield from open_text_stream(path)
 
 
 def parse_codex(sid: str, path: str, **_) -> dict:
@@ -188,9 +175,16 @@ def parse_codex(sid: str, path: str, **_) -> dict:
 
 
 def collect_codex(
-    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+    root: str,
+    host: str,
+    *,
+    state: dict | None = None,
+    cutoff: float = 0,
+    seen_keys: set[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[tuple[str, list, float, dict]]:
     out = []
+    zstd_skipped = 0
     for sid, (_, path) in codex_items(root).items():
         try:
             sig, mtime = file_sig(path)
@@ -200,10 +194,18 @@ def collect_codex(
             continue
         try:
             raw = parse_codex(sid, path)
+        except ZstdUnavailableError:
+            zstd_skipped += 1
+            continue
         except (OSError, ValueError):
             continue
         if raw["turns"] and not raw["automated"]:
             out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    if zstd_skipped and warnings is not None:
+        warnings.append(
+            f"codex: skipped {zstd_skipped} compressed .zst/.zstd archive(s) under {root} "
+            "(install Python 3.14+, 'pip install zstandard', or the 'zstd' CLI)"
+        )
     return out
 
 
@@ -590,12 +592,99 @@ def collect_opencode(
 
 # ---- DSH ----------------------------------------------------------------------------------------------------
 
+_DSH_DIR_UUID = re.compile(r"session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+_DSH_ANY_UUID = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
+
+
+def _dsh_session_id(path: str) -> str:
+    """Derive a stable session ID from DSH v4 (`.../session-<uuid>/session.v4.jsonl.zstd`) or legacy filenames."""
+    norm = path.replace("\\", "/")
+    m = _DSH_DIR_UUID.search(norm)
+    if m:
+        return m.group(1).lower()
+    base = os.path.basename(norm)
+    for ext in (".jsonl.zstd", ".jsonl.zst", ".json.zstd", ".json.zst", ".jsonl", ".json"):
+        if base.lower().endswith(ext):
+            base = base[: -len(ext)]
+            break
+    if base.lower().startswith("session"):
+        parent = os.path.basename(os.path.dirname(norm))
+        m_any = _DSH_ANY_UUID.search(parent)
+        if m_any:
+            return m_any.group(1).lower()
+        if parent and parent not in (".", "sessions"):
+            return parent
+    return base
+
+
+def _dsh_clean_prompt(text: str) -> str:
+    """Remove DSH harness injections (`<system-reminder>`, time samples, skill payloads, checkpoints)."""
+    cleaned = clean_prompt(text)
+    if not cleaned:
+        return ""
+    kept_lines = []
+    for ln in cleaned.splitlines():
+        s = ln.lstrip()
+        if s.startswith(DSH_INJECTED):
+            continue
+        kept_lines.append(ln)
+    out = "\n".join(kept_lines).strip()
+    if not out or out.lstrip().startswith(DSH_INJECTED):
+        return ""
+    return out
+
+
+def _dsh_extract_text(content) -> str:
+    """Extract readable assistant/user text from DSH v4 content lists, dicts, or strings (skipping thinking/tool blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                itype = (item.get("type") or "").lower()
+                if itype in ("thinking", "reasoning", "redacted_thinking", "tool_use", "tool_call", "tool_result"):
+                    continue
+                if item.get("text"):
+                    parts.append(str(item["text"]))
+                elif item.get("content") and isinstance(item["content"], str):
+                    parts.append(item["content"])
+        return "\n".join(p for p in parts if p)
+    if isinstance(content, dict):
+        if content.get("content") is not None:
+            return _dsh_extract_text(content["content"])
+        if content.get("text"):
+            return str(content["text"])
+    return ""
+
+
+def _dsh_record_tools(cur, raw, calls, ts, cwd):
+    for call in calls or []:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = (fn.get("name") or "").lower()
+        args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        if not isinstance(args, dict):
+            args = {}
+        if any(k in name for k in ("write", "edit", "patch", "replace")):
+            record_write(cur, raw["events"], args.get("file_path") or args.get("path"), ts, cwd)
+        elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
+            record_command(cur, raw["events"], args.get("command") or args.get("cmd"), ts)
+
 
 def dsh_items(root: str) -> dict:
     out = {}
-    for pattern in ("*.jsonl", "*.json"):
+    for pattern in ("*.jsonl.zstd", "*.jsonl.zst", "*.jsonl", "*.json"):
         for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
-            sid = os.path.splitext(os.path.basename(path))[0]
+            sid = _dsh_session_id(path)
             if sid:
                 out.setdefault(sid, (file_stat(path), path))
     return out
@@ -604,82 +693,202 @@ def dsh_items(root: str) -> dict:
 def parse_dsh(sid: str, path: str, **_) -> dict:
     raw = _new_raw("dsh", sid, path)
     cur = None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for n, line in enumerate(fh):
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            ts = iso(r.get("timestamp") or r.get("ts") or r.get("created_at"))
-            if ts:
-                raw["started"], raw["ended"] = raw["started"] or ts, ts
-            if r.get("cwd"):
-                raw["cwds"][r["cwd"]] += 1
-            if r.get("branch"):
-                raw["branch"] = r["branch"]
-            if r.get("title") and not raw["title"]:
-                raw["title"] = r["title"]
-            role = (r.get("role") or r.get("type") or "").lower()
-            cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
-            if role in ("user", "human", "user_message"):
-                prompt = clean_prompt(any_text(r.get("content") or r.get("text") or r.get("message")))
+    stream_buf: dict[tuple[int, object], list[str]] = {}
+    attempt_buf: dict[int, list[tuple[str, str | None]]] = {}
+
+    def _flush_turn_buffers(turn_obj: dict | None) -> None:
+        if turn_obj is None:
+            return
+        t_idx = turn_obj["idx"]
+        # Flush any buffered streaming chunks for this turn first.
+        for key in list(stream_buf):
+            if key[0] == t_idx:
+                joined = "".join(stream_buf.pop(key)).strip()
+                if joined:
+                    append_reply(turn_obj, joined, turn_obj.get("ended"))
+        # Fallback to assistant/attempt text only if the turn still has no reply text.
+        if not turn_obj["texts"] and t_idx in attempt_buf:
+            for att_text, att_ts in attempt_buf.pop(t_idx):
+                append_reply(turn_obj, att_text, att_ts)
+        else:
+            attempt_buf.pop(t_idx, None)
+
+    for n, line in enumerate(open_text_stream(path)):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        data = r.get("data") if isinstance(r.get("data"), dict) else {}
+        msg = data.get("message") if isinstance(data.get("message"), dict) else (
+            r.get("message") if isinstance(r.get("message"), dict) else {}
+        )
+        ts = iso(
+            r.get("timestamp")
+            or r.get("ts")
+            or r.get("created_at")
+            or data.get("timestamp")
+            or data.get("ts")
+        )
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        for cwd_cand in (r.get("cwd"), data.get("cwd"), data.get("workdir"), data.get("working_directory")):
+            if isinstance(cwd_cand, str) and cwd_cand.strip():
+                raw["cwds"][cwd_cand.strip()] += 1
+                break
+        branch = r.get("branch") or data.get("branch") or data.get("git_branch")
+        if isinstance(branch, str) and branch.strip():
+            raw["branch"] = branch.strip()
+        title = r.get("title") or data.get("title")
+        if isinstance(title, str) and title.strip() and not raw["title"]:
+            raw["title"] = title.strip()
+        model = r.get("model") or data.get("model") or msg.get("model")
+        if isinstance(model, str) and model.strip():
+            raw["models"][model.strip()] += 1
+
+        etype = (r.get("type") or "").lower()
+        role = (r.get("role") or msg.get("role") or data.get("role") or etype).lower()
+        cwd = raw["cwds"].most_common(1)[0][0] if raw["cwds"] else None
+
+        if etype == "agent/inbox/spliced":
+            for ins in data.get("inserted") or []:
+                if not isinstance(ins, dict):
+                    continue
+                src = ins.get("source")
+                if isinstance(src, dict) and src.get("kind") and str(src["kind"]).lower() not in ("user", "human"):
+                    continue
+                ins_role = (ins.get("role") or (ins.get("message") or {}).get("role") or "user").lower() if isinstance(ins.get("message"), dict) else (ins.get("role") or "user").lower()
+                if ins_role not in ("user", "human"):
+                    continue
+                prompt = _dsh_clean_prompt(_dsh_extract_text(ins.get("content") or ins.get("message")))
                 if prompt:
+                    _flush_turn_buffers(cur)
                     cur = new_raw_turn(
-                        raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), r.get("id") or f"dsh-{sid}-{n}", prompt
+                        raw["turns"],
+                        iso(ins.get("timestamp") or ins.get("ts")) or ts or dt.datetime.now(dt.UTC).isoformat(),
+                        ins.get("id") or f"dsh-{sid}-{n}",
+                        prompt,
                     )
-            elif role in ("assistant", "model", "agent", "agent_message"):
-                append_reply(cur, any_text(r.get("content") or r.get("text") or r.get("message")), ts)
-                for call in r.get("tool_calls") or r.get("toolCalls") or []:
-                    fn = call.get("function") or call
-                    name = (fn.get("name") or "").lower()
-                    args = fn.get("arguments") or fn.get("args") or fn.get("input") or {}
-                    if isinstance(args, str):
-                        try:
-                            args = json.loads(args)
-                        except ValueError:
-                            args = {}
-                    if any(k in name for k in ("write", "edit", "patch", "replace")):
-                        record_write(cur, raw["events"], args.get("file_path") or args.get("path"), ts, cwd)
-                    elif any(k in name for k in ("bash", "shell", "command", "terminal", "exec")):
-                        record_command(cur, raw["events"], args.get("command") or args.get("cmd"), ts)
+            continue
+
+        if etype in ("user/message", "user_message") or role in ("user", "human", "user_message"):
+            src = data.get("source") if isinstance(data.get("source"), dict) else r.get("source")
+            if isinstance(src, dict) and src.get("kind") and str(src["kind"]).lower() not in ("user", "human"):
+                continue
+            raw_content = (
+                data.get("content")
+                if data.get("content") is not None
+                else (msg.get("content") if msg.get("content") is not None else (r.get("content") or r.get("text") or r.get("message")))
+            )
+            prompt = _dsh_clean_prompt(_dsh_extract_text(raw_content))
+            if prompt:
+                _flush_turn_buffers(cur)
+                cur = new_raw_turn(
+                    raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), r.get("id") or f"dsh-{sid}-{n}", prompt
+                )
+        elif etype in ("assistant/message", "assistant/attempt", "assistant/delta", "agent_message") or role in (
+            "assistant",
+            "model",
+            "agent",
+            "agent_message",
+        ):
+            reply_text = (
+                _dsh_extract_text(msg.get("content"))
+                or _dsh_extract_text(data.get("content"))
+                or _dsh_extract_text(data.get("response") or data.get("output") or data.get("delta") or data.get("text"))
+                or _dsh_extract_text(r.get("content") or r.get("text") or r.get("message"))
+            )
+            if cur is not None:
+                step_key = (cur["idx"], data.get("turn"), data.get("step"))
+                if etype == "assistant/delta" or (etype == "assistant/message" and data.get("stream") is True):
+                    if reply_text:
+                        stream_buf.setdefault((cur["idx"], step_key), []).append(reply_text)
+                        if ts:
+                            cur["ended"] = ts
+                elif etype == "assistant/attempt":
+                    if reply_text and reply_text.strip():
+                        attempt_buf.setdefault(cur["idx"], []).append((reply_text, ts))
+                        if ts:
+                            cur["ended"] = ts
+                else:
+                    if reply_text and reply_text.strip():
+                        append_reply(cur, reply_text, ts)
+            # Extract tool calls from top-level, data, message, or Anthropic-style tool_use blocks
+            tool_calls = (
+                msg.get("tool_calls")
+                or msg.get("toolCalls")
+                or data.get("tool_calls")
+                or r.get("tool_calls")
+                or r.get("toolCalls")
+                or []
+            )
+            _dsh_record_tools(cur, raw, tool_calls, ts, cwd)
+            msg_blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            block_calls = [b for b in msg_blocks if isinstance(b, dict) and (b.get("type") or "").lower() in ("tool_use", "tool_call")]
+            _dsh_record_tools(cur, raw, block_calls, ts, cwd)
+
+    _flush_turn_buffers(cur)
     return _finalize_raw(raw)
 
 
 def collect_dsh(
-    root: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+    root: str,
+    host: str,
+    *,
+    state: dict | None = None,
+    cutoff: float = 0,
+    seen_keys: set[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[tuple[str, list, float, dict]]:
     out = []
-    for pattern in ("*.jsonl", "*.json"):
-        for path in glob.glob(os.path.join(root, "**", pattern), recursive=True):
+    zstd_skipped = 0
+    matched_files = 0
+    for sid, (_, path) in dsh_items(root).items():
+        matched_files += 1
+        try:
+            sig, mtime = file_sig(path)
+        except OSError:
+            continue
+        if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+            continue
+        if path.endswith(".json"):
             try:
-                sig, mtime = file_sig(path)
-            except OSError:
-                continue
-            if should_skip(path, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
-                continue
-            sid = Path(path).stem
-            if path.endswith(".json"):
-                try:
-                    with open(path, encoding="utf-8", errors="replace") as fh:
-                        data = json.load(fh)
-                except (OSError, ValueError):
-                    continue
-                if isinstance(data, dict):
-                    raw_id = data.get("id") or data.get("session_id") or sid
-                    item = {
-                        **data,
-                        "id": scoped_id(raw_id, host),
-                        "tool": data.get("tool") or "dsh",
-                        "host": data.get("host") or host,
-                    }
-                    out.append((path, sig, mtime, item))
-                continue
-            try:
-                raw = parse_dsh(sid, path)
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    data = json.load(fh)
             except (OSError, ValueError):
                 continue
-            if raw["turns"]:
-                out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+            if isinstance(data, dict):
+                raw_id = data.get("id") or data.get("session_id") or sid
+                item = {
+                    **data,
+                    "id": scoped_id(raw_id, host),
+                    "tool": data.get("tool") or "dsh",
+                    "host": data.get("host") or host,
+                }
+                out.append((path, sig, mtime, item))
+            continue
+        try:
+            raw = parse_dsh(sid, path)
+        except ZstdUnavailableError:
+            zstd_skipped += 1
+            continue
+        except (OSError, ValueError):
+            continue
+        if raw["turns"]:
+            out.append((path, sig, mtime, raw_to_wire_session(raw, host)))
+    if zstd_skipped and warnings is not None:
+        warnings.append(
+            f"dsh: skipped {zstd_skipped} compressed .zst/.zstd archive(s) under {root} "
+            "(install Python 3.14+, 'pip install zstandard', or the 'zstd' CLI)"
+        )
+    elif matched_files == 0 and warnings is not None and os.path.isdir(root):
+        try:
+            has_entries = any(os.scandir(root))
+        except OSError:
+            has_entries = False
+        if has_entries:
+            warnings.append(f"dsh: directory {root} is non-empty but matched 0 known session files (*.jsonl/.jsonl.zstd/.json)")
     return out
 
 

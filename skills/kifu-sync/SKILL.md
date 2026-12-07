@@ -1,6 +1,6 @@
 ---
 name: kifu-sync
-description: Multi-device local session collector and distillation/consolidation workflow for Kifu. Works together with Kifu's Remote MCP (`/mcp`): use `kifu_push.py collect` on each machine to push local coding-agent logs (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cline, Hermes, OpenCode), then distill and consolidate ideas either via Remote MCP tools (Gemini Web/Desktop, Claude, Cursor, Antigravity) or via `kifu_push.py` CLI fallback when running offline/LAN-only.
+description: "Multi-device local session collector and distillation/consolidation workflow for Kifu. Works together with Kifu's Remote MCP (`/mcp`): use `kifu_push.py collect` or `kifu_push.py mcp-local` on each machine to push local coding-agent logs (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cline, Hermes, OpenCode), then distill and consolidate ideas either via Remote MCP tools (Gemini Web/Desktop, Claude, Cursor, Antigravity, DSH) or via `kifu_push.py` CLI fallback when running offline/LAN-only."
 ---
 
 # Kifu Multi-Device & Multi-Agent Sync / Distillation Skill
@@ -21,7 +21,26 @@ description: Multi-device local session collector and distillation/consolidation
 
 脚本 `scripts/kifu_push.py` **仅依赖 Python 3.11+ 标准库**（由仓库 `kifu/parsers/` + `scripts/kifu_push_cli.py` 自动打包生成，可直接将整个 `skills/kifu-sync/` 目录复制到任意电脑独立运行）。
 
-配置读取优先级：**命令行参数 (`--url` / `--key`) > 环境变量 (`KIFU_URL` / `KIFU_API_KEY` / `KIFU_INGEST_KEY`) > 本地持久化配置文件**。
+配置读取优先级：**命令行参数 (`--url` / `--key`，可放在子命令前或后) > 环境变量 (`KIFU_URL` / `KIFU_API_KEY` / `KIFU_INGEST_KEY`) > 本地持久化配置文件**。
+
+> 注意：若同时使用外部 MCP 聚合网关（如 MCPHub），`KIFU_URL` 必须指向 **Kifu 服务端本体**（提供 `/api/ingest/*`），不要填成网关面板地址；日常编码常驻挂载远程 MCP 可使用轻量模式 `/mcp?mode=work`，集中提炼归纳可使用 `/mcp?mode=ingest` 或默认全功能 `/mcp`。
+
+### 方式零（推荐统一 MCP 管理）：本地 `mcp-local` stdio 采集桥
+
+如果你希望在 DSH、Claude Code、Codex、Antigravity、Cursor 中**统一以 MCP 方式触发本机增量采集**（且原始日志直接在本地通过 HTTP 推送、不占用大模型上下文），可在本地 Agent 的 MCP 配置中注册：
+
+```json
+{
+  "mcpServers": {
+    "kifu-local": {
+      "command": "python3",
+      "args": ["/path/to/skills/kifu-sync/scripts/kifu_push.py", "mcp-local"]
+    }
+  }
+}
+```
+
+注册后仅暴露 2 个本地工具：`kifu_local_status` 与 `kifu_collect_local`，配合远程 Kifu `/mcp` 即可全流程 MCP 化管理。
 
 ### 方式一：本地持久化配置（推荐，跨终端与 IDE Agent 免重启即生效）
 

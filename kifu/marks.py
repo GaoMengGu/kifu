@@ -66,7 +66,7 @@ def _upsert(con, anchor, **fields):
 
 
 def set_mark(con, anchor, state, note=""):
-    """done or dismissed; open clears the state and keeps a rename or project override."""
+    """done, parked, or dismissed; open clears the state and keeps a rename or project override."""
     _upsert(con, anchor, state=None if state == "open" else state, note=note)
 
 

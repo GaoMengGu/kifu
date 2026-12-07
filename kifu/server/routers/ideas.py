@@ -81,8 +81,8 @@ def line_brief(anchor: str):
         return {"anchor": anchor, "title": found["title"], "brief": brief.build(c, found, data, with_instruction=False)}
 
 
-@router.put("/api/lines/{anchor}/mark", summary="Mark an idea done, dismissed, or open again")
-def mark(anchor: str, state: Literal["done", "dismissed", "open"] = Body(..., embed=True),
+@router.put("/api/lines/{anchor}/mark", summary="Mark an idea done, parked, dismissed, or open again")
+def mark(anchor: str, state: Literal["done", "parked", "dismissed", "open"] = Body(..., embed=True),
          note: str = Body("", embed=True)):
     line_ = _line(anchor)
     with managed_con() as c:

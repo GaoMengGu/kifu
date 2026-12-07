@@ -125,6 +125,9 @@ function wireEventsOnce() {
       if (k === "d") {
         e.preventDefault();
         setLineMark(l.anchor, l.mark?.state === "done" ? "open" : "done");
+      } else if (k === "s") {
+        e.preventDefault();
+        setLineMark(l.anchor, l.mark?.state === "parked" ? "open" : "parked");
       } else if (k === "x") {
         e.preventDefault();
         setLineMark(l.anchor, l.mark?.state === "dismissed" ? "open" : "dismissed");

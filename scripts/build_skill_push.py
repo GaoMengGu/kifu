@@ -48,6 +48,8 @@ import contextlib
 import datetime as dt
 import glob
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
@@ -92,6 +94,56 @@ def build_source() -> str:
     return "".join(sections) + "\n"
 
 
+SKILL_MD = REPO / "skills" / "kifu-sync" / "SKILL.md"
+
+
+def check_skill_frontmatter(path: Path = SKILL_MD) -> list[str]:
+    """Validate YAML frontmatter syntax (stdlib-only check for unquoted ': ' scalars and delimiters)."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return [f"{path.relative_to(REPO)}: missing leading YAML frontmatter '---'"]
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return [f"{path.relative_to(REPO)}: unclosed YAML frontmatter '---'"]
+    errors: list[str] = []
+    fm_lines = lines[1:end_idx]
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        yaml = None
+    if yaml is not None:
+        try:
+            parsed = yaml.safe_load("\n".join(fm_lines))
+            if not isinstance(parsed, dict) or not parsed.get("name") or not parsed.get("description"):
+                errors.append(f"{path.relative_to(REPO)}: frontmatter must define 'name' and 'description'")
+        except Exception as exc:
+            errors.append(f"{path.relative_to(REPO)}: invalid YAML frontmatter: {exc}")
+        return errors
+    # Pure stdlib fallback: ensure each key: value scalar with ': ' is properly quoted.
+    for lineno, ln in enumerate(fm_lines, start=2):
+        stripped = ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" not in ln:
+            errors.append(f"{path.relative_to(REPO)}:{lineno}: invalid frontmatter line (missing ':')")
+            continue
+        _, val = ln.split(":", 1)
+        val = val.strip()
+        if not val or val in ("|", ">", "|-", ">-"):
+            continue
+        is_quoted = (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'"))
+        if not is_quoted and ": " in val:
+            errors.append(
+                f"{path.relative_to(REPO)}:{lineno}: unquoted ': ' inside YAML scalar breaks strict parsers — wrap the value in quotes"
+            )
+    return errors
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Exit non-zero if kifu_push.py is out of sync")
@@ -99,6 +151,11 @@ def main(argv=None) -> int:
 
     expected = build_source()
     if args.check:
+        fm_errors = check_skill_frontmatter()
+        if fm_errors:
+            for err in fm_errors:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 1
         if not OUTPUT.exists():
             print(f"ERROR: {OUTPUT} does not exist. Run: python scripts/build_skill_push.py", file=sys.stderr)
             return 1
@@ -110,7 +167,7 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"OK: {OUTPUT.relative_to(REPO)} is in sync ({len(expected)} bytes).")
+        print(f"OK: {OUTPUT.relative_to(REPO)} is in sync ({len(expected)} bytes) and SKILL.md frontmatter is valid.")
         return 0
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
