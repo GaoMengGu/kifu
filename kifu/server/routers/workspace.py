@@ -8,7 +8,7 @@ from fastapi.responses import PlainTextResponse, Response
 
 from ... import context_brief, knowledge
 from ..deps import managed_con
-from ..notify import load_webhook, send_digest, update_webhook
+from ..notify import load_webhook, preview_digest, send_digest, update_webhook
 
 router = APIRouter()
 
@@ -45,7 +45,31 @@ def list_rules(
 ):
     with managed_con() as c:
         items = knowledge.list_rules(c, status=status, scope=scope, check_paths=True)
+        meta = knowledge.rules_meta(c)
+    return {"total": len(items), "items": items, **meta}
+
+
+@router.get("/api/approved-rules/candidates-preview", summary="Preview selectable candidate rules from decisions & recurring corrections")
+def preview_rule_candidates(
+    project: str | None = Query(None),
+    limit: int = Query(20, ge=1, le=50),
+):
+    with managed_con() as c:
+        items = knowledge.preview_rule_candidates(c, project=project, limit=limit)
     return {"total": len(items), "items": items}
+
+
+@router.post("/api/approved-rules/batch", summary="Batch approve, dismiss, mark stale, or delete rules")
+def batch_rules(
+    action: Literal["approve", "dismiss", "stale", "delete"] = Body(..., embed=True),
+    ids: list[int] | None = Body(None, embed=True),
+    status_filter: Literal["candidate", "approved", "dismissed", "stale"] | None = Body(None, embed=True),
+):
+    try:
+        with managed_con() as c:
+            return knowledge.batch_rules(c, action=action, ids=ids, status_filter=status_filter)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post("/api/approved-rules", summary="Create a candidate or approved rule (deduplicated by rule+scope)")
@@ -138,12 +162,38 @@ def put_webhook(
     url: str | None = Body(None, embed=True),
     provider: Literal["auto", "feishu", "wecom", "dingtalk", "bark", "telegram", "generic"] = Body("auto", embed=True),
     clear_url: bool = Body(False, embed=True),
+    secret: str | None = Body(None, embed=True),
+    clear_secret: bool = Body(False, embed=True),
+    chat_id: str | None = Body(None, embed=True),
+    public_url: str | None = Body(None, embed=True),
+    only_when_actionable: bool | None = Body(None, embed=True),
+    top_ideas: int | None = Body(None, ge=1, le=8, embed=True),
+    sections: dict | None = Body(None, embed=True),
 ):
     try:
         with managed_con() as c:
-            return update_webhook(c, enabled=enabled, url=url, provider=provider, clear_url=clear_url)
+            return update_webhook(
+                c,
+                enabled=enabled,
+                url=url,
+                provider=provider,
+                clear_url=clear_url,
+                secret=secret,
+                clear_secret=clear_secret,
+                chat_id=chat_id,
+                public_url=public_url,
+                only_when_actionable=only_when_actionable,
+                top_ideas=top_ideas,
+                sections=sections,
+            )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/api/webhook/preview", summary="Render live Webhook digest preview with optional unsaved form overrides")
+def webhook_preview(overrides: dict | None = Body(None)):
+    with managed_con() as c:
+        return preview_digest(c, overrides=overrides or {})
 
 
 @router.post("/api/webhook/test", summary="Send a live test digest to the configured Webhook")

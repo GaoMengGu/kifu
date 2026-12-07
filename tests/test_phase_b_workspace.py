@@ -142,16 +142,26 @@ def test_context_rules_approval_export_and_cli_sync(tmp_path, monkeypatch, capsy
     assert len(ctx_before.json()["promises"]) == 1
     assert len(ctx_before.json()["decisions"]) == 1
 
-    # 2. Seed candidates from decisions (zero-LLM) and approve the proposed rule (requires admin key!)
+    # 2. Preview candidates before importing, then seed and batch-approve
+    cand_prev = client.get("/api/approved-rules/candidates-preview", params={"project": "kifu"}, headers=mgmt).json()
+    assert cand_prev["total"] >= 1 and cand_prev["items"][0]["already_exists"] is False
+
     assert client.post("/api/approved-rules/seed", json={"project": "kifu"}, headers=ing).status_code == 401
     seeded = client.post("/api/approved-rules/seed", json={"project": "kifu"}, headers=mgmt)
     assert seeded.status_code == 200 and seeded.json()["seeded"] == 1
 
     listed = client.get("/api/approved-rules", headers=mgmt).json()
     assert listed["total"] == 2
+    assert listed["counts"]["candidate"] == 2 and listed["counts"]["approved"] == 0
 
     approve = client.put(f"/api/approved-rules/{proposed['id']}", json={"status": "approved"}, headers=mgmt)
     assert approve.status_code == 200 and approve.json()["status"] == "approved"
+
+    # Batch dismiss remaining candidate then batch delete dismissed
+    bd = client.post("/api/approved-rules/batch", json={"action": "dismiss", "status_filter": "candidate"}, headers=mgmt).json()
+    assert bd["affected"] == 1
+    bp = client.post("/api/approved-rules/batch", json={"action": "delete", "status_filter": "dismissed"}, headers=mgmt).json()
+    assert bp["affected"] == 1
 
     # Now /api/context includes the approved rule and stays ultra-compact
     ctx_after = client.get("/api/context", params={"project": "kifu"}, headers=ing).json()
@@ -227,27 +237,54 @@ def test_webhook_config_masking_provider_formats_and_test_send(tmp_path, monkeyp
     bad = client.put("/api/webhook", json={"enabled": True, "url": "file:///etc/passwd"}, headers=mgmt)
     assert bad.status_code == 422
 
-    # Save Feishu webhook -> GET must mask secret token
+    # Save Feishu webhook with HMAC secret & public_url -> GET must mask secret & URL
     saved = client.put(
         "/api/webhook",
-        json={"enabled": True, "url": "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-12345", "provider": "auto"},
+        json={
+            "enabled": True,
+            "url": "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-12345",
+            "secret": "feishu-sign-secret",
+            "public_url": "https://kifu.example.com",
+            "top_ideas": 5,
+            "only_when_actionable": True,
+            "sections": {"ideas": True, "promises": True, "rules": True, "pending": False},
+            "provider": "auto",
+        },
         headers=mgmt,
     )
     assert saved.status_code == 200
     body = saved.json()
-    assert body["url_configured"] is True
+    assert body["url_configured"] is True and body["secret_configured"] is True
     assert "secret-token-12345" not in body["url_masked"]
-    assert body["url_masked"].startswith("https://open.feishu.cn/")
+    assert "feishu-sign-secret" not in json.dumps(body)
+    assert body["top_ideas"] == 5 and body["only_when_actionable"] is True
+    assert body["sections"]["pending"] is False
 
-    # Provider payload formatting check
-    kind_f, pay_f = notify.format_payload("auto", "https://open.feishu.cn/open-apis/bot/v2/hook/x", "T", "B")
-    assert kind_f == "feishu" and pay_f["msg_type"] == "text"
+    # Live preview endpoint reflects overrides
+    prev = client.post(
+        "/api/webhook/preview",
+        json={"provider": "bark", "public_url": "https://kifu.example.com"},
+        headers=mgmt,
+    )
+    assert prev.status_code == 200
+    prev_body = prev.json()
+    assert prev_body["provider"] == "bark"
+    assert prev_body["payload"]["url"] == "https://kifu.example.com"
+    assert prev_body["payload"]["group"] == "Kifu"
+
+    # Provider payload & HMAC signing checks (Feishu, WeCom, DingTalk, Telegram)
+    kind_f, pay_f = notify.format_payload("feishu", "https://open.feishu.cn/open-apis/bot/v2/hook/x", "T", "B", secret="sec", now_ts=1700000000)
+    assert kind_f == "feishu" and pay_f["msg_type"] == "text" and pay_f["timestamp"] == "1700000000" and pay_f["sign"]
     kind_w, pay_w = notify.format_payload("auto", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", "T", "B")
     assert kind_w == "wecom" and pay_w["msgtype"] == "markdown"
     kind_d, pay_d = notify.format_payload("auto", "https://oapi.dingtalk.com/robot/send?access_token=x", "T", "B")
     assert kind_d == "dingtalk" and pay_d["msgtype"] == "markdown"
+    signed_dt = notify._dingtalk_signed_url("https://oapi.dingtalk.com/robot/send?access_token=x", "dt-sec", 1700000000000)
+    assert "&timestamp=1700000000000&sign=" in signed_dt
+    kind_tg, pay_tg = notify.format_payload("telegram", "https://api.telegram.org/bot123/sendMessage", "T", "B", chat_id="-10099")
+    assert kind_tg == "telegram" and pay_tg["chat_id"] == "-10099"
 
-    # Mock outbound POST and fire test webhook
+    # Mock outbound POST and fire test webhook (verify Feishu sign sent & history recorded)
     sent_calls = []
 
     def _fake_post(url, payload, timeout=10):
@@ -259,9 +296,16 @@ def test_webhook_config_masking_provider_formats_and_test_send(tmp_path, monkeyp
     assert test_res.status_code == 200
     assert test_res.json()["sent"] is True and test_res.json()["provider"] == "feishu"
     assert len(sent_calls) == 1 and sent_calls[0][0].endswith("secret-token-12345")
+    assert "sign" in sent_calls[0][1]
+
+    # Quiet mode skips scheduled digest when DB has nothing actionable
+    with db.managed() as dcon:
+        quiet_res = notify.send_digest(dcon, trigger="schedule", job_status="done", force=False)
+        assert quiet_res["skipped"] is True and quiet_res["reason"] == "nothing_actionable"
 
     after = client.get("/api/webhook", headers=mgmt).json()
     assert after["last_status"] == "ok" and after["last_sent"] is not None
+    assert len(after["history"]) == 1 and after["history"][0]["provider"] == "feishu"
 
 
 def test_cursor_sqlite_collector_and_web_chat_export_import(tmp_path, monkeypatch):

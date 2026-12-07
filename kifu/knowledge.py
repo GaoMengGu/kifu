@@ -159,6 +159,126 @@ def delete_rule(con, rule_id: int) -> bool:
     return bool(changed)
 
 
+def rules_meta(con) -> dict:
+    """Status counts and distinct scopes for filter chips in the Rules Approval UI."""
+    _ensure_table(con)
+    counts = {"all": 0, "candidate": 0, "approved": 0, "stale": 0, "dismissed": 0}
+    for row in con.execute("SELECT status, COUNT(*) AS n FROM approved_rules GROUP BY status").fetchall():
+        st = row["status"] or "candidate"
+        if st in counts:
+            counts[st] = int(row["n"])
+        counts["all"] += int(row["n"])
+    scopes = [r[0] for r in con.execute("SELECT DISTINCT scope FROM approved_rules ORDER BY scope").fetchall() if r[0]]
+    return {"counts": counts, "scopes": scopes}
+
+
+def preview_rule_candidates(con, *, project: str | None = None, limit: int = 20) -> list[dict]:
+    """Preview selectable candidate rules from recorded decisions and cached `kifu rules` runs (zero LLM calls)."""
+    _ensure_table(con)
+    existing = {
+        (r["rule"].strip().lower(), r["scope"] or "global")
+        for r in con.execute("SELECT rule, scope FROM approved_rules").fetchall()
+    }
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+
+    # 1. Cached recurring-correction suggestions from `rule_runs`, if present
+    try:
+        rr = con.execute("SELECT result FROM rule_runs ORDER BY created DESC LIMIT 1").fetchone()
+    except Exception:
+        rr = None
+    if rr and rr["result"]:
+        try:
+            parsed = json.loads(rr["result"])
+        except ValueError:
+            parsed = {}
+        for item in parsed.get("rules") or []:
+            text = (item.get("rule") or "").strip()
+            if not text:
+                continue
+            sc = _normalize_scope(item.get("scope"))
+            if project and sc not in ("global", _normalize_scope(project)):
+                continue
+            key = (text.lower(), sc)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "rule": text,
+                "scope": sc,
+                "why": (item.get("why") or "源自高频重复纠正").strip(),
+                "source": "recurring",
+                "ts": "",
+                "already_exists": key in existing,
+            })
+
+    # 2. Recent recorded decisions from `notes`
+    sql = """SELECT n.ts, n.text, n.because, COALESCE(sp.project, s.project) AS proj
+             FROM notes n JOIN sessions s ON s.id = n.session_id
+             LEFT JOIN session_projects sp ON sp.session_id = s.id
+             WHERE n.kind = 'decision'"""
+    params: list = []
+    if project:
+        sql += " AND (COALESCE(sp.project, s.project) = ? OR COALESCE(sp.project, s.project) LIKE ?)"
+        params.extend([project, f"{project}/%"])
+    sql += " ORDER BY n.ts DESC LIMIT ?"
+    params.append(max(1, min(limit, 50)))
+    for row in con.execute(sql, params).fetchall():
+        text = (row["text"] or "").strip()
+        if not text:
+            continue
+        area = area_of(row["proj"] or "")
+        sc = f"project:{area}" if area and area not in ("?", "~") else "global"
+        key = (text.lower(), sc)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "rule": text,
+            "scope": sc,
+            "why": (row["because"] or "源自历史会话决策记录").strip(),
+            "source": "decision",
+            "ts": (row["ts"] or "")[:10],
+            "already_exists": key in existing,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def batch_rules(con, *, action: str, ids: list[int] | None = None, status_filter: str | None = None) -> dict:
+    """Batch approve, dismiss, mark stale, or delete rules by explicit IDs or status bucket."""
+    _ensure_table(con)
+    act = (action or "").strip().lower()
+    if act not in ("approve", "dismiss", "stale", "delete"):
+        raise ValueError(f"invalid batch action {action!r}")
+    where = []
+    params: list = []
+    if ids:
+        clean_ids = [int(i) for i in ids]
+        where.append(f"id IN ({','.join('?' * len(clean_ids))})")
+        params.extend(clean_ids)
+    elif status_filter:
+        if status_filter not in VALID_RULE_STATUSES:
+            raise ValueError(f"invalid status_filter {status_filter!r}")
+        where.append("status = ?")
+        params.append(status_filter)
+    else:
+        raise ValueError("provide ids or status_filter for batch action")
+
+    clause = " AND ".join(where)
+    if act == "delete":
+        affected = con.execute(f"DELETE FROM approved_rules WHERE {clause}", params).rowcount
+    else:
+        target_status = {"approve": "approved", "dismiss": "dismissed", "stale": "stale"}[act]
+        affected = con.execute(
+            f"UPDATE approved_rules SET status=?, updated=? WHERE {clause}",
+            [target_status, _now_iso(), *params],
+        ).rowcount
+    con.commit()
+    return {"action": act, "affected": affected}
+
+
 def seed_candidates_from_decisions(con, *, project: str | None = None, limit: int = 10) -> dict:
     """Zero-LLM helper: promote recent recorded decisions into the human approval queue as candidate rules."""
     _ensure_table(con)
@@ -209,9 +329,16 @@ def merge_fenced_block(existing: str, block: str) -> str:
 
 def export_rules_markdown(con, *, scope: str | None = None, fmt: str = "agents_md") -> dict:
     """Render approved rules as a fenced AGENTS.md/CLAUDE.md block or a valid SKILL.md document."""
-    approved = list_rules(con, status="approved", scope=scope, check_paths=True)
-    norm_scope = _normalize_scope(scope) if scope else "global"
-    title_scope = norm_scope.removeprefix("project:") if norm_scope != "global" else "Global"
+    raw_scope = (scope or "").strip()
+    effective_scope = None if (not raw_scope or raw_scope.lower() == "all") else raw_scope
+    approved = list_rules(con, status="approved", scope=effective_scope, check_paths=True)
+    norm_scope = "all" if effective_scope is None else _normalize_scope(effective_scope)
+    if norm_scope == "all":
+        title_scope = "全部项目"
+    elif norm_scope == "global":
+        title_scope = "全局"
+    else:
+        title_scope = norm_scope.removeprefix("project:")
 
     grouped: dict[str, list[dict]] = {}
     for item in approved:

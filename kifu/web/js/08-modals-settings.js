@@ -159,11 +159,28 @@ async function renderSettingsSchedule(container) {
   try {
     const [sc, wh] = await Promise.all([
       apiFetch("api/schedule"),
-      apiFetch("api/webhook").catch(() => ({enabled: false, provider: "auto", url_configured: false, url_masked: ""})),
+      apiFetch("api/webhook").catch(() => ({
+        enabled: false, provider: "auto", detected_provider: "auto",
+        url_configured: false, url_masked: "", secret_configured: false,
+        chat_id: "", public_url: "", only_when_actionable: false, top_ideas: 3,
+        sections: {ideas: true, promises: true, rules: true, pending: true}, history: [],
+      })),
     ]);
     if (!container.isConnected || S.settingsTab !== "schedule") return;
     const presetIntervals = [30, 60, 180, 360, 720, 1440];
     const isCustomInterval = !presetIntervals.includes(Number(sc.interval_minutes));
+    const sec = wh.sections || {ideas: true, promises: true, rules: true, pending: true};
+    const histHtml = (wh.history || []).length
+      ? `<div class="wh-history">
+          <div class="u-muted-sm">最近推送记录（最多 5 条）</div>
+          ${(wh.history || []).map(h => `
+            <div class="wh-hist-row">
+              <span><span class="wh-dot${h.status === "ok" ? "" : " is-err"}"></span>${esc(fmtDateTime(h.at))} · ${esc(h.provider)} · ${h.trigger === "test" ? "测试" : "定时"}</span>
+              <span>${h.status === "ok" ? `成功 (HTTP ${h.http_status || 200})` : esc(h.error || "失败")}</span>
+            </div>`).join("")}
+        </div>`
+      : "";
+
     container.innerHTML = `
       <form id="sched-form" class="settings-card">
         <div class="settings-card-head">
@@ -230,33 +247,68 @@ async function renderSettingsSchedule(container) {
           <h3>定时摘要 Webhook 轻推送</h3>
           <label class="toggle-chip u-toggle-strong">
             <input type="checkbox" id="wh-enabled" ${wh.enabled ? "checked" : ""}>
-            <span>启用推送</span>
+            <span>启用定时推送</span>
           </label>
         </div>
-        <div class="settings-desc">每次定时整理结束后自动发送极简摘要（沉寂高潜想法、未兑现承诺与待审批规则），支持飞书 / 企业微信 / 钉钉 / Bark / Telegram / 通用 JSON。</div>
+        <div class="settings-desc">每次定时整理结束后自动推送摘要，支持飞书/钉钉 HMAC-SHA256 加签、企业微信 Markdown、Telegram <code>chat_id</code>、Bark 跳转与通用 JSON。</div>
+
         <div class="sched-grid">
           <div class="sched-field">
             <label for="wh-provider">推送通道</label>
             <select id="wh-provider">
-              <option value="auto" ${wh.provider === "auto" ? "selected" : ""}>自动识别</option>
-              <option value="feishu" ${wh.provider === "feishu" ? "selected" : ""}>飞书机器人</option>
-              <option value="wecom" ${wh.provider === "wecom" ? "selected" : ""}>企业微信机器人</option>
-              <option value="dingtalk" ${wh.provider === "dingtalk" ? "selected" : ""}>钉钉机器人</option>
-              <option value="bark" ${wh.provider === "bark" ? "selected" : ""}>Bark</option>
-              <option value="telegram" ${wh.provider === "telegram" ? "selected" : ""}>Telegram Bot</option>
+              <option value="auto" ${wh.provider === "auto" ? "selected" : ""}>自动识别${wh.url_configured && wh.provider === "auto" ? `（当前：${esc(wh.detected_provider)}）` : ""}</option>
+              <option value="feishu" ${wh.provider === "feishu" ? "selected" : ""}>飞书机器人（支持加签 Secret）</option>
+              <option value="wecom" ${wh.provider === "wecom" ? "selected" : ""}>企业微信机器人（Markdown）</option>
+              <option value="dingtalk" ${wh.provider === "dingtalk" ? "selected" : ""}>钉钉机器人（支持加签 Secret）</option>
+              <option value="bark" ${wh.provider === "bark" ? "selected" : ""}>Bark（支持点击直达看板）</option>
+              <option value="telegram" ${wh.provider === "telegram" ? "selected" : ""}>Telegram Bot（需填 Chat ID）</option>
               <option value="generic" ${wh.provider === "generic" ? "selected" : ""}>通用 JSON Webhook</option>
             </select>
           </div>
           <div class="sched-field">
-            <label for="wh-url">Webhook 地址（留空保持已保存地址）</label>
+            <label for="wh-url">Webhook 地址${wh.url_configured ? "（留空保持已保存地址）" : ""}</label>
             <input id="wh-url" type="url" placeholder="${wh.url_configured ? esc(wh.url_masked) : "https://open.feishu.cn/open-apis/bot/v2/hook/..."}" autocomplete="off">
           </div>
+          <div class="sched-field" id="wh-secret-wrap">
+            <label for="wh-secret">加签密钥 Secret（飞书 / 钉钉可选${wh.secret_configured ? " · 已配置" : ""}）</label>
+            <input id="wh-secret" type="password" placeholder="${wh.secret_configured ? "已保存密钥（留空保持不变）" : "未启用加签可留空"}" autocomplete="new-password">
+          </div>
+          <div class="sched-field" id="wh-chatid-wrap">
+            <label for="wh-chatid">Telegram Chat ID（用户/群组 ID）</label>
+            <input id="wh-chatid" type="text" value="${esc(wh.chat_id || "")}" placeholder="如 123456789 或 -100xxxx">
+          </div>
+          <div class="sched-field">
+            <label for="wh-public-url">点击跳转看板地址（可选）</label>
+            <input id="wh-public-url" type="url" value="${esc(wh.public_url || "")}" placeholder="留空默认使用服务端 KIFU_PUBLIC_URL">
+          </div>
+          <div class="sched-field">
+            <label for="wh-top-ideas">优先列出 Top 想法条数</label>
+            <select id="wh-top-ideas">
+              ${[1, 2, 3, 5, 8].map(n => `<option value="${n}" ${Number(wh.top_ideas || 3) === n ? "selected" : ""}>最多 ${n} 条</option>`).join("")}
+            </select>
+          </div>
         </div>
-        ${wh.last_sent ? `<div class="u-muted-sm u-mt-8">上次推送：${esc(fmtDateTime(wh.last_sent))} · ${wh.last_status === "ok" ? "成功" : "失败"}${wh.last_error ? `（${esc(wh.last_error)}）` : ""}</div>` : ""}
+
+        <div class="wh-checks">
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-ideas" ${sec.ideas ? "checked" : ""}><span>待继续想法</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-promises" ${sec.promises ? "checked" : ""}><span>未兑现承诺</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-rules" ${sec.rules ? "checked" : ""}><span>待审批规则</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-pending" ${sec.pending ? "checked" : ""}><span>待提炼队列</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-only-actionable" ${wh.only_when_actionable ? "checked" : ""}><span>无待办时静默不发</span></label>
+        </div>
+
+        <div class="wh-preview-box" id="wh-preview-box">
+          <div class="u-muted-sm">正在加载推送内容实时预览…</div>
+        </div>
+
         <div class="sched-actions">
-          <button type="submit" class="btn btn-primary btn-sm" id="wh-save">保存推送</button>
+          <button type="submit" class="btn btn-primary btn-sm" id="wh-save">保存推送配置</button>
           <button type="button" class="btn btn-ghost btn-sm" id="wh-test" ${wh.url_configured ? "" : "disabled"}>发送测试消息</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="wh-refresh-preview">刷新预览</button>
+          ${wh.secret_configured ? '<button type="button" class="btn btn-ghost btn-sm" id="wh-clear-secret">清除密钥</button>' : ""}
+          ${wh.url_configured ? '<button type="button" class="btn btn-danger btn-sm" id="wh-clear-url">清除地址</button>' : ""}
         </div>
+        ${histHtml}
       </form>
     `;
 
@@ -265,6 +317,67 @@ async function renderSettingsSchedule(container) {
       const isDaily = modeSel.value === "daily";
       $("#sched-interval-wrap").hidden = isDaily;
       $("#sched-daily-wrap").hidden = !isDaily;
+    });
+
+    const syncWhFields = () => {
+      const prov = $("#wh-provider").value;
+      const typedUrl = $("#wh-url").value.trim().toLowerCase();
+      const eff = prov === "auto"
+        ? (typedUrl.includes("api.telegram.org") ? "telegram"
+          : (typedUrl.includes("feishu") || typedUrl.includes("larksuite")) ? "feishu"
+          : typedUrl.includes("dingtalk") ? "dingtalk"
+          : (wh.detected_provider || "auto"))
+        : prov;
+      $("#wh-chatid-wrap").hidden = eff !== "telegram";
+      $("#wh-secret-wrap").hidden = !["auto", "feishu", "dingtalk"].includes(eff);
+    };
+    syncWhFields();
+
+    const collectWhOverrides = () => ({
+      provider: $("#wh-provider").value,
+      url: $("#wh-url").value.trim() || undefined,
+      chat_id: $("#wh-chatid").value.trim(),
+      public_url: $("#wh-public-url").value.trim(),
+      top_ideas: Number($("#wh-top-ideas").value || 3),
+      sections: {
+        ideas: $("#wh-sec-ideas").checked,
+        promises: $("#wh-sec-promises").checked,
+        rules: $("#wh-sec-rules").checked,
+        pending: $("#wh-sec-pending").checked,
+      },
+    });
+
+    let previewTimer = null;
+    const loadPreview = async () => {
+      const box = $("#wh-preview-box");
+      if (!box || !box.isConnected) return;
+      try {
+        const res = await send("POST", "api/webhook/preview", collectWhOverrides());
+        if (!box.isConnected) return;
+        const dg = res.digest || {};
+        box.innerHTML = `
+          <div class="u-row-between">
+            <span class="u-muted-sm">实时推送效果预览</span>
+            <span class="chip">通道格式：${esc(res.provider || "generic")}</span>
+          </div>
+          <div class="wh-preview-title">${esc(dg.title || "")}</div>
+          <div class="wh-preview-body">${esc(dg.body || "")}</div>
+          <details><summary>查看实际发送的 JSON Payload</summary><pre class="export-preview">${esc(JSON.stringify(res.payload || {}, null, 2))}</pre></details>
+        `;
+      } catch (ex) {
+        if (box.isConnected) box.innerHTML = `<div class="u-muted-sm is-danger">预览失败：${esc(ex.message)}</div>`;
+      }
+    };
+    const schedulePreview = () => {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(loadPreview, 220);
+    };
+    loadPreview();
+
+    ["#wh-provider", "#wh-url", "#wh-chatid", "#wh-public-url", "#wh-top-ideas",
+      "#wh-sec-ideas", "#wh-sec-promises", "#wh-sec-rules", "#wh-sec-pending"].forEach(sel => {
+      $(sel)?.addEventListener("change", () => { syncWhFields(); schedulePreview(); });
+      $(sel)?.addEventListener("input", () => { syncWhFields(); schedulePreview(); });
     });
 
     $("#sched-form").addEventListener("submit", async e => {
@@ -305,12 +418,20 @@ async function renderSettingsSchedule(container) {
       const btn = $("#wh-save");
       btn.disabled = true;
       try {
+        const ov = collectWhOverrides();
         const rawUrl = $("#wh-url").value.trim();
+        const rawSecret = $("#wh-secret").value.trim();
         const body = {
           enabled: $("#wh-enabled").checked,
-          provider: $("#wh-provider").value,
+          provider: ov.provider,
+          chat_id: ov.chat_id,
+          public_url: ov.public_url,
+          top_ideas: ov.top_ideas,
+          only_when_actionable: $("#wh-only-actionable").checked,
+          sections: ov.sections,
         };
         if (rawUrl) body.url = rawUrl;
+        if (rawSecret) body.secret = rawSecret;
         await send("PUT", "api/webhook", body);
         toast("Webhook 推送配置已保存", "ok");
         renderSettingsSchedule(container);
@@ -332,117 +453,357 @@ async function renderSettingsSchedule(container) {
         toast(ex.message, "error");
       }
     });
+    $("#wh-refresh-preview").addEventListener("click", () => loadPreview());
+    $("#wh-clear-secret")?.addEventListener("click", async () => {
+      try {
+        await send("PUT", "api/webhook", {enabled: $("#wh-enabled").checked, provider: $("#wh-provider").value, clear_secret: true});
+        toast("已清除加签密钥", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) { toast(ex.message, "error"); }
+    });
+    $("#wh-clear-url")?.addEventListener("click", async () => {
+      try {
+        await send("PUT", "api/webhook", {enabled: false, provider: $("#wh-provider").value, clear_url: true});
+        toast("已清除 Webhook 地址并停用推送", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) { toast(ex.message, "error"); }
+    });
   } catch (ex) {
     if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
   }
 }
 
 async function renderSettingsRules(container) {
-  container.innerHTML = '<div class="empty">正在读取规则审批池…</div>';
+  if (!S.rulesUI) {
+    S.rulesUI = {status: "all", scope: "", exportScope: "all", exportFmt: "agents_md", includeMarked: false, editId: null, showPicker: false};
+  }
+  const st = S.rulesUI;
+  container.innerHTML = '<div class="empty">正在读取规则审批池与导出工作台…</div>';
   try {
-    const res = await apiFetch("api/approved-rules");
+    const qs = new URLSearchParams();
+    if (st.status && st.status !== "all") qs.set("status", st.status);
+    if (st.scope) qs.set("scope", st.scope);
+    const res = await apiFetch(`api/approved-rules${qs.toString() ? "?" + qs.toString() : ""}`);
     if (!container.isConnected || S.settingsTab !== "rules") return;
+
     const items = res.items || [];
-    const statusText = {candidate: "待审批", approved: "已批准", stale: "已过期", dismissed: "已忽略"};
-    const rowsHtml = items.length
-      ? items.map(r => `
-        <div class="proj-row${r.status === "dismissed" || r.status === "stale" ? " is-archived" : ""}">
-          <div class="proj-info">
-            <div class="proj-name">
-              <span class="chip">${esc(statusText[r.status] || r.status)}</span>
-              <span class="chip">${esc(r.scope)}</span>
-              <span>${esc(r.rule)}</span>
-            </div>
-            ${r.why ? `<div class="proj-sub">原因：${esc(r.why)}</div>` : ""}
-            ${(r.stale_paths || []).length ? `<div class="u-muted-sm is-danger">⚠ 失效路径：${esc(r.stale_paths.join(", "))}</div>` : ""}
-          </div>
-          <div class="proj-ops">
-            ${r.status !== "approved" ? `<button type="button" class="btn btn-primary btn-xs" data-rule-status="${r.id}:approved">批准</button>` : ""}
-            ${r.status !== "dismissed" ? `<button type="button" class="btn btn-ghost btn-xs" data-rule-status="${r.id}:dismissed">忽略</button>` : ""}
-            <button type="button" class="btn btn-ghost btn-xs" data-rule-del="${r.id}">删除</button>
-          </div>
-        </div>`).join("")
-      : '<div class="u-muted-pad">暂无候选或已批准规则。可手动添加、通过 MCP 提议，或点击下方一键从历史决策生成候选。</div>';
+    const counts = res.counts || {all: items.length, candidate: 0, approved: 0, stale: 0, dismissed: 0};
+    const activeProjects = S.projectsList.filter(p => !p.archived).map(p => p.name);
+    const scopeOptions = [
+      ["", "全部作用域"],
+      ["global", "全局 (global)"],
+      ...activeProjects.map(p => [`project:${p}`, `项目：${p}`]),
+    ];
+    const exportScopeOptions = [
+      ["all", "全部项目（含全局）"],
+      ["global", "仅全局 (global)"],
+      ...activeProjects.map(p => [p, `项目：${p}`]),
+    ];
+    const statusLabel = {candidate: "待审批", approved: "已批准", stale: "已过期", dismissed: "已忽略"};
+    const sourceLabel = {manual: "手动", decision: "决策转化", recurring: "高频纠正", "agent:mcp": "MCP 提议"};
+
+    const ruleCardsHtml = items.length
+      ? items.map(r => {
+          if (st.editId === r.id) {
+            return `
+              <form class="rule-card" data-rule-edit-form="${r.id}">
+                <div class="rule-form-grid u-mt-0">
+                  <input class="is-full" name="rule" type="text" value="${esc(r.rule)}" required>
+                  <input name="scope" type="text" value="${esc(r.scope)}" placeholder="global 或 project:名称">
+                  <input name="why" type="text" value="${esc(r.why || "")}" placeholder="原因说明（可选）">
+                </div>
+                <div class="u-row-wrap">
+                  <button type="submit" class="btn btn-primary btn-xs">保存修改</button>
+                  <button type="button" class="btn btn-ghost btn-xs" data-rule-edit-cancel="1">取消</button>
+                </div>
+              </form>`;
+          }
+          const muted = r.status === "dismissed" || r.status === "stale";
+          return `
+            <div class="rule-card${muted ? " is-muted" : ""}">
+              <div class="rule-card-head">
+                <div class="rule-badges">
+                  <span class="rule-badge st-${esc(r.status)}">${esc(statusLabel[r.status] || r.status)}</span>
+                  <span class="chip">${esc(r.scope)}</span>
+                  <span class="u-muted-sm">${esc(sourceLabel[r.source] || r.source)}</span>
+                </div>
+                <div class="proj-ops">
+                  ${r.status !== "approved" ? `<button type="button" class="btn btn-primary btn-xs" data-rule-status="${r.id}:approved">批准</button>` : ""}
+                  ${r.status === "approved" ? `<button type="button" class="btn btn-ghost btn-xs" data-rule-status="${r.id}:candidate">退回待审</button>` : ""}
+                  <button type="button" class="btn btn-ghost btn-xs" data-rule-edit="${r.id}">编辑</button>
+                  ${r.status !== "dismissed" ? `<button type="button" class="btn btn-ghost btn-xs" data-rule-status="${r.id}:dismissed">忽略</button>` : ""}
+                  <button type="button" class="btn btn-ghost btn-xs" data-rule-del="${r.id}">删除</button>
+                </div>
+              </div>
+              <div class="rule-text">${esc(r.rule)}</div>
+              ${r.why ? `<div class="proj-sub">原因：${esc(r.why)}</div>` : ""}
+              ${(r.stale_paths || []).length ? `
+                <div class="rule-stale-warn">
+                  <span>⚠ 检测到失效路径：<code>${esc(r.stale_paths.join(", "))}</code></span>
+                  ${r.status !== "stale" ? `<button type="button" class="btn btn-ghost btn-xs" data-rule-status="${r.id}:stale">标为已过期</button>` : ""}
+                </div>` : ""}
+            </div>`;
+        }).join("")
+      : '<div class="u-muted-pad">当前筛选条件下暂无规则。可下方新增，或点击「从历史决策 / 纠正挑选导入」。</div>';
 
     container.innerHTML = `
       <div class="settings-card">
         <div class="settings-card-head">
-          <h3>一键反哺与 Obsidian Markdown 导出</h3>
+          <h3>规则审批池（仅已批准规则参与导出与开局简报）</h3>
+          <div class="u-row-wrap">
+            ${counts.candidate ? `<button type="button" class="btn btn-primary btn-xs" id="btn-batch-approve">一键批准待审 (${counts.candidate})</button>` : ""}
+            ${counts.dismissed ? `<button type="button" class="btn btn-ghost btn-xs" id="btn-batch-purge">清空已忽略 (${counts.dismissed})</button>` : ""}
+          </div>
         </div>
-        <div class="settings-desc">仅导出经人工「批准」的正式规则；在任意设备也可运行 <code>kifu_push.py sync-rules</code> 或 <code>export-md</code> 同步到本地仓库与 Obsidian。</div>
-        <div class="u-row-wrap">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-copy-agents">复制 AGENTS.md 区块</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-skill">复制 SKILL.md 技能</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-dl-obsidian">下载 Obsidian Markdown (.zip)</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-seed-rules">从历史决策生成候选</button>
+
+        <div class="rule-toolbar">
+          <div class="rule-tabs" role="tablist">
+            ${[["all", "全部"], ["candidate", "待审批"], ["approved", "已批准"], ["stale", "已过期"], ["dismissed", "已忽略"]].map(([k, lbl]) =>
+              `<button type="button" class="rule-tab" role="tab" data-rule-filter="${k}" aria-selected="${st.status === k}">${lbl} (${counts[k] || 0})</button>`
+            ).join("")}
+          </div>
+          <select id="rule-scope-filter" aria-label="按作用域筛选">
+            ${scopeOptions.map(([v, l]) => `<option value="${esc(v)}" ${st.scope === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
+          </select>
         </div>
+
+        <form id="rule-add-form">
+          <div class="rule-form-grid">
+            <input class="is-full" id="rule-text" type="text" placeholder="新增规范条文（如：修改 kifu/parsers 后必须执行 build_skill_push.py）" required>
+            <input id="rule-scope" list="kifu-rule-scopes" type="text" value="${esc(st.scope || "global")}" placeholder="作用域：global 或项目名">
+            <input id="rule-why" type="text" placeholder="原因或触发背景（可选）">
+          </div>
+          <datalist id="kifu-rule-scopes">
+            <option value="global"></option>
+            ${activeProjects.map(p => `<option value="project:${esc(p)}"></option>`).join("")}
+          </datalist>
+          <div class="u-row-wrap u-mt-8">
+            <button type="submit" class="btn btn-primary btn-xs" data-add-mode="approved">新增并直接批准</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-add-candidate">存为待审批候选</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-toggle-picker">${st.showPicker ? "收起候选挑选器" : "从历史决策 / 纠正挑选导入…"}</button>
+          </div>
+        </form>
+
+        <div id="cand-picker-slot" ${st.showPicker ? "" : "hidden"}></div>
+
+        <div class="proj-list u-mt-8">${ruleCardsHtml}</div>
       </div>
 
-      <form id="rule-add-form" class="proj-form">
-        <input id="rule-text" type="text" placeholder="新增规则（如：修改 kifu/parsers 后必须执行 build_skill_push.py）" required>
-        <input id="rule-scope" type="text" placeholder="作用域（global 或项目名）" value="global">
-        <input id="rule-why" type="text" placeholder="原因说明（可选）">
-        <button type="submit" class="btn btn-primary btn-sm">新增并批准</button>
-      </form>
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>导出与跨设备同步工作台（实时预览）</h3>
+        </div>
+        <div class="rule-toolbar">
+          <div class="rule-tabs" role="tablist">
+            ${[["agents_md", "AGENTS.md 区块"], ["skill_md", "SKILL.md 技能"], ["obsidian", "Obsidian Markdown 包"]].map(([f, lbl]) =>
+              `<button type="button" class="rule-tab" role="tab" data-exp-fmt="${f}" aria-selected="${st.exportFmt === f}">${lbl}</button>`
+            ).join("")}
+          </div>
+          <div class="u-row-wrap">
+            <select id="exp-scope" aria-label="导出范围">
+              ${exportScopeOptions.map(([v, l]) => `<option value="${esc(v)}" ${st.exportScope === v ? "selected" : ""}>${esc(l)}</option>`).join("")}
+            </select>
+            <label class="toggle-chip" id="exp-marked-wrap" ${st.exportFmt === "obsidian" ? "" : "hidden"}>
+              <input type="checkbox" id="exp-include-marked" ${st.includeMarked ? "checked" : ""}>
+              <span>含已完成/暂缓/忽略</span>
+            </label>
+          </div>
+        </div>
 
-      <div class="proj-section-title"><span>规则审批列表</span><span>${items.length} 条</span></div>
-      <div class="proj-list">${rowsHtml}</div>
+        <div id="exp-preview-meta" class="u-muted-sm">正在生成预览…</div>
+        <pre id="exp-preview-code" class="export-preview"></pre>
+
+        <div class="u-row-wrap">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-exp-primary">${st.exportFmt === "obsidian" ? "下载 Obsidian Markdown (.zip)" : "复制当前预览内容"}</button>
+        </div>
+
+        <div class="u-muted-sm u-mt-8">跨设备本机同步命令（点击复制）：</div>
+        <pre class="hub-code" id="exp-cli-cmd" data-copy></pre>
+      </div>
     `;
 
-    $("#btn-copy-agents").addEventListener("click", async () => {
+    // ---- Export Workbench Live Preview ----
+    let currentExportText = "";
+    const refreshExportPreview = async () => {
+      const metaEl = $("#exp-preview-meta");
+      const codeEl = $("#exp-preview-code");
+      const cmdEl = $("#exp-cli-cmd");
+      if (!metaEl || !codeEl || !metaEl.isConnected) return;
+      const scopeParam = st.exportScope === "all" ? "" : st.exportScope;
+      const projArg = scopeParam && scopeParam !== "global" ? ` --project "${scopeParam}"` : "";
+      if (st.exportFmt === "obsidian") {
+        cmdEl.textContent = `python3 scripts/kifu_push.py export-md --out ./kifu-vault${projArg}${st.includeMarked ? " --include-marked" : ""}`;
+        const p = new URLSearchParams({format: "json"});
+        if (scopeParam && scopeParam !== "global") p.set("project", scopeParam);
+        if (st.includeMarked) p.set("include_marked", "true");
+        try {
+          const data = await apiFetch(`api/export/markdown?${p.toString()}`);
+          if (!codeEl.isConnected) return;
+          const files = data.files || [];
+          metaEl.textContent = `预计打包 ${files.length} 个带 YAML Frontmatter 的 Markdown 文件（含 Index.md、活跃想法、ADR 决策与已批准规则）`;
+          const tree = files.slice(0, 15).map(f => `• ${f.path}`).join("\n") + (files.length > 15 ? `\n… 另有 ${files.length - 15} 个文件` : "");
+          const sample = files[0] ? `\n\n--- ${files[0].path} 预览 ---\n${files[0].content.slice(0, 600)}` : "";
+          codeEl.textContent = tree + sample;
+        } catch (ex) {
+          metaEl.textContent = `预览失败：${ex.message}`;
+        }
+      } else {
+        cmdEl.textContent = `python3 scripts/kifu_push.py sync-rules${projArg} --target AGENTS.md`;
+        const p = new URLSearchParams({format: st.exportFmt});
+        if (scopeParam) p.set("scope", scopeParam);
+        try {
+          const data = await apiFetch(`api/approved-rules/export?${p.toString()}`);
+          if (!codeEl.isConnected) return;
+          currentExportText = data.content || "";
+          metaEl.textContent = `文件名：${data.filename} · 包含 ${data.count} 条已批准规则（${currentExportText.length} 字符）`;
+          codeEl.textContent = currentExportText;
+        } catch (ex) {
+          metaEl.textContent = `预览失败：${ex.message}`;
+        }
+      }
+    };
+    refreshExportPreview();
+
+    // ---- Candidate Picker (from Decisions + Recurring Corrections) ----
+    const loadPicker = async () => {
+      const slot = $("#cand-picker-slot");
+      if (!slot || slot.hidden) return;
+      slot.innerHTML = '<div class="cand-picker"><div class="u-muted-sm">正在扫描历史决策与高频纠正…</div></div>';
       try {
-        const exp = await apiFetch("api/approved-rules/export?format=agents_md");
-        await copyText(exp.content || "");
-        toast(`已复制 AGENTS.md 规则区块（${exp.count} 条已批准规则）`, "ok");
-      } catch (ex) { toast("导出失败：" + ex.message, "error"); }
+        const proj = st.scope.startsWith("project:") ? st.scope.slice(8) : "";
+        const p = new URLSearchParams({limit: "25"});
+        if (proj) p.set("project", proj);
+        const data = await apiFetch(`api/approved-rules/candidates-preview?${p.toString()}`);
+        if (!slot.isConnected) return;
+        const fresh = (data.items || []).filter(x => !x.already_exists);
+        if (!fresh.length) {
+          slot.innerHTML = '<div class="cand-picker"><div class="u-muted-sm">当前没有未导入的新决策或重复纠正候选。</div></div>';
+          return;
+        }
+        slot.innerHTML = `
+          <div class="cand-picker">
+            <div class="u-row-between">
+              <b>勾选要导入的条目（共 ${fresh.length} 条未导入）</b>
+              <div class="u-row-wrap">
+                <button type="button" class="btn btn-ghost btn-xs" id="cand-sel-all">全选</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="cand-import-cand">导入为待审批</button>
+                <button type="button" class="btn btn-primary btn-xs" id="cand-import-app">导入并直接批准</button>
+              </div>
+            </div>
+            <div>
+              ${fresh.map((c, idx) => `
+                <label class="cand-item">
+                  <input type="checkbox" data-cand-idx="${idx}" checked>
+                  <div>
+                    <div><span class="chip">${esc(c.scope)}</span> <span class="u-muted-sm">${esc(c.source === "recurring" ? "高频纠正" : `决策 ${c.ts}`)}</span></div>
+                    <div class="rule-text">${esc(c.rule)}</div>
+                    ${c.why ? `<div class="proj-sub">${esc(c.why)}</div>` : ""}
+                  </div>
+                </label>`).join("")}
+            </div>
+          </div>
+        `;
+        $("#cand-sel-all").addEventListener("click", () => {
+          const boxes = [...slot.querySelectorAll("[data-cand-idx]")];
+          const allChecked = boxes.every(b => b.checked);
+          boxes.forEach(b => { b.checked = !allChecked; });
+        });
+        const importSelected = async targetStatus => {
+          const picked = [...slot.querySelectorAll("[data-cand-idx]:checked")].map(b => fresh[Number(b.dataset.candIdx)]);
+          if (!picked.length) { toast("请至少勾选一条", "error"); return; }
+          try {
+            for (const c of picked) {
+              await send("POST", "api/approved-rules", {
+                rule: c.rule, scope: c.scope, why: c.why, source: c.source, status: targetStatus,
+              });
+            }
+            st.showPicker = false;
+            toast(`已导入 ${picked.length} 条规则`, "ok");
+            renderSettingsRules(container);
+          } catch (ex) { toast("导入失败：" + ex.message, "error"); }
+        };
+        $("#cand-import-cand").addEventListener("click", () => importSelected("candidate"));
+        $("#cand-import-app").addEventListener("click", () => importSelected("approved"));
+      } catch (ex) {
+        if (slot.isConnected) slot.innerHTML = `<div class="cand-picker"><div class="auth-error">${esc(ex.message)}</div></div>`;
+      }
+    };
+    if (st.showPicker) loadPicker();
+
+    // ---- Event Wiring ----
+    container.querySelectorAll("[data-rule-filter]").forEach(btn => btn.addEventListener("click", () => {
+      st.status = btn.dataset.ruleFilter;
+      st.editId = null;
+      renderSettingsRules(container);
+    }));
+    $("#rule-scope-filter").addEventListener("change", e => {
+      st.scope = e.target.value;
+      st.editId = null;
+      renderSettingsRules(container);
     });
-    $("#btn-copy-skill").addEventListener("click", async () => {
-      try {
-        const exp = await apiFetch("api/approved-rules/export?format=skill_md");
-        await copyText(exp.content || "");
-        toast(`已复制 SKILL.md（${exp.count} 条已批准规则）`, "ok");
-      } catch (ex) { toast("导出失败：" + ex.message, "error"); }
-    });
-    $("#btn-dl-obsidian").addEventListener("click", async () => {
-      try {
-        const r = await fetch("api/export/markdown?format=zip", {credentials: "same-origin"});
-        if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const blob = await r.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url; a.download = "kifu-obsidian-export.zip";
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
-        toast("Obsidian Markdown 知识包已开始下载", "ok");
-      } catch (ex) { toast("下载失败：" + ex.message, "error"); }
-    });
-    $("#btn-seed-rules").addEventListener("click", async () => {
-      try {
-        const seeded = await send("POST", "api/approved-rules/seed", {limit: 10});
-        toast(`已从历史决策提取 ${seeded.seeded} 条候选规则`, "ok");
-        renderSettingsRules(container);
-      } catch (ex) { toast("生成失败：" + ex.message, "error"); }
-    });
-    $("#rule-add-form").addEventListener("submit", async e => {
-      e.preventDefault();
+    const submitNewRule = async statusVal => {
+      const ruleText = $("#rule-text").value.trim();
+      if (!ruleText) { toast("请输入规则内容", "error"); return; }
       try {
         await send("POST", "api/approved-rules", {
-          rule: $("#rule-text").value.trim(),
+          rule: ruleText,
           scope: $("#rule-scope").value.trim() || "global",
           why: $("#rule-why").value.trim(),
-          status: "approved",
+          status: statusVal,
         });
-        toast("规则已批准入库", "ok");
+        toast(statusVal === "approved" ? "规则已批准入库" : "已加入待审批候选", "ok");
         renderSettingsRules(container);
       } catch (ex) { toast("添加失败：" + ex.message, "error"); }
+    };
+    $("#rule-add-form").addEventListener("submit", e => { e.preventDefault(); submitNewRule("approved"); });
+    $("#btn-add-candidate").addEventListener("click", () => submitNewRule("candidate"));
+    $("#btn-toggle-picker").addEventListener("click", () => {
+      st.showPicker = !st.showPicker;
+      renderSettingsRules(container);
+    });
+    $("#btn-batch-approve")?.addEventListener("click", async () => {
+      try {
+        const r = await send("POST", "api/approved-rules/batch", {action: "approve", status_filter: "candidate"});
+        toast(`已批量批准 ${r.affected} 条待审规则`, "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast(ex.message, "error"); }
+    });
+    $("#btn-batch-purge")?.addEventListener("click", async () => {
+      try {
+        const r = await send("POST", "api/approved-rules/batch", {action: "delete", status_filter: "dismissed"});
+        toast(`已清空 ${r.affected} 条已忽略规则`, "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast(ex.message, "error"); }
     });
     container.querySelectorAll("[data-rule-status]").forEach(btn => btn.addEventListener("click", async () => {
-      const [id, st] = btn.dataset.ruleStatus.split(":");
+      const [id, newSt] = btn.dataset.ruleStatus.split(":");
       try {
-        await send("PUT", `api/approved-rules/${id}`, {status: st});
-        toast(st === "approved" ? "已批准规则" : "已更新规则状态", "ok");
+        await send("PUT", `api/approved-rules/${id}`, {status: newSt});
+        toast("规则状态已更新", "ok");
         renderSettingsRules(container);
       } catch (ex) { toast("操作失败：" + ex.message, "error"); }
+    }));
+    container.querySelectorAll("[data-rule-edit]").forEach(btn => btn.addEventListener("click", () => {
+      st.editId = Number(btn.dataset.ruleEdit);
+      renderSettingsRules(container);
+    }));
+    container.querySelectorAll("[data-rule-edit-cancel]").forEach(btn => btn.addEventListener("click", () => {
+      st.editId = null;
+      renderSettingsRules(container);
+    }));
+    container.querySelectorAll("[data-rule-edit-form]").forEach(form => form.addEventListener("submit", async e => {
+      e.preventDefault();
+      const id = Number(form.dataset.ruleEditForm);
+      try {
+        await send("PUT", `api/approved-rules/${id}`, {
+          rule: form.elements.rule.value.trim(),
+          scope: form.elements.scope.value.trim() || "global",
+          why: form.elements.why.value.trim(),
+        });
+        st.editId = null;
+        toast("规则已更新", "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast("保存失败：" + ex.message, "error"); }
     }));
     container.querySelectorAll("[data-rule-del]").forEach(btn => btn.addEventListener("click", async () => {
       try {
@@ -451,6 +812,41 @@ async function renderSettingsRules(container) {
         renderSettingsRules(container);
       } catch (ex) { toast("删除失败：" + ex.message, "error"); }
     }));
+    container.querySelectorAll("[data-exp-fmt]").forEach(btn => btn.addEventListener("click", () => {
+      st.exportFmt = btn.dataset.expFmt;
+      renderSettingsRules(container);
+    }));
+    $("#exp-scope").addEventListener("change", e => {
+      st.exportScope = e.target.value;
+      refreshExportPreview();
+    });
+    $("#exp-include-marked").addEventListener("change", e => {
+      st.includeMarked = e.target.checked;
+      refreshExportPreview();
+    });
+    $("#btn-exp-primary").addEventListener("click", async () => {
+      if (st.exportFmt === "obsidian") {
+        const p = new URLSearchParams({format: "zip"});
+        const scopeParam = st.exportScope === "all" ? "" : st.exportScope;
+        if (scopeParam && scopeParam !== "global") p.set("project", scopeParam);
+        if (st.includeMarked) p.set("include_marked", "true");
+        try {
+          const r = await fetch(`api/export/markdown?${p.toString()}`, {credentials: "same-origin"});
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const blob = await r.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `kifu-obsidian-${scopeParam || "all"}.zip`;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast("Obsidian Markdown 知识包已开始下载", "ok");
+        } catch (ex) { toast("下载失败：" + ex.message, "error"); }
+      } else {
+        await copyText(currentExportText);
+        toast(`已复制 ${st.exportFmt === "skill_md" ? "SKILL.md" : "AGENTS.md"} 导出内容`, "ok");
+      }
+    });
   } catch (ex) {
     if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
   }
