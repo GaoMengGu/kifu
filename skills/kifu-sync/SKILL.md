@@ -1,6 +1,6 @@
 ---
 name: kifu-sync
-description: "Multi-device local session collector and distillation/consolidation workflow for Kifu. Works together with Kifu's Remote MCP (`/mcp`): use `kifu_push.py collect` or `kifu_push.py mcp-local` on each machine to push local coding-agent logs (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cline, Hermes, OpenCode), then distill and consolidate ideas either via Remote MCP tools (Gemini Web/Desktop, Claude, Cursor, Antigravity, DSH) or via `kifu_push.py` CLI fallback when running offline/LAN-only."
+description: "Multi-device local session collector, startup context brief, rule sync, and distillation/consolidation workflow for Kifu. Works together with Kifu's Remote MCP (`/mcp`): use `kifu_push.py collect` or `kifu_push.py mcp-local` on each machine to push local coding-agent logs (Claude Code, Codex, Gemini CLI, Antigravity CLI/IDE, DSH, Cursor, Cline, Hermes, OpenCode) or import ChatGPT/Claude.ai exports, sync approved rules into `AGENTS.md`, fetch <300-token project startup context, and distill/consolidate ideas via Remote MCP."
 ---
 
 # Kifu Multi-Device & Multi-Agent Sync / Distillation Skill

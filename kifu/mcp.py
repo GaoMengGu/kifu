@@ -10,7 +10,7 @@ import json
 import os
 import sys
 
-from . import brief, config, db, ingest, link, marks, report
+from . import brief, config, db, ingest, knowledge, link, marks, report
 from .extract import area_of, project_name
 
 SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -59,6 +59,7 @@ WORK_TOOL_NAMES = frozenset({
     "kifu_decisions",
     "kifu_why",
     "kifu_mark",
+    "kifu_rules",
 })
 INGEST_TOOL_NAMES = frozenset({
     "kifu_ingest_status",
@@ -147,6 +148,15 @@ TOOLS = [
      "annotations": _WRITE_SAFE,
      "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "parked", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
+    {"name": "kifu_rules",
+     "description": "List human-approved coding rules or propose a new candidate rule for human approval in Kifu (never auto-approved).",
+     "annotations": _WRITE_SAFE,
+     "inputSchema": _schema({
+         "action": {"type": "string", "enum": ["list", "propose"], "description": "default 'list'"},
+         "scope": {"type": "string", "description": "Optional 'global' or project name"},
+         "rule": {"type": "string", "description": "Required when action='propose': one imperative rule sentence"},
+         "why": {"type": "string", "description": "Optional rationale when proposing a rule"},
+     })},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
                     "multi-session consolidation clusters count, embedding status, and target output language.",
@@ -300,6 +310,20 @@ def call(name, args, *, remote: bool = False):
             _invalidate_server_cache()
             return res
 
+        if name == "kifu_rules":
+            action = (args.get("action") or "list").strip().lower()
+            if action == "propose":
+                created = knowledge.create_rule(
+                    con,
+                    rule=args.get("rule") or "",
+                    scope=args.get("scope") or "global",
+                    why=args.get("why") or "",
+                    source="agent:mcp",
+                    status="candidate",
+                )
+                return {"proposed": created}
+            items = knowledge.list_rules(con, status="approved", scope=args.get("scope"), check_paths=False)
+            return {"total": len(items), "rules": items}
         if name == "kifu_session":
             return _session_detail(con, args)
 

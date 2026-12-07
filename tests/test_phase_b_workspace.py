@@ -1,0 +1,359 @@
+"""Phase B tests: cross-device /api/context, rule approval & AGENTS/SKILL/Obsidian export, Webhooks, Cursor & web chat import."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import sqlite3
+import sys
+import zipfile
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from kifu import api, config, db, embed, ingest, report
+from kifu.parsers import tools as parser_tools
+from kifu.server import notify
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _load_push_cli():
+    script = REPO / "skills" / "kifu-sync" / "scripts" / "kifu_push.py"
+    spec = importlib.util.spec_from_file_location("kifu_push_phase_b", str(script))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fake_embed(texts: list[str], **_kw) -> np.ndarray:
+    vecs = []
+    for text in texts:
+        v = np.zeros(16, dtype=np.float32)
+        h = int(hashlib.sha256((text or "").encode()).hexdigest()[:8], 16)
+        v[h % 16] = 1.0
+        vecs.append(v)
+    return np.vstack(vecs)
+
+
+def _setup_env(tmp_path: Path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        f'data_dir = "{data_dir.as_posix()}"\n'
+        f'language = "简体中文"\n'
+        f'project_roots = ["~/code", "D:/code"]\n'
+        f'embed_url = "http://mock-embed.local/v1"\n'
+        f'allowed_hosts = ["127.0.0.1", "localhost"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("KIFU_CONFIG", str(cfg_file))
+    monkeypatch.setenv("KIFU_AUTH_KEY", "mgmt-secret-key")
+    monkeypatch.setenv("KIFU_INGEST_KEY", "ingest-only-key")
+    config.set_current(config.load(str(cfg_file)))
+    with db.managed() as con:
+        assert con.execute("SELECT 1").fetchone()[0] == 1
+    api._invalidate()
+    monkeypatch.setattr(embed, "embed_texts", _fake_embed)
+    monkeypatch.setattr(ingest.embed, "embed_texts", _fake_embed)
+    monkeypatch.setattr(report, "habits", type("H", (), {"compute": staticmethod(lambda _c: {})})())
+    return TestClient(api.app, base_url="http://127.0.0.1")
+
+
+def test_context_rules_approval_export_and_cli_sync(tmp_path, monkeypatch, capsys):
+    client = _setup_env(tmp_path, monkeypatch)
+    mgmt = {"Authorization": "Bearer mgmt-secret-key"}
+    ing = {"Authorization": "Bearer ingest-only-key"}
+
+    # Seed one session + thread + decision + promise via MCP kifu_push_analysis
+    push_res = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "kifu_push_analysis",
+                "arguments": {
+                    "analyses": [
+                        {
+                            "session_id": "gemini-phaseb-ctx",
+                            "project": "kifu",
+                            "title": "Phase B 架构评审",
+                            "threads": [
+                                {
+                                    "title": "实现跨设备开局 3 秒简报与规则审批",
+                                    "kind": "idea",
+                                    "status": "started",
+                                    "summary": "为多设备编码 Agent 提供 300 Token 以内的开局简报与人工审批规则导出。",
+                                    "loose_ends": ["落地 sync-rules 到 AGENTS.md"],
+                                    "next_step": "编写 workspace 路由与测试",
+                                }
+                            ],
+                            "decisions": [
+                                {
+                                    "text": "kifu/parsers 必须保持纯标准库可静态导入",
+                                    "because": "保证单文件 kifu_push.py 零依赖运行",
+                                }
+                            ],
+                            "promises": [{"text": "补充 Cursor 与 ChatGPT 导入单测"}],
+                        }
+                    ]
+                },
+            },
+        },
+        headers=ing,
+    )
+    assert push_res.status_code == 200 and push_res.json()["result"]["isError"] is False
+
+    # 1. Propose a candidate rule via MCP kifu_rules (must stay 'candidate', never auto-approved!)
+    prop = client.post(
+        "/mcp?mode=work",
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "kifu_rules",
+                "arguments": {
+                    "action": "propose",
+                    "scope": "kifu",
+                    "rule": "修改 parsers 后必须运行 build_skill_push.py",
+                    "why": "避免单文件漂移",
+                },
+            },
+        },
+        headers=ing,
+    )
+    assert prop.status_code == 200 and prop.json()["result"]["isError"] is False
+    proposed = json.loads(prop.json()["result"]["content"][0]["text"])["proposed"]
+    assert proposed["status"] == "candidate" and proposed["scope"] == "project:kifu"
+
+    # Candidate rule must NOT appear in /api/context or approved export before human approval
+    ctx_before = client.get("/api/context", params={"cwd": "D:/code/kifu"}, headers=ing)
+    assert ctx_before.status_code == 200
+    assert ctx_before.json()["area"] == "kifu"
+    assert ctx_before.json()["rules"] == []
+    assert len(ctx_before.json()["ideas"]) == 1
+    assert len(ctx_before.json()["promises"]) == 1
+    assert len(ctx_before.json()["decisions"]) == 1
+
+    # 2. Seed candidates from decisions (zero-LLM) and approve the proposed rule (requires admin key!)
+    assert client.post("/api/approved-rules/seed", json={"project": "kifu"}, headers=ing).status_code == 401
+    seeded = client.post("/api/approved-rules/seed", json={"project": "kifu"}, headers=mgmt)
+    assert seeded.status_code == 200 and seeded.json()["seeded"] == 1
+
+    listed = client.get("/api/approved-rules", headers=mgmt).json()
+    assert listed["total"] == 2
+
+    approve = client.put(f"/api/approved-rules/{proposed['id']}", json={"status": "approved"}, headers=mgmt)
+    assert approve.status_code == 200 and approve.json()["status"] == "approved"
+
+    # Now /api/context includes the approved rule and stays ultra-compact
+    ctx_after = client.get("/api/context", params={"project": "kifu"}, headers=ing).json()
+    assert len(ctx_after["rules"]) == 1
+    assert "build_skill_push.py" in ctx_after["text"]
+    assert ctx_after["approx_tokens"] < 300
+
+    # Export as fenced AGENTS.md and valid quoted SKILL.md
+    exp_agents = client.get("/api/approved-rules/export", params={"scope": "kifu", "format": "agents_md"}, headers=ing).json()
+    assert "<!-- kifu:rules:start -->" in exp_agents["content"] and exp_agents["count"] == 1
+    exp_skill = client.get("/api/approved-rules/export", params={"scope": "kifu", "format": "skill_md"}, headers=ing).json()
+    assert 'description: "' in exp_skill["content"] and "build_skill_push.py" in exp_skill["content"]
+
+    # Export Obsidian Markdown (.zip and JSON)
+    zip_res = client.get("/api/export/markdown", params={"project": "kifu", "format": "zip"}, headers=ing)
+    assert zip_res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zip_res.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "Index.md" in names
+        assert "Rules/AGENTS-rules.md" in names
+        assert any(n.startswith("Projects/kifu/Ideas/") for n in names)
+        assert "Projects/kifu/Decisions.md" in names
+
+    # 3. Verify standalone kifu_push.py context, sync-rules (idempotent!), export-md, and mcp-local kifu_context_local
+    push = _load_push_cli()
+
+    def _bridge_http(base_url, api_key, method, path, body=None, timeout=120, no_proxy=False):
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        r = client.request(method, path, json=body, headers=headers)
+        if r.status_code >= 400:
+            raise push.KifuHttpError(f"HTTP {r.status_code}: {r.text}", status=r.status_code)
+        return r.json()
+
+    monkeypatch.setattr(push, "_http", _bridge_http)
+
+    push.main(["context", "--project", "kifu", "--url", "http://127.0.0.1", "--key", "ingest-only-key"])
+    assert "Kifu 上下文简报 · kifu" in capsys.readouterr().out
+
+    # sync-rules preserves user-written content and updates fenced block idempotently
+    repo_dir = tmp_path / "myrepo"
+    repo_dir.mkdir()
+    agents_file = repo_dir / "AGENTS.md"
+    agents_file.write_text("# My Custom Rules\n\nKeep tests fast.\n", encoding="utf-8")
+    push.main(["sync-rules", "--cwd", str(repo_dir), "--project", "kifu", "--url", "http://127.0.0.1", "--key", "ingest-only-key"])
+    capsys.readouterr()
+    first_sync = agents_file.read_text(encoding="utf-8")
+    assert "# My Custom Rules" in first_sync and "build_skill_push.py" in first_sync
+    # Run twice -> no duplicate fence blocks!
+    push.main(["sync-rules", "--cwd", str(repo_dir), "--project", "kifu", "--url", "http://127.0.0.1", "--key", "ingest-only-key"])
+    capsys.readouterr()
+    assert agents_file.read_text(encoding="utf-8") == first_sync
+
+    # export-md writes vault to disk
+    vault_dir = tmp_path / "vault"
+    push.main(["export-md", "--out", str(vault_dir), "--project", "kifu", "--url", "http://127.0.0.1", "--key", "ingest-only-key"])
+    capsys.readouterr()
+    assert (vault_dir / "Index.md").is_file()
+
+    # mcp-local kifu_context_local
+    rpc = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "kifu_context_local", "arguments": {"project": "kifu"}}}) + "\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(rpc))
+    push.main(["mcp-local", "--url", "http://127.0.0.1", "--key", "ingest-only-key"])
+    resp = json.loads(capsys.readouterr().out.strip())
+    assert resp["result"]["isError"] is False
+    assert json.loads(resp["result"]["content"][0]["text"])["area"] == "kifu"
+
+
+def test_webhook_config_masking_provider_formats_and_test_send(tmp_path, monkeypatch):
+    client = _setup_env(tmp_path, monkeypatch)
+    mgmt = {"Authorization": "Bearer mgmt-secret-key"}
+
+    # Reject non-http(s) URL
+    bad = client.put("/api/webhook", json={"enabled": True, "url": "file:///etc/passwd"}, headers=mgmt)
+    assert bad.status_code == 422
+
+    # Save Feishu webhook -> GET must mask secret token
+    saved = client.put(
+        "/api/webhook",
+        json={"enabled": True, "url": "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-12345", "provider": "auto"},
+        headers=mgmt,
+    )
+    assert saved.status_code == 200
+    body = saved.json()
+    assert body["url_configured"] is True
+    assert "secret-token-12345" not in body["url_masked"]
+    assert body["url_masked"].startswith("https://open.feishu.cn/")
+
+    # Provider payload formatting check
+    kind_f, pay_f = notify.format_payload("auto", "https://open.feishu.cn/open-apis/bot/v2/hook/x", "T", "B")
+    assert kind_f == "feishu" and pay_f["msg_type"] == "text"
+    kind_w, pay_w = notify.format_payload("auto", "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=x", "T", "B")
+    assert kind_w == "wecom" and pay_w["msgtype"] == "markdown"
+    kind_d, pay_d = notify.format_payload("auto", "https://oapi.dingtalk.com/robot/send?access_token=x", "T", "B")
+    assert kind_d == "dingtalk" and pay_d["msgtype"] == "markdown"
+
+    # Mock outbound POST and fire test webhook
+    sent_calls = []
+
+    def _fake_post(url, payload, timeout=10):
+        sent_calls.append((url, payload))
+        return 200, '{"ok":true}'
+
+    monkeypatch.setattr(notify, "_post_json", _fake_post)
+    test_res = client.post("/api/webhook/test", headers=mgmt)
+    assert test_res.status_code == 200
+    assert test_res.json()["sent"] is True and test_res.json()["provider"] == "feishu"
+    assert len(sent_calls) == 1 and sent_calls[0][0].endswith("secret-token-12345")
+
+    after = client.get("/api/webhook", headers=mgmt).json()
+    assert after["last_status"] == "ok" and after["last_sent"] is not None
+
+
+def test_cursor_sqlite_collector_and_web_chat_export_import(tmp_path, monkeypatch):
+    client = _setup_env(tmp_path, monkeypatch)
+    ing = {"Authorization": "Bearer ingest-only-key"}
+
+    # 1. Build a real Cursor state.vscdb with cursorDiskKV (composerData + bubbleId)
+    db_path = tmp_path / "state.vscdb"
+    con = sqlite3.connect(db_path)
+    con.execute("CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT)")
+    cid = "22222222-3333-4444-5555-666666666666"
+    composer = {
+        "composerId": cid,
+        "name": "Cursor 架构优化会话",
+        "createdAt": 1796601600000,
+        "lastUpdatedAt": 1796601900000,
+        "workspaceUris": ["file:///D:/code/kifu"],
+        "fullConversationHeadersOnly": [
+            {"bubbleId": "b1", "type": 1},
+            {"bubbleId": "b2", "type": 2},
+        ],
+    }
+    con.execute("INSERT INTO cursorDiskKV VALUES (?, ?)", (f"composerData:{cid}", json.dumps(composer)))
+    con.execute(
+        "INSERT INTO cursorDiskKV VALUES (?, ?)",
+        (f"bubbleId:{cid}:b1", json.dumps({"bubbleId": "b1", "type": 1, "text": "帮我给 Kifu 增加 Cursor 解析器", "createdAt": 1796601600000})),
+    )
+    con.execute(
+        "INSERT INTO cursorDiskKV VALUES (?, ?)",
+        (
+            f"bubbleId:{cid}:b2",
+            json.dumps({
+                "bubbleId": "b2",
+                "type": 2,
+                "text": "已实现基于 state.vscdb cursorDiskKV 的纯标准库解析器。",
+                "createdAt": 1796601900000,
+                "relevantFiles": ["file:///D:/code/kifu/kifu/parsers/tools.py"],
+            }),
+        ),
+    )
+    con.commit()
+    con.close()
+
+    collected = parser_tools.collect_cursor(str(db_path), "win-dev")
+    assert len(collected) == 1
+    state_key, sig, _, wire = collected[0]
+    assert wire["id"] == cid and wire["tool"] == "cursor" and wire["cwd"] == "D:/code/kifu"
+    assert len(wire["turns"]) == 1 and "Cursor 解析器" in wire["turns"][0]["prompt"]
+    assert "cursorDiskKV" in wire["turns"][0]["reply"]
+    # Incremental skip when state matches
+    assert parser_tools.collect_cursor(str(db_path), "win-dev", state={state_key: sig}) == []
+
+    # 2. Import ChatGPT (.zip with conversations.json) and Claude.ai (.json) via /api/ingest/import
+    chatgpt_export = [
+        {
+            "id": "cgpt-conv-001",
+            "title": "ChatGPT 导出测试",
+            "create_time": 1796601600,
+            "current_node": "n3",
+            "mapping": {
+                "n1": {"id": "n1", "parent": None, "message": None},
+                "n2": {"id": "n2", "parent": "n1", "message": {"id": "m1", "author": {"role": "user"}, "create_time": 1796601610, "content": {"parts": ["如何设计离线优先架构？"]}}},
+                "n3": {"id": "n3", "parent": "n2", "message": {"id": "m2", "author": {"role": "assistant"}, "create_time": 1796601620, "content": {"parts": ["优先使用 SQLite + Markdown 导出。"]}}},
+            },
+        }
+    ]
+    zpath = tmp_path / "chatgpt_export.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("conversations.json", json.dumps(chatgpt_export, ensure_ascii=False))
+
+    parsed_zip = parser_tools.load_web_export_file(str(zpath), host="web", project="kifu")
+    assert len(parsed_zip) == 1 and parsed_zip[0]["tool"] == "chatgpt" and len(parsed_zip[0]["turns"]) == 1
+
+    claude_web_export = [
+        {
+            "uuid": "33333333-4444-5555-6666-777777777777",
+            "name": "Claude.ai 导出测试",
+            "created_at": "2026-12-07T08:00:00Z",
+            "chat_messages": [
+                {"uuid": "cm1", "sender": "human", "text": "对比 MCP 与 CLI 方案", "created_at": "2026-12-07T08:00:05Z"},
+                {"uuid": "cm2", "sender": "assistant", "text": "本地内环走 CLI/stdio，远程外环走精简 MCP。", "created_at": "2026-12-07T08:00:15Z"},
+            ],
+        }
+    ]
+    imp_res = client.post(
+        "/api/ingest/import",
+        json={"source": "auto", "project": "kifu", "conversations": [*chatgpt_export, *claude_web_export]},
+        headers=ing,
+    )
+    assert imp_res.status_code == 200
+    imp_out = imp_res.json()
+    assert imp_out["parsed"] == 2 and imp_out["ingested"] == 2
+    with db.managed() as dcon:
+        tools_found = {r[0] for r in dcon.execute("SELECT tool FROM sessions WHERE tool IN ('chatgpt', 'claude-web')")}
+        assert tools_found == {"chatgpt", "claude-web"}

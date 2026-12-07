@@ -636,7 +636,7 @@ def test_kifu_push_status_ingest_key_global_flags_and_mcp_local(tmp_path, monkey
     resps = [json.loads(ln) for ln in capsys.readouterr().out.splitlines() if ln.strip()]
     assert [r["id"] for r in resps] == [1, 2, 3, 4]
     assert resps[0]["result"]["serverInfo"]["name"] == "kifu-local"
-    assert [t["name"] for t in resps[1]["result"]["tools"]] == ["kifu_local_status", "kifu_collect_local"]
+    assert [t["name"] for t in resps[1]["result"]["tools"]] == ["kifu_local_status", "kifu_collect_local", "kifu_context_local"]
     loc_st = json.loads(resps[2]["result"]["content"][0]["text"])
     assert loc_st["remote"]["ingest_authenticated"] is True
     col_out = json.loads(resps[3]["result"]["content"][0]["text"])

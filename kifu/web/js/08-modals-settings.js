@@ -52,7 +52,13 @@ function confirmDialog(title, message, confirmLabel = "确认") {
 
 // ---- Unified Settings Center (General / Schedule / Projects / Agent Hub) ----
 function settingsTabsHtml(active) {
-  const tabs = [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]];
+  const tabs = [
+    ["general", "常规与状态"],
+    ["schedule", "定时与推送"],
+    ["rules", "规则与导出"],
+    ["projects", "项目管理"],
+    ["agent", "Agent 接入"],
+  ];
   return `<div class="settings-tabs" role="tablist">${tabs.map(([id, name]) =>
     `<button type="button" role="tab" data-stab="${id}" aria-selected="${active === id}">${name}</button>`
   ).join("")}</div>`;
@@ -149,9 +155,12 @@ function renderSettingsGeneral(container) {
 }
 
 async function renderSettingsSchedule(container) {
-  container.innerHTML = '<div class="empty">正在读取定时整理配置…</div>';
+  container.innerHTML = '<div class="empty">正在读取定时整理与推送配置…</div>';
   try {
-    const sc = await apiFetch("api/schedule");
+    const [sc, wh] = await Promise.all([
+      apiFetch("api/schedule"),
+      apiFetch("api/webhook").catch(() => ({enabled: false, provider: "auto", url_configured: false, url_masked: ""})),
+    ]);
     if (!container.isConnected || S.settingsTab !== "schedule") return;
     const presetIntervals = [30, 60, 180, 360, 720, 1440];
     const isCustomInterval = !presetIntervals.includes(Number(sc.interval_minutes));
@@ -215,6 +224,40 @@ async function renderSettingsSchedule(container) {
           <button type="button" class="btn btn-ghost btn-sm" id="sched-run-now">立即试运行一次</button>
         </div>
       </form>
+
+      <form id="webhook-form" class="settings-card">
+        <div class="settings-card-head">
+          <h3>定时摘要 Webhook 轻推送</h3>
+          <label class="toggle-chip u-toggle-strong">
+            <input type="checkbox" id="wh-enabled" ${wh.enabled ? "checked" : ""}>
+            <span>启用推送</span>
+          </label>
+        </div>
+        <div class="settings-desc">每次定时整理结束后自动发送极简摘要（沉寂高潜想法、未兑现承诺与待审批规则），支持飞书 / 企业微信 / 钉钉 / Bark / Telegram / 通用 JSON。</div>
+        <div class="sched-grid">
+          <div class="sched-field">
+            <label for="wh-provider">推送通道</label>
+            <select id="wh-provider">
+              <option value="auto" ${wh.provider === "auto" ? "selected" : ""}>自动识别</option>
+              <option value="feishu" ${wh.provider === "feishu" ? "selected" : ""}>飞书机器人</option>
+              <option value="wecom" ${wh.provider === "wecom" ? "selected" : ""}>企业微信机器人</option>
+              <option value="dingtalk" ${wh.provider === "dingtalk" ? "selected" : ""}>钉钉机器人</option>
+              <option value="bark" ${wh.provider === "bark" ? "selected" : ""}>Bark</option>
+              <option value="telegram" ${wh.provider === "telegram" ? "selected" : ""}>Telegram Bot</option>
+              <option value="generic" ${wh.provider === "generic" ? "selected" : ""}>通用 JSON Webhook</option>
+            </select>
+          </div>
+          <div class="sched-field">
+            <label for="wh-url">Webhook 地址（留空保持已保存地址）</label>
+            <input id="wh-url" type="url" placeholder="${wh.url_configured ? esc(wh.url_masked) : "https://open.feishu.cn/open-apis/bot/v2/hook/..."}" autocomplete="off">
+          </div>
+        </div>
+        ${wh.last_sent ? `<div class="u-muted-sm u-mt-8">上次推送：${esc(fmtDateTime(wh.last_sent))} · ${wh.last_status === "ok" ? "成功" : "失败"}${wh.last_error ? `（${esc(wh.last_error)}）` : ""}</div>` : ""}
+        <div class="sched-actions">
+          <button type="submit" class="btn btn-primary btn-sm" id="wh-save">保存推送</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="wh-test" ${wh.url_configured ? "" : "disabled"}>发送测试消息</button>
+        </div>
+      </form>
     `;
 
     const modeSel = $("#sched-mode");
@@ -256,6 +299,158 @@ async function renderSettingsSchedule(container) {
         toast(`已启动「${label(j.kind)}」任务`, "ok");
       } catch (ex) { toast("启动失败：" + ex.message, "error"); }
     });
+
+    $("#webhook-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = $("#wh-save");
+      btn.disabled = true;
+      try {
+        const rawUrl = $("#wh-url").value.trim();
+        const body = {
+          enabled: $("#wh-enabled").checked,
+          provider: $("#wh-provider").value,
+        };
+        if (rawUrl) body.url = rawUrl;
+        await send("PUT", "api/webhook", body);
+        toast("Webhook 推送配置已保存", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast("保存失败：" + ex.message, "error");
+      }
+    });
+
+    $("#wh-test").addEventListener("click", async () => {
+      const btn = $("#wh-test");
+      btn.disabled = true;
+      try {
+        await send("POST", "api/webhook/test", {});
+        toast("测试摘要已发送", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast(ex.message, "error");
+      }
+    });
+  } catch (ex) {
+    if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
+  }
+}
+
+async function renderSettingsRules(container) {
+  container.innerHTML = '<div class="empty">正在读取规则审批池…</div>';
+  try {
+    const res = await apiFetch("api/approved-rules");
+    if (!container.isConnected || S.settingsTab !== "rules") return;
+    const items = res.items || [];
+    const statusText = {candidate: "待审批", approved: "已批准", stale: "已过期", dismissed: "已忽略"};
+    const rowsHtml = items.length
+      ? items.map(r => `
+        <div class="proj-row${r.status === "dismissed" || r.status === "stale" ? " is-archived" : ""}">
+          <div class="proj-info">
+            <div class="proj-name">
+              <span class="chip">${esc(statusText[r.status] || r.status)}</span>
+              <span class="chip">${esc(r.scope)}</span>
+              <span>${esc(r.rule)}</span>
+            </div>
+            ${r.why ? `<div class="proj-sub">原因：${esc(r.why)}</div>` : ""}
+            ${(r.stale_paths || []).length ? `<div class="u-muted-sm is-danger">⚠ 失效路径：${esc(r.stale_paths.join(", "))}</div>` : ""}
+          </div>
+          <div class="proj-ops">
+            ${r.status !== "approved" ? `<button type="button" class="btn btn-primary btn-xs" data-rule-status="${r.id}:approved">批准</button>` : ""}
+            ${r.status !== "dismissed" ? `<button type="button" class="btn btn-ghost btn-xs" data-rule-status="${r.id}:dismissed">忽略</button>` : ""}
+            <button type="button" class="btn btn-ghost btn-xs" data-rule-del="${r.id}">删除</button>
+          </div>
+        </div>`).join("")
+      : '<div class="u-muted-pad">暂无候选或已批准规则。可手动添加、通过 MCP 提议，或点击下方一键从历史决策生成候选。</div>';
+
+    container.innerHTML = `
+      <div class="settings-card">
+        <div class="settings-card-head">
+          <h3>一键反哺与 Obsidian Markdown 导出</h3>
+        </div>
+        <div class="settings-desc">仅导出经人工「批准」的正式规则；在任意设备也可运行 <code>kifu_push.py sync-rules</code> 或 <code>export-md</code> 同步到本地仓库与 Obsidian。</div>
+        <div class="u-row-wrap">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-copy-agents">复制 AGENTS.md 区块</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-copy-skill">复制 SKILL.md 技能</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-dl-obsidian">下载 Obsidian Markdown (.zip)</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-seed-rules">从历史决策生成候选</button>
+        </div>
+      </div>
+
+      <form id="rule-add-form" class="proj-form">
+        <input id="rule-text" type="text" placeholder="新增规则（如：修改 kifu/parsers 后必须执行 build_skill_push.py）" required>
+        <input id="rule-scope" type="text" placeholder="作用域（global 或项目名）" value="global">
+        <input id="rule-why" type="text" placeholder="原因说明（可选）">
+        <button type="submit" class="btn btn-primary btn-sm">新增并批准</button>
+      </form>
+
+      <div class="proj-section-title"><span>规则审批列表</span><span>${items.length} 条</span></div>
+      <div class="proj-list">${rowsHtml}</div>
+    `;
+
+    $("#btn-copy-agents").addEventListener("click", async () => {
+      try {
+        const exp = await apiFetch("api/approved-rules/export?format=agents_md");
+        await copyText(exp.content || "");
+        toast(`已复制 AGENTS.md 规则区块（${exp.count} 条已批准规则）`, "ok");
+      } catch (ex) { toast("导出失败：" + ex.message, "error"); }
+    });
+    $("#btn-copy-skill").addEventListener("click", async () => {
+      try {
+        const exp = await apiFetch("api/approved-rules/export?format=skill_md");
+        await copyText(exp.content || "");
+        toast(`已复制 SKILL.md（${exp.count} 条已批准规则）`, "ok");
+      } catch (ex) { toast("导出失败：" + ex.message, "error"); }
+    });
+    $("#btn-dl-obsidian").addEventListener("click", async () => {
+      try {
+        const r = await fetch("api/export/markdown?format=zip", {credentials: "same-origin"});
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = "kifu-obsidian-export.zip";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        toast("Obsidian Markdown 知识包已开始下载", "ok");
+      } catch (ex) { toast("下载失败：" + ex.message, "error"); }
+    });
+    $("#btn-seed-rules").addEventListener("click", async () => {
+      try {
+        const seeded = await send("POST", "api/approved-rules/seed", {limit: 10});
+        toast(`已从历史决策提取 ${seeded.seeded} 条候选规则`, "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast("生成失败：" + ex.message, "error"); }
+    });
+    $("#rule-add-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      try {
+        await send("POST", "api/approved-rules", {
+          rule: $("#rule-text").value.trim(),
+          scope: $("#rule-scope").value.trim() || "global",
+          why: $("#rule-why").value.trim(),
+          status: "approved",
+        });
+        toast("规则已批准入库", "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast("添加失败：" + ex.message, "error"); }
+    });
+    container.querySelectorAll("[data-rule-status]").forEach(btn => btn.addEventListener("click", async () => {
+      const [id, st] = btn.dataset.ruleStatus.split(":");
+      try {
+        await send("PUT", `api/approved-rules/${id}`, {status: st});
+        toast(st === "approved" ? "已批准规则" : "已更新规则状态", "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast("操作失败：" + ex.message, "error"); }
+    }));
+    container.querySelectorAll("[data-rule-del]").forEach(btn => btn.addEventListener("click", async () => {
+      try {
+        await send("DELETE", `api/approved-rules/${btn.dataset.ruleDel}`);
+        toast("已删除规则", "ok");
+        renderSettingsRules(container);
+      } catch (ex) { toast("删除失败：" + ex.message, "error"); }
+    }));
   } catch (ex) {
     if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
   }
@@ -463,6 +658,7 @@ function openSettingsModal(initialTab = "general") {
     const panel = $("#settings-panel");
     if (!panel) return;
     if (S.settingsTab === "schedule") renderSettingsSchedule(panel);
+    else if (S.settingsTab === "rules") renderSettingsRules(panel);
     else if (S.settingsTab === "projects") renderSettingsProjects(panel);
     else if (S.settingsTab === "agent") renderSettingsAgent(panel);
     else renderSettingsGeneral(panel);

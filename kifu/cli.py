@@ -255,6 +255,33 @@ def cmd_reclassify(args, con):
     reclassify.reclassify(con, tools=args.tool or None, backend=args.backend)
 
 
+def cmd_context(args, con):
+    from . import context_brief
+    out = context_brief.build_context(
+        con,
+        project=args.project,
+        cwd=args.cwd or (None if args.project else os.getcwd()),
+        limit_ideas=args.ideas,
+        limit_promises=args.promises,
+        limit_decisions=args.decisions,
+        limit_rules=args.rules,
+    )
+    print(json.dumps(out, indent=2, ensure_ascii=False) if args.json else out["text"], end="" if not args.json else "\n")
+
+
+def cmd_export_md(args, con):
+    from pathlib import Path
+
+    from . import knowledge
+    out_dir = Path(os.path.expanduser(args.out))
+    files = knowledge.export_obsidian_files(con, project=args.project, include_marked=args.include_marked)
+    for item in files:
+        dest = out_dir / item["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(item["content"], encoding="utf-8")
+    print(f"exported {len(files)} markdown file(s) to {out_dir}")
+
+
 def cmd_rules(args, con):
     from . import rules
     result = rules.suggest(con, backend=args.backend, refresh=args.refresh)
@@ -373,6 +400,18 @@ def main(argv=None):
         s.add_argument("--json", action="store_true")
         if name == "promises":
             s.add_argument("--all", action="store_true", help="also promises later sessions went on from")
+    s = sub.add_parser("context", help="compact (<300 token) startup context brief for hooks and coding agents")
+    s.add_argument("--cwd", help="working directory path (default: current directory)")
+    s.add_argument("--project", help="explicit project name")
+    s.add_argument("--ideas", type=int, default=2)
+    s.add_argument("--promises", type=int, default=1)
+    s.add_argument("--decisions", type=int, default=2)
+    s.add_argument("--rules", type=int, default=4)
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("export-md", help="export open ideas, ADR decisions, and approved rules as Obsidian Markdown")
+    s.add_argument("--out", default="kifu-vault", help="output directory (default: ./kifu-vault)")
+    s.add_argument("--project", help="optional project filter")
+    s.add_argument("--include-marked", action="store_true", help="also include done/parked/dismissed ideas")
     s = sub.add_parser("rules", help="corrections you keep repeating, as rules for CLAUDE.md (one model call)")
     s.add_argument("--backend", choices=sorted(analyze.BACKENDS))
     s.add_argument("--refresh", action="store_true", help="ask again even when nothing changed")
@@ -405,6 +444,7 @@ def main(argv=None):
          "serve": cmd_serve, "report": cmd_report, "demo": cmd_demo, "config": cmd_config, "probe-embed": cmd_probe_embed,
          "redact": cmd_redact, "mcp": cmd_mcp, "brief": cmd_brief, "resume": cmd_resume, "drain": cmd_drain, "hook": cmd_hook,
          "install": cmd_install, "reclassify": cmd_reclassify, "memory-check": cmd_memory_check, "blame": cmd_blame, "rules": cmd_rules, "notes": cmd_notes,
+         "context": cmd_context, "export-md": cmd_export_md,
          "decisions": cmd_decisions, "promises": cmd_decisions}[args.cmd](args, con)
     finally:
         if con is not None:
