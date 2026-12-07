@@ -37,6 +37,9 @@ from .routers import (
 from .routers import (
     sessions as sessions_router,
 )
+from .routers import (
+    workspace as workspace_router,
+)
 from .scheduler import _queue_event, _schedule_event, queue_watcher, schedule_watcher
 
 APP_DESCRIPTION = "Kifu（棋谱）· AI 会话归档与想法回顾：找回你在AI会话中遗落的想法、未完成事项、关键决策与工作习惯。"
@@ -120,7 +123,9 @@ def create_app() -> FastAPI:
             if cl and cl.isdigit() and int(cl) > MAX_INGEST_BYTES:
                 return _with_security_headers(JSONResponse({"detail": "ingest payload too large"}, status_code=413))
         if not auth.is_public_path(path):
-            allow_ingest = path.startswith("/api/ingest/")
+            allow_ingest = path.startswith("/api/ingest/") or (
+                request.method == "GET" and path in ("/api/context", "/api/approved-rules/export", "/api/export/markdown")
+            )
             if auth.auth_required():
                 ip = auth.client_ip(request)
                 if auth.rate_limited(ip):
@@ -145,6 +150,7 @@ def create_app() -> FastAPI:
     application.include_router(jobs_router.router)
     application.include_router(oauth_router.router)
     application.include_router(mcp_http_router.router)
+    application.include_router(workspace_router.router)
     return application
 
 

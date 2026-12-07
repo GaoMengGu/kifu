@@ -6,6 +6,7 @@ import collections
 import datetime as dt
 import json
 import os
+import re
 import socket
 import sys
 import urllib.error
@@ -23,10 +24,12 @@ from kifu.parsers.tools import (
     collect_claude,
     collect_cline,
     collect_codex,
+    collect_cursor,
     collect_dsh,
     collect_gemini,
     collect_hermes,
     collect_opencode,
+    load_web_export_file,
 )
 
 # Backward-compatible aliases kept for scripts and unit tests importing kifu_push.py directly.
@@ -37,6 +40,7 @@ _collect_codex = collect_codex
 _collect_gemini = collect_gemini
 _collect_antigravity = collect_antigravity
 _collect_dsh = collect_dsh
+_collect_cursor = collect_cursor
 _collect_cline = collect_cline
 _collect_hermes = collect_hermes
 _collect_opencode = collect_opencode
@@ -301,7 +305,7 @@ def _collect_local(
     warnings: list[str] = []
     scanned_roots: dict[str, list[str]] = {}
     for t in ordered_tools:
-        roots = [path] if (path and tool != "all") else defaults[t]
+        roots = [path] if (path and tool != "all") else defaults.get(t, [])
         for raw_root in roots:
             root = os.path.expanduser(raw_root)
             if not os.path.exists(root):
@@ -453,6 +457,98 @@ def cmd_push_bundle(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def _fetch_context(url: str, key: str, *, cwd: str | None = None, project: str | None = None, no_proxy: bool = False) -> dict:
+    params = {k: v for k, v in (("project", project), ("cwd", cwd)) if v}
+    qs = urllib.parse.urlencode(params)
+    path = f"/api/context?{qs}" if qs else "/api/context"
+    return _http(url, key, "GET", path, no_proxy=no_proxy)
+
+
+def cmd_context(args):
+    url, key, _, no_proxy = _ctx(args)
+    cwd = args.cwd or (None if args.project else os.getcwd())
+    res = _fetch_context(url, key, cwd=cwd, project=args.project, no_proxy=no_proxy)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(res.get("text") or "", end="")
+
+
+def _merge_fenced_rules(existing: str, block: str) -> str:
+    start, end = "<!-- kifu:rules:start -->", "<!-- kifu:rules:end -->"
+    clean = block.strip()
+    pat = re.compile(rf"{re.escape(start)}.*?{re.escape(end)}", re.S)
+    if pat.search(existing):
+        return pat.sub(clean, existing, count=1).rstrip() + "\n"
+    base = existing.rstrip()
+    return (f"{base}\n\n{clean}\n") if base else (clean + "\n")
+
+
+def cmd_sync_rules(args):
+    url, key, _, no_proxy = _ctx(args)
+    scope = args.project
+    if not scope and args.cwd:
+        scope = os.path.basename(os.path.abspath(os.path.expanduser(args.cwd)))
+    qs = urllib.parse.urlencode({k: v for k, v in (("scope", scope), ("format", "agents_md")) if v})
+    res = _http(url, key, "GET", f"/api/approved-rules/export?{qs}", no_proxy=no_proxy)
+    target = Path(os.path.expanduser(args.target))
+    if not target.is_absolute():
+        base_dir = Path(os.path.expanduser(args.cwd)) if args.cwd else Path.cwd()
+        target = base_dir / target
+    existing = target.read_text(encoding="utf-8") if target.exists() else ""
+    merged = _merge_fenced_rules(existing, res.get("content") or "")
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "target": str(target), "rules_count": res.get("count", 0), "content": merged}, indent=2, ensure_ascii=False))
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(merged, encoding="utf-8")
+    print(json.dumps({"synced": True, "target": str(target), "rules_count": res.get("count", 0)}, indent=2, ensure_ascii=False))
+
+
+def cmd_export_md(args):
+    url, key, _, no_proxy = _ctx(args)
+    params = {"format": "json"}
+    if args.project:
+        params["project"] = args.project
+    if args.include_marked:
+        params["include_marked"] = "true"
+    res = _http(url, key, "GET", f"/api/export/markdown?{urllib.parse.urlencode(params)}", no_proxy=no_proxy)
+    out_dir = Path(os.path.expanduser(args.out))
+    files = res.get("files") or []
+    for item in files:
+        dest = out_dir / item["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(item["content"], encoding="utf-8")
+    print(json.dumps({"exported_files": len(files), "out_dir": str(out_dir)}, indent=2, ensure_ascii=False))
+
+
+def cmd_import_web(args):
+    url, key, cfg, no_proxy = _ctx(args)
+    host = args.host or cfg.get("host") or "web"
+    sessions = load_web_export_file(args.file, host=host, source=args.source, project=args.project)
+    if not sessions:
+        print(json.dumps({"imported": 0, "message": "No valid ChatGPT or Claude.ai conversations found"}, ensure_ascii=False))
+        return
+    if args.dry_run:
+        by_tool = collections.Counter(s["tool"] for s in sessions)
+        print(json.dumps({"dry_run": True, "would_import": len(sessions), "by_tool": dict(by_tool)}, indent=2, ensure_ascii=False))
+        return
+    pushed = []
+    step = max(1, int(args.batch or 10))
+    for i in range(0, len(sessions), step):
+        chunk = sessions[i : i + step]
+        res = _http(
+            url,
+            key,
+            "POST",
+            "/api/ingest/sessions",
+            {"host": host, "auto_embed": not args.no_embed, "sessions": chunk},
+            no_proxy=no_proxy,
+        )
+        pushed.append(res)
+    print(json.dumps({"batches": len(pushed), "total_imported": len(sessions), "results": pushed}, indent=2, ensure_ascii=False))
+
+
 # ---- Local stdio MCP collector (`kifu_push.py mcp-local`) ---------------------------------------------------
 
 _LOCAL_MCP_SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -486,6 +582,19 @@ _LOCAL_MCP_TOOLS = [
                 "dry_run": {"type": "boolean", "description": "Preview matching sessions without pushing (default false)"},
                 "force": {"type": "boolean", "description": "Ignore incremental state file and re-push matched sessions (default false)"},
                 "path": {"type": "string", "description": "Optional directory/db override when tool != 'all'"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "kifu_context_local",
+        "description": "Fetch a compact (<300 token) startup context brief (open ideas, promises, decisions, approved rules) for the current directory or project from the remote Kifu server.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "description": "Optional working directory path (defaults to current working directory)"},
+                "project": {"type": "string", "description": "Optional explicit project name"},
             },
             "required": [],
         },
@@ -558,6 +667,10 @@ def _local_mcp_handle(msg: dict, args) -> dict | None:
                     dry_run=bool(targs.get("dry_run", False)),
                     no_proxy=no_proxy,
                 )
+            elif name == "kifu_context_local":
+                proj = targs.get("project")
+                cwd = targs.get("cwd") or (None if proj else os.getcwd())
+                out = _fetch_context(url, key, cwd=cwd, project=proj, no_proxy=no_proxy)
             else:
                 raise ValueError(f"unknown tool {name}")
             return {
@@ -675,6 +788,31 @@ def main(argv=None):
     pb = sub.add_parser("push-bundle", parents=sub_common, help="One-shot push of sessions + inline threads/notes")
     pb.add_argument("file", help="JSON file path or '-' for stdin")
 
+    ctx_p = sub.add_parser("context", parents=sub_common, help="Fetch compact (<300 token) startup context brief for hooks/agents")
+    ctx_p.add_argument("--cwd", help="Working directory path (default: current directory)")
+    ctx_p.add_argument("--project", help="Explicit project name")
+    ctx_p.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown")
+
+    sr_p = sub.add_parser("sync-rules", parents=sub_common, help="Sync human-approved Kifu rules into local AGENTS.md / CLAUDE.md")
+    sr_p.add_argument("--cwd", help="Project working directory")
+    sr_p.add_argument("--project", help="Explicit project scope name")
+    sr_p.add_argument("--target", default="AGENTS.md", help="Target filename or path (default: AGENTS.md)")
+    sr_p.add_argument("--dry-run", action="store_true", help="Preview merged file without writing")
+
+    em_p = sub.add_parser("export-md", parents=sub_common, help="Export Kifu ideas, decisions, and rules as Obsidian Markdown")
+    em_p.add_argument("--out", default="kifu-vault", help="Output directory (default: ./kifu-vault)")
+    em_p.add_argument("--project", help="Optional project filter")
+    em_p.add_argument("--include-marked", action="store_true", help="Include done/parked/dismissed ideas")
+
+    iw_p = sub.add_parser("import-web", parents=sub_common, help="Import ChatGPT or Claude.ai exported conversations (.json or .zip)")
+    iw_p.add_argument("file", help="Path to conversations.json or official export .zip")
+    iw_p.add_argument("--source", choices=["auto", "chatgpt", "claude-web"], default="auto")
+    iw_p.add_argument("--project", help="Optional project name to tag imported sessions")
+    iw_p.add_argument("--host", help="Optional source host label (default: web)")
+    iw_p.add_argument("--batch", type=int, default=10)
+    iw_p.add_argument("--no-embed", action="store_true")
+    iw_p.add_argument("--dry-run", action="store_true")
+
     args = p.parse_args(argv)
     try:
         {
@@ -682,6 +820,10 @@ def main(argv=None):
             "status": cmd_status,
             "collect": cmd_collect,
             "mcp-local": cmd_mcp_local,
+            "context": cmd_context,
+            "sync-rules": cmd_sync_rules,
+            "export-md": cmd_export_md,
+            "import-web": cmd_import_web,
             "push-session": cmd_push_session,
             "pull-pending": cmd_pull_pending,
             "push-analysis": cmd_push_analysis,

@@ -36,6 +36,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 
 # ==== Bundled from kifu/parsers/common.py ====
@@ -359,17 +360,23 @@ def default_tool_paths() -> dict[str, list[str]]:
             os.path.join(appdata, "Cursor", "User", "globalStorage", "saoudrizwan.claude-dev"),
         ]
     opencode_paths = ["~/.local/share/opencode/opencode.db"]
+    cursor_paths = [
+        "~/.config/Cursor/User/globalStorage/state.vscdb",
+        "~/Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+    ]
     localappdata = os.environ.get("LOCALAPPDATA", "")
     if localappdata:
         opencode_paths.append(os.path.join(localappdata, "opencode", "opencode.db"))
     if appdata:
         opencode_paths.append(os.path.join(appdata, "opencode", "opencode.db"))
+        cursor_paths.append(os.path.join(appdata, "Cursor", "User", "globalStorage", "state.vscdb"))
     return {
         "claude": ["~/.claude/projects"],
         "codex": ["~/.codex/sessions"],
         "gemini": ["~/.gemini/tmp"],
         "antigravity": ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"],
         "dsh": ["~/.dsh/sessions"],
+        "cursor": cursor_paths,
         "cline": cline_paths,
         "hermes": ["~/.hermes/state.db"],
         "opencode": opencode_paths,
@@ -1461,12 +1468,310 @@ def collect_claude(
     return out
 
 
+# ---- Cursor IDE (state.vscdb: cursorDiskKV / ItemTable) -----------------------------------------------------
+
+
+def _cursor_uri_to_path(uri: str | None) -> str | None:
+    if not uri or not isinstance(uri, str):
+        return None
+    s = uri.strip()
+    if s.startswith("file://"):
+        s = s[7:]
+        if re.match(r"^/[A-Za-z]:/", s):
+            s = s[1:]
+    return s or None
+
+
+def _parse_cursor_composer(cid: str, comp: dict, db_path: str, bubble_lookup) -> dict:
+    raw = _new_raw("cursor", cid, db_path)
+    title = comp.get("name") or comp.get("title")
+    if isinstance(title, str) and title.strip():
+        raw["title"] = title.strip()
+    for ws in comp.get("workspaceUris") or comp.get("workspacePaths") or []:
+        p = _cursor_uri_to_path(ws)
+        if p:
+            raw["cwds"][p] += 1
+    created_ts = iso(comp.get("createdAt") or comp.get("lastUpdatedAt"))
+    if created_ts:
+        raw["started"] = created_ts
+        raw["ended"] = created_ts
+
+    bubbles = []
+    if isinstance(comp.get("conversation"), list) and comp["conversation"]:
+        bubbles = comp["conversation"]
+    else:
+        for hdr in comp.get("fullConversationHeadersOnly") or []:
+            if not isinstance(hdr, dict):
+                continue
+            bid = hdr.get("bubbleId")
+            if not bid:
+                continue
+            b = bubble_lookup(cid, bid)
+            if isinstance(b, dict):
+                if "type" not in b and "type" in hdr:
+                    b = {**b, "type": hdr["type"]}
+                bubbles.append(b)
+
+    cur = None
+    for idx, b in enumerate(bubbles):
+        if not isinstance(b, dict):
+            continue
+        ts = iso(b.get("createdAt") or b.get("timestamp") or b.get("ts")) or raw["ended"] or created_ts
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        btype = b.get("type")
+        role = (b.get("role") or "").lower()
+        is_user = btype == 1 or btype == "user" or role in ("user", "human")
+        is_assistant = btype == 2 or btype == "ai" or btype == "assistant" or role in ("assistant", "ai", "model")
+        text = b.get("text") or b.get("rawText") or any_text(b.get("content"))
+        if is_user:
+            prompt = clean_prompt(str(text or ""))
+            if prompt:
+                cur = new_raw_turn(
+                    raw["turns"],
+                    ts or dt.datetime.now(dt.UTC).isoformat(),
+                    b.get("bubbleId") or f"cursor-{cid}-{idx}",
+                    prompt,
+                )
+        elif is_assistant:
+            append_reply(cur, str(text or ""), ts)
+            for rf in b.get("relevantFiles") or []:
+                fp = _cursor_uri_to_path(rf if isinstance(rf, str) else (rf.get("path") if isinstance(rf, dict) else None))
+                if fp:
+                    record_write(cur, raw["events"], fp, ts)
+    return _finalize_raw(raw)
+
+
+def cursor_items(db_path: str) -> dict:
+    if not os.path.isfile(db_path):
+        return {}
+    out = {}
+    try:
+        with ro_sqlite_ctx(db_path) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "cursorDiskKV" in tables:
+                for row in con.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"):
+                    try:
+                        comp = json.loads(row["value"] or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(comp, dict):
+                        continue
+                    cid = str(comp.get("composerId") or row["key"].split(":", 1)[1]).strip()
+                    n_bub = len(comp.get("conversation") or comp.get("fullConversationHeadersOnly") or [])
+                    last_raw = float(comp.get("lastUpdatedAt") or comp.get("createdAt") or 0)
+                    mtime = last_raw / 1000 if last_raw > 1e11 else last_raw
+                    if cid:
+                        out[cid] = ((n_bub, mtime), db_path)
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def collect_cursor(
+    db_path: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    if not os.path.isfile(db_path):
+        return []
+    out = []
+    try:
+        with ro_sqlite_ctx(db_path) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "cursorDiskKV" in tables:
+                def _lookup(cid: str, bid: str):
+                    r = con.execute("SELECT value FROM cursorDiskKV WHERE key=?", (f"bubbleId:{cid}:{bid}",)).fetchone()
+                    if not r or not r["value"]:
+                        return None
+                    try:
+                        return json.loads(r["value"])
+                    except ValueError:
+                        return None
+
+                for row in con.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"):
+                    try:
+                        comp = json.loads(row["value"] or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(comp, dict):
+                        continue
+                    cid = str(comp.get("composerId") or row["key"].split(":", 1)[1]).strip()
+                    if not cid:
+                        continue
+                    n_bub = len(comp.get("conversation") or comp.get("fullConversationHeadersOnly") or [])
+                    last_raw = float(comp.get("lastUpdatedAt") or comp.get("createdAt") or 0)
+                    mtime = last_raw / 1000 if last_raw > 1e11 else last_raw
+                    state_key = f"{db_path}#{cid}"
+                    sig = [n_bub, round(last_raw, 2)]
+                    if should_skip(state_key, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                        continue
+                    raw = _parse_cursor_composer(cid, comp, db_path, _lookup)
+                    if raw["turns"]:
+                        out.append((state_key, sig, mtime, raw_to_wire_session(raw, host)))
+            elif "ItemTable" in tables:
+                row = con.execute("SELECT value FROM ItemTable WHERE key='workbench.panel.aichat.view.aichat.chatdata'").fetchone()
+                if row and row["value"]:
+                    try:
+                        data = json.loads(row["value"])
+                    except ValueError:
+                        data = {}
+                    for tab in data.get("tabs") or []:
+                        if not isinstance(tab, dict):
+                            continue
+                        cid = str(tab.get("tabId") or "").strip()
+                        bubbles = tab.get("bubbles") or []
+                        if not cid or not bubbles:
+                            continue
+                        last_raw = float(tab.get("lastSendTime") or 0)
+                        mtime = last_raw / 1000 if last_raw > 1e11 else last_raw
+                        state_key = f"{db_path}#{cid}"
+                        sig = [len(bubbles), round(last_raw, 2)]
+                        if should_skip(state_key, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                            continue
+                        comp = {"composerId": cid, "name": tab.get("chatTitle"), "lastUpdatedAt": last_raw, "conversation": bubbles}
+                        raw = _parse_cursor_composer(cid, comp, db_path, lambda _c, _b: None)
+                        if raw["turns"]:
+                            out.append((state_key, sig, mtime, raw_to_wire_session(raw, host)))
+    except sqlite3.Error:
+        return []
+    return out
+
+
+# ---- Web Chat Export Importer (ChatGPT / Claude.ai conversations.json or .zip) ------------------------------
+
+
+def _chatgpt_extract_parts(content: dict | None) -> str:
+    if not isinstance(content, dict):
+        return ""
+    parts = content.get("parts")
+    if isinstance(parts, list):
+        out = []
+        for p in parts:
+            if isinstance(p, str) and p.strip():
+                out.append(p)
+            elif isinstance(p, dict) and p.get("text"):
+                out.append(str(p["text"]))
+        return "\n".join(out)
+    if isinstance(content.get("text"), str):
+        return content["text"]
+    return ""
+
+
+def _parse_chatgpt_conversation(conv: dict, host: str) -> dict | None:
+    mapping = conv.get("mapping")
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    node_id = conv.get("current_node")
+    if not node_id or node_id not in mapping:
+        # Pick the leaf node with the latest create_time
+        node_id = next(iter(reversed(mapping.keys())))
+    chain = []
+    seen = set()
+    while node_id and node_id in mapping and node_id not in seen:
+        seen.add(node_id)
+        node = mapping[node_id]
+        chain.append(node)
+        node_id = node.get("parent")
+    chain.reverse()
+
+    raw_id = str(conv.get("id") or conv.get("conversation_id") or "").strip()
+    if not raw_id:
+        raw_id = hashlib.sha1(json.dumps(conv.get("title") or "", ensure_ascii=False).encode()).hexdigest()[:12]
+    raw = _new_raw("chatgpt", raw_id, f"web://chatgpt/{raw_id}")
+    if conv.get("title"):
+        raw["title"] = str(conv["title"]).strip()
+    cur = None
+    for idx, node in enumerate(chain):
+        msg = node.get("message") if isinstance(node, dict) else None
+        if not isinstance(msg, dict):
+            continue
+        role = ((msg.get("author") or {}).get("role") or "").lower()
+        ts = iso(msg.get("create_time") or conv.get("create_time"))
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        text = _chatgpt_extract_parts(msg.get("content"))
+        if role == "user":
+            prompt = clean_prompt(text)
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), msg.get("id") or f"cgpt-{raw_id}-{idx}", prompt)
+        elif role == "assistant":
+            append_reply(cur, text, ts)
+    if not raw["turns"]:
+        return None
+    return raw_to_wire_session(_finalize_raw(raw), host)
+
+
+def _parse_claude_web_conversation(conv: dict, host: str) -> dict | None:
+    msgs = conv.get("chat_messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    raw_id = str(conv.get("uuid") or conv.get("id") or "").strip()
+    if not raw_id:
+        raw_id = hashlib.sha1(json.dumps(conv.get("name") or "", ensure_ascii=False).encode()).hexdigest()[:12]
+    raw = _new_raw("claude-web", raw_id, f"web://claude-web/{raw_id}")
+    if conv.get("name") or conv.get("title"):
+        raw["title"] = str(conv.get("name") or conv.get("title")).strip()
+    cur = None
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        sender = (m.get("sender") or m.get("role") or "").lower()
+        ts = iso(m.get("created_at") or m.get("updated_at") or conv.get("created_at"))
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        text = m.get("text") or any_text(m.get("content"))
+        if sender in ("human", "user"):
+            prompt = clean_prompt(str(text or ""))
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), m.get("uuid") or f"cw-{raw_id}-{idx}", prompt)
+        elif sender in ("assistant", "model"):
+            append_reply(cur, str(text or ""), ts)
+    if not raw["turns"]:
+        return None
+    return raw_to_wire_session(_finalize_raw(raw), host)
+
+
+def parse_web_export(payload, *, host: str = "web", source: str = "auto", project: str | None = None) -> list[dict]:
+    """Convert ChatGPT or Claude.ai official export JSON into Kifu wire sessions."""
+    items = payload.get("conversations") if isinstance(payload, dict) and isinstance(payload.get("conversations"), list) else (
+        payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    )
+    src = (source or "auto").strip().lower()
+    sessions: list[dict] = []
+    for conv in items:
+        if not isinstance(conv, dict):
+            continue
+        wire = None
+        if src == "chatgpt" or (src == "auto" and "mapping" in conv):
+            wire = _parse_chatgpt_conversation(conv, host)
+        elif src in ("claude-web", "claude") or (src == "auto" and "chat_messages" in conv):
+            wire = _parse_claude_web_conversation(conv, host)
+        if wire:
+            if project and not wire.get("project"):
+                wire["project"] = project
+            sessions.append(wire)
+    return sessions
+
+
+def load_web_export_file(path: str, *, host: str = "web", source: str = "auto", project: str | None = None) -> list[dict]:
+    """Read a ChatGPT / Claude.ai export .json or .zip file and convert to Kifu wire sessions."""
+    if path.lower().endswith(".zip"):
+        with zipfile.ZipFile(path, "r") as zf:
+            names = [n for n in zf.namelist() if n.endswith("conversations.json")]
+            if not names:
+                raise ValueError(f"no conversations.json found inside {path}")
+            raw_json = json.loads(zf.read(names[0]).decode("utf-8", errors="replace"))
+    else:
+        raw_json = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+    return parse_web_export(raw_json, host=host, source=source, project=project)
+
+
 COLLECTORS = {
     "claude": collect_claude,
     "codex": collect_codex,
     "gemini": collect_gemini,
     "antigravity": collect_antigravity,
     "dsh": collect_dsh,
+    "cursor": collect_cursor,
     "cline": collect_cline,
     "hermes": collect_hermes,
     "opencode": collect_opencode,
@@ -1482,6 +1787,7 @@ _collect_codex = collect_codex
 _collect_gemini = collect_gemini
 _collect_antigravity = collect_antigravity
 _collect_dsh = collect_dsh
+_collect_cursor = collect_cursor
 _collect_cline = collect_cline
 _collect_hermes = collect_hermes
 _collect_opencode = collect_opencode
@@ -1746,7 +2052,7 @@ def _collect_local(
     warnings: list[str] = []
     scanned_roots: dict[str, list[str]] = {}
     for t in ordered_tools:
-        roots = [path] if (path and tool != "all") else defaults[t]
+        roots = [path] if (path and tool != "all") else defaults.get(t, [])
         for raw_root in roots:
             root = os.path.expanduser(raw_root)
             if not os.path.exists(root):
@@ -1898,6 +2204,98 @@ def cmd_push_bundle(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def _fetch_context(url: str, key: str, *, cwd: str | None = None, project: str | None = None, no_proxy: bool = False) -> dict:
+    params = {k: v for k, v in (("project", project), ("cwd", cwd)) if v}
+    qs = urllib.parse.urlencode(params)
+    path = f"/api/context?{qs}" if qs else "/api/context"
+    return _http(url, key, "GET", path, no_proxy=no_proxy)
+
+
+def cmd_context(args):
+    url, key, _, no_proxy = _ctx(args)
+    cwd = args.cwd or (None if args.project else os.getcwd())
+    res = _fetch_context(url, key, cwd=cwd, project=args.project, no_proxy=no_proxy)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(res.get("text") or "", end="")
+
+
+def _merge_fenced_rules(existing: str, block: str) -> str:
+    start, end = "<!-- kifu:rules:start -->", "<!-- kifu:rules:end -->"
+    clean = block.strip()
+    pat = re.compile(rf"{re.escape(start)}.*?{re.escape(end)}", re.S)
+    if pat.search(existing):
+        return pat.sub(clean, existing, count=1).rstrip() + "\n"
+    base = existing.rstrip()
+    return (f"{base}\n\n{clean}\n") if base else (clean + "\n")
+
+
+def cmd_sync_rules(args):
+    url, key, _, no_proxy = _ctx(args)
+    scope = args.project
+    if not scope and args.cwd:
+        scope = os.path.basename(os.path.abspath(os.path.expanduser(args.cwd)))
+    qs = urllib.parse.urlencode({k: v for k, v in (("scope", scope), ("format", "agents_md")) if v})
+    res = _http(url, key, "GET", f"/api/approved-rules/export?{qs}", no_proxy=no_proxy)
+    target = Path(os.path.expanduser(args.target))
+    if not target.is_absolute():
+        base_dir = Path(os.path.expanduser(args.cwd)) if args.cwd else Path.cwd()
+        target = base_dir / target
+    existing = target.read_text(encoding="utf-8") if target.exists() else ""
+    merged = _merge_fenced_rules(existing, res.get("content") or "")
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "target": str(target), "rules_count": res.get("count", 0), "content": merged}, indent=2, ensure_ascii=False))
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(merged, encoding="utf-8")
+    print(json.dumps({"synced": True, "target": str(target), "rules_count": res.get("count", 0)}, indent=2, ensure_ascii=False))
+
+
+def cmd_export_md(args):
+    url, key, _, no_proxy = _ctx(args)
+    params = {"format": "json"}
+    if args.project:
+        params["project"] = args.project
+    if args.include_marked:
+        params["include_marked"] = "true"
+    res = _http(url, key, "GET", f"/api/export/markdown?{urllib.parse.urlencode(params)}", no_proxy=no_proxy)
+    out_dir = Path(os.path.expanduser(args.out))
+    files = res.get("files") or []
+    for item in files:
+        dest = out_dir / item["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(item["content"], encoding="utf-8")
+    print(json.dumps({"exported_files": len(files), "out_dir": str(out_dir)}, indent=2, ensure_ascii=False))
+
+
+def cmd_import_web(args):
+    url, key, cfg, no_proxy = _ctx(args)
+    host = args.host or cfg.get("host") or "web"
+    sessions = load_web_export_file(args.file, host=host, source=args.source, project=args.project)
+    if not sessions:
+        print(json.dumps({"imported": 0, "message": "No valid ChatGPT or Claude.ai conversations found"}, ensure_ascii=False))
+        return
+    if args.dry_run:
+        by_tool = collections.Counter(s["tool"] for s in sessions)
+        print(json.dumps({"dry_run": True, "would_import": len(sessions), "by_tool": dict(by_tool)}, indent=2, ensure_ascii=False))
+        return
+    pushed = []
+    step = max(1, int(args.batch or 10))
+    for i in range(0, len(sessions), step):
+        chunk = sessions[i : i + step]
+        res = _http(
+            url,
+            key,
+            "POST",
+            "/api/ingest/sessions",
+            {"host": host, "auto_embed": not args.no_embed, "sessions": chunk},
+            no_proxy=no_proxy,
+        )
+        pushed.append(res)
+    print(json.dumps({"batches": len(pushed), "total_imported": len(sessions), "results": pushed}, indent=2, ensure_ascii=False))
+
+
 # ---- Local stdio MCP collector (`kifu_push.py mcp-local`) ---------------------------------------------------
 
 _LOCAL_MCP_SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -1931,6 +2329,19 @@ _LOCAL_MCP_TOOLS = [
                 "dry_run": {"type": "boolean", "description": "Preview matching sessions without pushing (default false)"},
                 "force": {"type": "boolean", "description": "Ignore incremental state file and re-push matched sessions (default false)"},
                 "path": {"type": "string", "description": "Optional directory/db override when tool != 'all'"},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "kifu_context_local",
+        "description": "Fetch a compact (<300 token) startup context brief (open ideas, promises, decisions, approved rules) for the current directory or project from the remote Kifu server.",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "description": "Optional working directory path (defaults to current working directory)"},
+                "project": {"type": "string", "description": "Optional explicit project name"},
             },
             "required": [],
         },
@@ -2003,6 +2414,10 @@ def _local_mcp_handle(msg: dict, args) -> dict | None:
                     dry_run=bool(targs.get("dry_run", False)),
                     no_proxy=no_proxy,
                 )
+            elif name == "kifu_context_local":
+                proj = targs.get("project")
+                cwd = targs.get("cwd") or (None if proj else os.getcwd())
+                out = _fetch_context(url, key, cwd=cwd, project=proj, no_proxy=no_proxy)
             else:
                 raise ValueError(f"unknown tool {name}")
             return {
@@ -2120,6 +2535,31 @@ def main(argv=None):
     pb = sub.add_parser("push-bundle", parents=sub_common, help="One-shot push of sessions + inline threads/notes")
     pb.add_argument("file", help="JSON file path or '-' for stdin")
 
+    ctx_p = sub.add_parser("context", parents=sub_common, help="Fetch compact (<300 token) startup context brief for hooks/agents")
+    ctx_p.add_argument("--cwd", help="Working directory path (default: current directory)")
+    ctx_p.add_argument("--project", help="Explicit project name")
+    ctx_p.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown")
+
+    sr_p = sub.add_parser("sync-rules", parents=sub_common, help="Sync human-approved Kifu rules into local AGENTS.md / CLAUDE.md")
+    sr_p.add_argument("--cwd", help="Project working directory")
+    sr_p.add_argument("--project", help="Explicit project scope name")
+    sr_p.add_argument("--target", default="AGENTS.md", help="Target filename or path (default: AGENTS.md)")
+    sr_p.add_argument("--dry-run", action="store_true", help="Preview merged file without writing")
+
+    em_p = sub.add_parser("export-md", parents=sub_common, help="Export Kifu ideas, decisions, and rules as Obsidian Markdown")
+    em_p.add_argument("--out", default="kifu-vault", help="Output directory (default: ./kifu-vault)")
+    em_p.add_argument("--project", help="Optional project filter")
+    em_p.add_argument("--include-marked", action="store_true", help="Include done/parked/dismissed ideas")
+
+    iw_p = sub.add_parser("import-web", parents=sub_common, help="Import ChatGPT or Claude.ai exported conversations (.json or .zip)")
+    iw_p.add_argument("file", help="Path to conversations.json or official export .zip")
+    iw_p.add_argument("--source", choices=["auto", "chatgpt", "claude-web"], default="auto")
+    iw_p.add_argument("--project", help="Optional project name to tag imported sessions")
+    iw_p.add_argument("--host", help="Optional source host label (default: web)")
+    iw_p.add_argument("--batch", type=int, default=10)
+    iw_p.add_argument("--no-embed", action="store_true")
+    iw_p.add_argument("--dry-run", action="store_true")
+
     args = p.parse_args(argv)
     try:
         {
@@ -2127,6 +2567,10 @@ def main(argv=None):
             "status": cmd_status,
             "collect": cmd_collect,
             "mcp-local": cmd_mcp_local,
+            "context": cmd_context,
+            "sync-rules": cmd_sync_rules,
+            "export-md": cmd_export_md,
+            "import-web": cmd_import_web,
             "push-session": cmd_push_session,
             "pull-pending": cmd_pull_pending,
             "push-analysis": cmd_push_analysis,

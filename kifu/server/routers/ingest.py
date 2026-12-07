@@ -107,3 +107,27 @@ def api_ingest_bundle(payload: dict = Body(...)):
         raise HTTPException(422, str(exc)) from exc
     invalidate()
     return res
+
+
+@router.post("/api/ingest/import", summary="Import ChatGPT or Claude.ai exported conversations.json into Kifu")
+def api_ingest_web_import(payload: dict | list = Body(...)):
+    from ...parsers import parse_web_export
+
+    if isinstance(payload, list):
+        source, host, project, auto_embed, raw = "auto", "web", None, True, payload
+    else:
+        source = str(payload.get("source") or "auto")
+        host = str(payload.get("host") or "web")
+        project = (payload.get("project") or "").strip() or None
+        auto_embed = bool(payload.get("auto_embed", True))
+        raw = payload.get("conversations") if "conversations" in payload else payload
+    sessions = parse_web_export(raw, host=host, source=source, project=project)
+    if not sessions:
+        raise HTTPException(422, "未能从导入数据中解析出有效对话（支持 ChatGPT 与 Claude.ai 官方导出格式）")
+    try:
+        with managed_con() as c:
+            res = ingest.ingest_sessions(c, sessions, auto_embed=auto_embed, default_host=host, default_tool="web")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    invalidate()
+    return {"parsed": len(sessions), **res}
