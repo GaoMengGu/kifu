@@ -143,29 +143,51 @@ def test_context_rules_approval_export_and_cli_sync(tmp_path, monkeypatch, capsy
     assert len(ctx_before.json()["decisions"]) == 1
 
     # 2. Preview candidates must NOT dump one-off ADR decisions into AGENTS.md;
-    # instead verify cleaned recurring corrections via MCP pull_candidates + batch propose!
+    # verify high-recall 3-channel pull_candidates (strong directives + positive preferences +
+    # long-message window + standing decisions + pagination, while rejecting questions/pasted noise)!
+    long_prompt = ("背景说明与上下文铺垫。" * 85) + "另外在写提交前务必保持零新增运行时依赖并先跑完整测试门禁。"
     with db.managed() as dcon:
-        dcon.execute(
-            "INSERT INTO turns (session_id, idx, ts, prompt, reply) VALUES "
-            "('gemini-phaseb-ctx', 10, '2026-04-01T10:00:00Z', '不要为了单次迁移新增一次性开关参数，保持架构克制', '收到'),"
-            "('gemini-phaseb-ctx', 11, '2026-04-01T10:05:00Z', '不要在这里增加临时参数吗？', '说明'),"
-            "('gemini-phaseb-ctx', 12, '2026-04-01T10:06:00Z', '<send_user_message_question_reply>不要这样</send_user_message_question_reply>', '收到')"
+        dcon.executemany(
+            "INSERT INTO turns (session_id, idx, ts, prompt, reply) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("gemini-phaseb-ctx", 10, "2026-04-01T10:00:00Z", "不要为了单次迁移新增一次性开关参数，保持架构克制", "收到"),
+                ("gemini-phaseb-ctx", 11, "2026-04-01T10:05:00Z", "不要在这里增加临时参数吗？", "说明"),
+                ("gemini-phaseb-ctx", 12, "2026-04-01T10:06:00Z", "<send_user_message_question_reply>不要这样</send_user_message_question_reply>", "收到"),
+                ("gemini-phaseb-ctx", 13, "2026-04-01T10:07:00Z", "更新概要请保持中英双语说明，中文放前面，英文折叠", "收到"),
+                ("gemini-phaseb-ctx", 14, "2026-04-01T10:08:00Z", long_prompt, "收到"),
+                ("gemini-phaseb-ctx", 15, "2026-04-01T10:09:00Z", "### 排查日志摘录\n必须先交换信令再打洞，这是别人贴出来的文档。", "收到"),
+            ],
         )
         dcon.commit()
 
     cand_prev = client.get("/api/approved-rules/candidates-preview", params={"project": "kifu"}, headers=mgmt).json()
     assert cand_prev["total"] == 0
-    assert cand_prev["raw_corrections_count"] == 1
+    assert cand_prev["raw_corrections_count"] == 3
+    assert cand_prev["standing_decisions_count"] == 1
 
-    pull_cand = client.post(
+    pull_p1 = client.post(
         "/mcp?mode=work",
-        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kifu_rules", "arguments": {"action": "pull_candidates", "project": "kifu"}}},
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "kifu_rules", "arguments": {"action": "pull_candidates", "scope": "kifu", "limit": 2, "offset": 0}}},
         headers=ing,
     )
-    assert pull_cand.status_code == 200 and pull_cand.json()["result"]["isError"] is False
-    pulled = json.loads(pull_cand.json()["result"]["content"][0]["text"])
-    assert pulled["total_corrections"] == 1
-    assert "一次性开关参数" in pulled["corrections"][0]["text"]
+    assert pull_p1.status_code == 200 and pull_p1.json()["result"]["isError"] is False
+    p1 = json.loads(pull_p1.json()["result"]["content"][0]["text"])
+    assert p1["total_available"] == 3 and p1["has_more"] is True and p1["next_offset"] == 2
+    assert len(p1["corrections"]) == 2
+    assert all(c["signal"] == "strong" for c in p1["corrections"])
+    assert any("零新增运行时依赖" in c["text"] for c in p1["corrections"])
+    assert len(p1["standing_decisions"]) == 1 and "纯标准库" in p1["standing_decisions"][0]["text"]
+
+    pull_p2 = client.post(
+        "/mcp?mode=work",
+        json={"jsonrpc": "2.0", "id": 31, "method": "tools/call", "params": {"name": "kifu_rules", "arguments": {"action": "pull_candidates", "scope": "kifu", "limit": 2, "offset": 2}}},
+        headers=ing,
+    )
+    assert pull_p2.status_code == 200 and pull_p2.json()["result"]["isError"] is False
+    p2 = json.loads(pull_p2.json()["result"]["content"][0]["text"])
+    assert p2["has_more"] is False and p2["standing_decisions"] == []
+    assert len(p2["corrections"]) == 1
+    assert p2["corrections"][0]["signal"] == "preference" and "中英双语" in p2["corrections"][0]["text"]
 
     batch_prop = client.post(
         "/mcp?mode=work",

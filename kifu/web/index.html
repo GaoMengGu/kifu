@@ -134,20 +134,20 @@
     <!-- 紧凑单行双分组导航 + KPI 概览合栏 -->
     <div class="subbar">
       <nav class="tabs-grouped desktop-only" role="tablist" aria-label="主导航">
-        <div class="tab-group" data-group="raw">
-          <span class="tab-group-label">原始脉络</span>
-          <div class="tabs">
-            <button role="tab" data-view="sessions" aria-selected="false">会话记录</button>
-            <button role="tab" data-view="timeline" aria-selected="false">时间线</button>
-          </div>
-        </div>
-        <span class="tab-group-sep" aria-hidden="true"></span>
         <div class="tab-group" data-group="derived">
           <span class="tab-group-label">提炼应用</span>
           <div class="tabs">
             <button role="tab" data-view="aji" aria-selected="true">待继续想法</button>
             <button role="tab" data-view="rules" aria-selected="false">规则与导出</button>
             <button role="tab" data-view="habits" aria-selected="false">使用习惯</button>
+          </div>
+        </div>
+        <span class="tab-group-sep" aria-hidden="true"></span>
+        <div class="tab-group" data-group="raw">
+          <span class="tab-group-label">原始脉络</span>
+          <div class="tabs">
+            <button role="tab" data-view="sessions" aria-selected="false">会话记录</button>
+            <button role="tab" data-view="timeline" aria-selected="false">时间线</button>
           </div>
         </div>
       </nav>
@@ -226,6 +226,10 @@
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
       <span>规则</span>
     </button>
+    <button type="button" data-view="habits" aria-selected="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M7 16V9M12 16V5M17 16v-4"/></svg>
+      <span>习惯</span>
+    </button>
     <button type="button" data-view="sessions" aria-selected="false">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       <span>会话</span>
@@ -233,10 +237,6 @@
     <button type="button" data-view="timeline" aria-selected="false">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h12"/></svg>
       <span>时间线</span>
-    </button>
-    <button type="button" data-view="habits" aria-selected="false">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M7 16V9M12 16V5M17 16v-4"/></svg>
-      <span>习惯</span>
     </button>
   </nav>
 </div>

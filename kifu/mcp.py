@@ -161,7 +161,8 @@ TOOLS = [
              "description": "Optional batch of {rule, scope, why} items when action='propose'",
              "items": _schema({"rule": {"type": "string"}, "scope": {"type": "string"}, "why": {"type": "string"}}, ["rule"]),
          },
-         "limit": {"type": "integer", "description": "Max raw corrections for pull_candidates (default 60)"},
+         "limit": {"type": "integer", "description": "Page size for pull_candidates (default 60)"},
+         "offset": {"type": "integer", "description": "Pagination offset for pull_candidates (default 0)"},
      })},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
@@ -323,6 +324,7 @@ def call(name, args, *, remote: bool = False):
                     con,
                     project=args.get("scope") or args.get("project"),
                     limit=int(args.get("limit") or 60),
+                    offset=int(args.get("offset") or 0),
                 )
             if action == "propose":
                 batch = args.get("rules")

@@ -215,32 +215,89 @@ def preview_rule_candidates(con, *, project: str | None = None, limit: int = 20)
     return out
 
 
-def pull_correction_candidates(con, *, project: str | None = None, limit: int = 80) -> dict:
-    """Return cleaned recurring user correction prompts so an external MCP Agent can distill real AGENTS.md rules."""
+_STANDING_DECISION_RE = re.compile(
+    r"(?:必须|不要|禁止|严禁|统一|保持|默认|优先|规范|避免|原则|一律|零依赖|零新增|纯标准库|标准库|双语|只读|只允许|门禁|"
+    r"\b(?:never|always|must|avoid|zero|stdlib|bilingual|strict|convention|standard)\b)",
+    re.I,
+)
+
+
+def _pull_standing_decisions(con, *, project: str | None = None, limit: int = 30) -> tuple[int, list[dict]]:
+    sql = """SELECT n.text, n.because, n.ts, COALESCE(sp.project, s.project) AS proj
+             FROM notes n JOIN sessions s ON s.id = n.session_id
+             LEFT JOIN session_projects sp ON sp.session_id = s.id
+             WHERE n.kind = 'decision'"""
+    params: list = []
+    if project:
+        sql += " AND (COALESCE(sp.project, s.project) = ? OR COALESCE(sp.project, s.project) LIKE ?)"
+        params.extend([project, f"{project}/%"])
+    sql += " ORDER BY n.ts DESC LIMIT 200"
+    matched: list[dict] = []
+    for row in con.execute(sql, params).fetchall():
+        combined = f"{row['text'] or ''} {row['because'] or ''}"
+        if not _STANDING_DECISION_RE.search(combined):
+            continue
+        area = area_of(row["proj"] or "")
+        matched.append({
+            "project": area if area and area not in ("?", "~") else "global",
+            "ts": (row["ts"] or "")[:10],
+            "text": (row["text"] or "").strip(),
+            "because": (row["because"] or "").strip(),
+        })
+    return len(matched), matched[: max(1, min(limit, 50))]
+
+
+def pull_correction_candidates(con, *, project: str | None = None, limit: int = 60, offset: int = 0) -> dict:
+    """Return high-recall 3-channel signals (corrections/preferences, constraint-like decisions, existing rules) for MCP rule distillation."""
     from . import config, rules
 
     _ensure_table(con)
-    raw = rules.candidates(con, limit=max(10, min(limit * 2, 200)))
-    if project:
-        proj_low = project.strip().lower()
-        raw = [c for c in raw if area_of(c.get("project") or "").lower() == proj_low or (c.get("project") or "").lower() == proj_low]
-    selected = raw[: max(1, min(limit, 120))]
+    clean_proj = (project or "").strip()
+    if clean_proj.lower() in ("", "all", "global"):
+        proj_filter = None
+    else:
+        proj_filter = clean_proj.removeprefix("project:")
+
+    raw = rules.candidates(con, limit=400, include_preferences=True)
+    if proj_filter:
+        proj_low = proj_filter.lower()
+        raw = [
+            c for c in raw
+            if area_of(c.get("project") or "").lower() == proj_low
+            or (c.get("project") or "").lower() == proj_low
+        ]
+    total_available = len(raw)
+    page_size = max(1, min(int(limit or 60), 120))
+    start = max(0, int(offset or 0))
+    selected = raw[start : start + page_size]
+    has_more = (start + len(selected)) < total_available
+
+    total_standing_decisions, standing_decisions = _pull_standing_decisions(con, project=proj_filter, limit=30)
     existing_rules = [
         {"rule": r["rule"], "scope": r["scope"], "status": r["status"]}
         for r in list_rules(con, status="approved,candidate", scope=project, check_paths=False)
     ]
     return {
         "language": config.get().language,
+        "total_available": total_available,
+        "offset": start,
+        "limit": page_size,
+        "has_more": has_more,
+        "next_offset": (start + len(selected)) if has_more else None,
         "total_corrections": len(selected),
+        "total_standing_decisions": total_standing_decisions,
         "existing_rules": existing_rules,
         "corrections": selected,
+        "standing_decisions": standing_decisions if start == 0 else [],
         "instructions": (
-            "Distill ONLY reusable, lasting coding/workflow/communication rules suitable for AGENTS.md or global rules "
-            "that recur or clearly express a standing preference. STRICTLY EXCLUDE one-off task decisions, bug reports, "
-            "questions, temporary deployment choices, or project-specific feature specs. Classify scope conservatively: "
-            "use 'global' ONLY for cross-project personal habits (e.g. PR format, privacy, zero-tech-debt); use "
-            "'project:<name>' for repository-specific engineering rules. Submit distilled candidates via "
-            "kifu_rules(action='propose', rules=[...]) for human approval."
+            "Synthesize reusable, lasting coding/workflow/communication rules suitable for AGENTS.md or global rules "
+            "from BOTH 'corrections' (includes signal='strong' corrections and signal='preference' positive habits) "
+            "AND 'standing_decisions' (engineering/workflow constraints recorded in past sessions). "
+            "If 'has_more' is true, call pull_candidates again with offset=next_offset so older recurring preferences are not missed. "
+            "STRICTLY EXCLUDE one-off task ADRs, bug reports, pure questions, temporary deployment choices, or feature specs. "
+            "Classify scope conservatively: use 'global' ONLY for cross-project personal habits (e.g. PR format, privacy, zero-tech-debt); "
+            "use 'project:<name>' for repository-specific engineering invariants. Avoid duplicating 'existing_rules'. "
+            "Submit distilled candidates via kifu_rules(action='propose', rules=[...]) for human approval."
         ),
     }
 

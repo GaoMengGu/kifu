@@ -56,8 +56,13 @@ def preview_rule_candidates(
 ):
     with managed_con() as c:
         items = knowledge.preview_rule_candidates(c, project=project, limit=limit)
-        corr = knowledge.pull_correction_candidates(c, project=project, limit=30)
-    return {"total": len(items), "items": items, "raw_corrections_count": corr["total_corrections"]}
+        corr = knowledge.pull_correction_candidates(c, project=project, limit=1, offset=0)
+    return {
+        "total": len(items),
+        "items": items,
+        "raw_corrections_count": corr["total_available"],
+        "standing_decisions_count": corr["total_standing_decisions"],
+    }
 
 
 @router.post("/api/approved-rules/batch", summary="Batch approve, dismiss, mark stale, or delete rules")

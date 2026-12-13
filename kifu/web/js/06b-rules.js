@@ -324,8 +324,9 @@ async function renderRulesView() {
         if (!slot.isConnected) return;
         const fresh = (data.items || []).filter(x => !x.already_exists);
         const corrCount = Number(data.raw_corrections_count || 0);
-        const scopeHint = proj ? `, project="${proj}"` : "";
-        const mcpPrompt = `请调用 Kifu MCP 工具 kifu_rules(action="pull_candidates"${scopeHint}) 读取近期清洗后的用户纠正与偏好线索。只提炼可长期复用、真正适合写入 AGENTS.md 或全局规范的工程/协作规则（严格剔除单次任务决策 ADR、临时部署选择、Bug 排查记录与纯提问），审慎区分 global（仅跨项目通用习惯）与 project:<名称>（单项目约束），调用 kifu_rules(action="propose", rules=[...]) 提交到 Kifu 待审批池供我审核，不要直接改写本地规则文件。`;
+        const decCount = Number(data.standing_decisions_count || 0);
+        const scopeHint = proj ? `, scope="${proj}"` : "";
+        const mcpPrompt = `请调用 Kifu MCP 工具 kifu_rules(action="pull_candidates"${scopeHint}) 综合读取两路高召回线索：corrections（含强纠错与正向偏好发言；若 has_more=true 请按 offset=next_offset 继续翻页读完）和 standing_decisions（约束型历史决策）。只提炼可长期复用、真正适合写入 AGENTS.md 或全局规范的工程/协作规则（严格剔除单次任务 ADR、临时部署选择、Bug 排查与纯提问，并避开 existing_rules 已有条目），审慎区分 global（仅跨项目通用习惯）与 project:<名称>（单项目约束），调用 kifu_rules(action="propose", rules=[...]) 批量提交到 Kifu 待审批池供我审核，不要直接改写本地规则文件。`;
 
         const distilledHtml = fresh.length
           ? `<div class="u-row-between u-mt-8">
@@ -351,9 +352,9 @@ async function renderRulesView() {
           <div class="rules-distill-box">
             <div class="u-row-between">
               <b>通过已接入 MCP Agent 零成本提炼长期规范</b>
-              <span class="chip">已清洗纠正线索：${corrCount} 条</span>
+              <span class="chip">发言线索 ${corrCount} 条 · 约束决策 ${decCount} 条</span>
             </div>
-            <div class="u-muted-sm u-mt-8">点击下方指令复制到 Gemini / Antigravity / DSH / Claude / Codex，提炼结果会自动进入左侧「待审批」队列：</div>
+            <div class="u-muted-sm u-mt-8">高召回覆盖强纠错、正向偏好（含长消息窗口）及约束型历史决策；点击下方指令复制到任意 MCP Agent 即可：</div>
             <pre class="hub-code" data-copy>${esc(mcpPrompt)}</pre>
             ${distilledHtml}
           </div>

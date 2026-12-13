@@ -37,13 +37,26 @@ ANYWHERE = ["you always", "every time", "each time", "from now on", "in future",
             "how often", "remember to", "remember that", "keep in mind", "ab jetzt", "in zukunft", "merk dir", "wie oft",
             "jedes mal", "schon wieder", "hatte ich gesagt", "hatte ich doch gesagt", "not again", "i said", "again and again",
             "immer wieder", "nicht mehr", "no more"]
-ZH_STARTS = ["不要", "别再", "请勿", "请不要", "禁止", "永远不要", "绝对不要", "停止", "错了", "不对", "为什么又", "怎么又"]
+ZH_STARTS = ["不要", "别再", "请勿", "请不要", "禁止", "严禁", "切忌", "永远不要", "绝对不要", "停止", "错了", "不对", "为什么又", "怎么又"]
 ZH_ANYWHERE = ["每次都", "每一次都", "以后都", "今后", "下次别", "下次不要", "不要再", "记住", "请记住", "务必",
-               "必须", "跟你说过", "和你说过", "说了多少次", "强调过", "一律使用", "只允许"]
+               "必须", "跟你说过", "和你说过", "说了多少次", "强调过", "一律使用", "只允许",
+               "不要为了", "不要直接", "不要随意", "不要引入", "不要新增", "不要把", "不要用", "不要写",
+               "别用", "别写", "别加", "严禁", "切忌", "禁止", "请勿", "请不要", "一律"]
 CUE = re.compile(
     r"^\W*(?:(?:" + "|".join(re.escape(w) for w in STARTS) + r")\b|" + "|".join(re.escape(w) for w in ZH_STARTS) + r")"
     r"|\b(?:" + "|".join(re.escape(w) for w in ANYWHERE) + r")\b"
     r"|(?:" + "|".join(re.escape(w) for w in ZH_ANYWHERE) + r")",
+    re.I,
+)
+PREFERENCE_CUE = re.compile(
+    r"(?:请保持|保持(?:中英|双语|一致|简洁|克制|纯标准库|零新增|零依赖|原有)|"
+    r"优先(?:使用|选择|采用|放|以)|统一(?:使用|采用|改用|折叠|风格|格式)|"
+    r"默认(?:使用|采用|开启|关闭|隐藏|展开)|始终(?:使用|采用|保持)|"
+    r"尽量(?:不要|避免|保持|使用)|避免(?:引入|新增|污染|覆盖|漂移|重复|泄漏|泄露|破坏|展开)|"
+    r"不用重复|不要重复|遵循.{0,8}(?:规范|原则|约定|风格)|"
+    r"(?:作为|写成|沉淀|形成).{0,6}(?:规范|规则|原则|约束|习惯)|"
+    r"\b(?:prefer|by default|instead of|avoid\s+\w+|always\s+(?:use|keep|run|include|prefer|write)|"
+    r"never\s+(?:use|add|write|commit|push|skip)|strictly\s+(?:avoid|forbid|require)|standing\s+(?:rule|preference))\b)",
     re.I,
 )
 
@@ -79,7 +92,10 @@ _INJECTED_PREFIXES = (
     "<system-reminder>",
     "time sampled while preparing",
     "<skill_content",
+    "<context_summary>",
+    "[message]",
 )
+_PASTED_PREFIXES = ("### ", "## ", "# ", "```", "traceback (most recent", "diff --git")
 _RHETORICAL_CORRECTION = re.compile(
     r"(?:为什么又|怎么又|说了多少次|以后都|今后|每次都|下次别|下次不要|记住|请记住|"
     r"\b(?:why did you|why do you|why are you|how often|from now on|remember to|keep in mind)\b)",
@@ -89,6 +105,8 @@ _RHETORICAL_CORRECTION = re.compile(
 
 def _is_pure_question(text: str) -> bool:
     s = text.strip()
+    if not s:
+        return True
     if "吗？" in s or "吗?" in s or "要不要" in s or "是否需要" in s or "是不是必须" in s:
         return True
     if s.endswith(("?", "？")) and not _RHETORICAL_CORRECTION.search(s):
@@ -96,25 +114,71 @@ def _is_pure_question(text: str) -> bool:
     return False
 
 
-def candidates(con, limit=MAX_CANDIDATES):
+def _is_pasted_noise(raw: str) -> bool:
+    s = (raw or "").lstrip()
+    low = s.lower()
+    if low.startswith(_INJECTED_PREFIXES) or low.startswith(_PASTED_PREFIXES):
+        return True
+    if len(s) > 160 and s.startswith(("{", "[")):
+        return True
+    if len(s) > 500 and s.count("|---") >= 2:
+        return True
+    return False
+
+
+def _extract_window(text: str, match: re.Match, max_len: int = 340) -> str:
+    if len(text) <= max_len:
+        return text
+    half = max_len // 2
+    start = max(0, match.start() - half // 2)
+    end = min(len(text), start + max_len)
+    if end - start < max_len:
+        start = max(0, end - max_len)
+    snippet = text[start:end].strip()
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(text):
+        snippet = snippet + "…"
+    return snippet
+
+
+def candidates(con, limit=MAX_CANDIDATES, *, include_preferences: bool = True):
     rows = con.execute("""SELECT t.session_id, t.idx, t.ts, t.prompt, s.project, s.tool FROM turns t
                           JOIN sessions s ON s.id=t.session_id
-                          WHERE s.automated=0 AND t.dup_of IS NULL AND LENGTH(t.prompt) BETWEEN 8 AND 800
+                          WHERE s.automated=0 AND t.dup_of IS NULL AND LENGTH(t.prompt) BETWEEN 8 AND 4000
                           ORDER BY t.ts DESC""").fetchall()
-    out, seen = [], set()
+    strong_out, pref_out, seen = [], [], set()
     for r in rows:
-        text = " ".join(r["prompt"].split())
-        low = text.lower()
-        if low.startswith(_INJECTED_PREFIXES):
+        raw = r["prompt"] or ""
+        if _is_pasted_noise(raw):
             continue
-        if low in seen or not CUE.search(text[:300]) or _is_pure_question(text[:300]):
+        text = " ".join(raw.split())
+        low = text.lower()
+        if low in seen:
+            continue
+        m_strong = CUE.search(text)
+        m_pref = None if m_strong else (PREFERENCE_CUE.search(text) if include_preferences else None)
+        match = m_strong or m_pref
+        if not match:
+            continue
+        snippet = _extract_window(text, match)
+        if _is_pure_question(snippet if len(text) <= 340 else text[:300]):
             continue
         seen.add(low)
-        out.append({"session": r["session_id"], "turn": r["idx"], "ts": r["ts"], "project": r["project"],
-                    "tool": r["tool"] or "claude", "text": text[:300]})
-        if len(out) == limit:
-            break
-    return out
+        entry = {
+            "session": r["session_id"],
+            "turn": r["idx"],
+            "ts": r["ts"],
+            "project": r["project"],
+            "tool": r["tool"] or "claude",
+            "signal": "strong" if m_strong else "preference",
+            "text": snippet,
+        }
+        if m_strong:
+            strong_out.append(entry)
+        else:
+            pref_out.append(entry)
+    return (strong_out + pref_out)[:limit]
 
 
 def rule_files(root=None):

@@ -118,7 +118,7 @@ async function demoApi(url, opts = {}) {
   if (m) return demoState.jobs.find(j => j.id === m[1]) || {id: m[1], kind: "pull", status: "done", log: ["演示任务已完成"]};
 
   if (path === "api/approved-rules/candidates-preview" && method === "GET") {
-    return {total: 0, items: [], raw_corrections_count: 3};
+    return {total: 0, items: [], raw_corrections_count: 6, standing_decisions_count: 2};
   }
   if (path === "api/approved-rules/export" && method === "GET") {
     const fmtVal = u.searchParams.get("format") || "agents_md";
