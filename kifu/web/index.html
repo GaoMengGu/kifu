@@ -101,11 +101,11 @@
               </button>
             </div>
           </div>
-          <button type="button" class="btn btn-ghost btn-sm" id="btn-open-job-log" title="查看后台任务运行日志与历史记录">
-            <span class="job-nav-dot" id="job-nav-dot" hidden></span>
-            <span>日志</span>
-          </button>
         </div>
+        <button type="button" class="btn btn-ghost btn-sm job-log-trigger" id="btn-open-job-log" hidden aria-live="polite" title="查看后台任务运行日志与历史记录">
+          <span class="job-nav-dot" id="job-nav-dot" hidden></span>
+          <span id="job-nav-label">日志</span>
+        </button>
         <button class="btn btn-ghost btn-sm" id="btn-settings" type="button" title="设置：向量模型状态、定时推送、项目管理、Agent 接入与外观">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
@@ -116,21 +116,10 @@
         </button>
       </div>
     </div>
+    <div id="topbar-progress" class="topbar-progress" hidden aria-hidden="true"></div>
   </header>
 
   <div class="wrap">
-    <!-- 后台任务横幅（点击日志从右侧抽屉展开） -->
-    <div id="job-banner" class="job-banner" hidden>
-      <div class="job-banner-row">
-        <span class="job-dot" id="job-dot"></span>
-        <span id="jobstatus" class="job-status-text"></span>
-        <div class="job-banner-actions">
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-job-log">查看日志</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-job-dismiss" hidden>关闭</button>
-        </div>
-      </div>
-    </div>
-
     <!-- 紧凑单行双分组导航 + KPI 概览合栏 -->
     <div class="subbar">
       <nav class="tabs-grouped desktop-only" role="tablist" aria-label="主导航">

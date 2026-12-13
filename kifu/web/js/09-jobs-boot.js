@@ -6,13 +6,55 @@ function closeJobMenu() {
   if (caret) caret.setAttribute("aria-expanded", "false");
 }
 
+const JOB_STAGE_LABELS = {
+  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析",
+  notes: "记录", link: "汇总", verify: "核实", run: "分析", sync_link: "汇总",
+};
+
+function _currentJobStage(logLines) {
+  for (let i = (logLines || []).length - 1; i >= 0; i--) {
+    const m = String(logLines[i] || "").trim().match(/^\[([a-z_]+)\]$/);
+    if (m && JOB_STAGE_LABELS[m[1]]) return JOB_STAGE_LABELS[m[1]];
+  }
+  return "";
+}
+
 function initJobs() {
   $("#jobs").hidden = false;
+  const logBtn = $("#btn-open-job-log");
+  if (logBtn) logBtn.hidden = false;
   stopJobPolling();
-  const banner = $("#job-banner"), status = $("#jobstatus");
-  const dismissBtn = $("#btn-job-dismiss");
   const navDot = $("#job-nav-dot");
+  const navLabel = $("#job-nav-label");
+  const topProgress = $("#topbar-progress");
   let analysisReady = true;
+
+  const renderJobIndicator = j => {
+    if (!logBtn) return;
+    if (!j || (j.status !== "running" && j.status !== "failed")) {
+      logBtn.className = "btn btn-ghost btn-sm job-log-trigger";
+      if (navDot) { navDot.hidden = true; navDot.className = "job-nav-dot"; }
+      if (navLabel) navLabel.textContent = "日志";
+      logBtn.title = "查看后台任务运行日志与历史记录";
+      if (topProgress) topProgress.hidden = true;
+      return;
+    }
+    const last = (j.log?.[j.log.length - 1] || "").trim();
+    if (j.status === "running") {
+      const stage = _currentJobStage(j.log);
+      logBtn.className = "btn btn-ghost btn-sm job-log-trigger is-running";
+      if (navDot) { navDot.hidden = false; navDot.className = "job-nav-dot is-running"; }
+      if (navLabel) navLabel.textContent = stage ? `${stage}中…` : `${label(j.kind)}中…`;
+      logBtn.title = `${label(j.kind)}中${last ? `：${last}` : ""}（点击在右侧查看实时日志）`;
+      if (topProgress) topProgress.hidden = false;
+    } else {
+      logBtn.className = "btn btn-ghost btn-sm job-log-trigger is-failed";
+      if (navDot) { navDot.hidden = false; navDot.className = "job-nav-dot is-failed"; }
+      if (navLabel) navLabel.textContent = `${label(j.kind)}失败`;
+      logBtn.title = `${label(j.kind)}失败${last ? `：${last}` : ""}（点击在右侧查看日志详情）`;
+      if (topProgress) topProgress.hidden = true;
+    }
+  };
 
   const syncPrimaryJobUi = running => {
     const primaryBtn = $("#btn-job-primary");
@@ -38,22 +80,12 @@ function initJobs() {
     });
   };
 
-  const poll = async id => {
+  const poll = async (id, silentFail = false) => {
     try {
       const j = await apiFetch(`api/jobs/${id}?tail=200`);
       S.activeJobId = j.id;
       S.activeJobData = j;
-      const last = (j.log[j.log.length - 1] || "").trim();
-      banner.hidden = false;
-      banner.className = `job-banner is-${j.status}`;
-      dismissBtn.hidden = j.status === "running";
-      if (navDot) {
-        navDot.hidden = j.status !== "running" && j.status !== "failed";
-        navDot.className = `job-nav-dot is-${j.status}`;
-      }
-      status.textContent = j.status === "running"
-        ? `${label(j.kind)}中：${last || "正在启动…"}`
-        : `${label(j.kind)} · ${label(j.status)}${j.status === "failed" && last ? `：${last}` : ""}`;
+      renderJobIndicator(j);
       syncPrimaryJobUi(j.status === "running");
       updateLiveJobDrawer(j);
       if (j.status !== "running") {
@@ -61,32 +93,33 @@ function initJobs() {
         if (j.status === "done") {
           toast(`${label(j.kind)}已完成，正在更新数据…`, "ok");
           await refreshReport();
+        } else if (j.status === "failed" && !silentFail) {
+          toast(`${label(j.kind)}失败，点击右上角查看日志`, "error");
         }
       }
     } catch (e) { stopJobPolling(); }
   };
 
-  const follow = id => {
+  const follow = (id, silentFail = false) => {
     stopJobPolling();
     S.activeJobId = id;
     if (S.drawerMode === "job") S.drawerJobId = id;
-    S.jobPollTimer = setInterval(() => poll(id), 2000);
-    poll(id);
+    S.jobPollTimer = setInterval(() => poll(id, false), 2000);
+    poll(id, silentFail);
   };
   S.followJob = follow;
   S.startJobKind = async kind => {
     closeJobMenu();
     try {
       const j = await send("POST", "api/jobs", {kind});
-      follow(j.id);
+      toast(`已启动「${label(kind)}」，点击右上角进度可查看日志`, "ok");
+      follow(j.id, false);
     } catch (ex) { toast(ex.message, "error"); }
   };
 
   if (!S.jobsWired) {
     S.jobsWired = true;
-    $("#btn-job-log")?.addEventListener("click", () => openJobDrawer(S.activeJobId));
     $("#btn-open-job-log")?.addEventListener("click", () => openJobDrawer(S.activeJobId));
-    dismissBtn?.addEventListener("click", () => { banner.hidden = true; });
     $("#btn-job-primary")?.addEventListener("click", e => {
       S.startJobKind(e.currentTarget.dataset.job || "sync_link");
     });
@@ -108,10 +141,10 @@ function initJobs() {
     syncPrimaryJobUi(Boolean(h.job && h.job.status === "running"));
     const badge = $("#settings-badge");
     if (badge) badge.hidden = Boolean(h.embed_configured);
-    if (h.job) follow(h.job.id);
+    if (h.job) follow(h.job.id, false);
     else apiFetch("api/jobs").then(jobs => {
       S.recentJobsCache = jobs || [];
-      if (jobs[0]?.status === "failed") follow(jobs[0].id);
+      if (jobs[0]?.status === "failed") follow(jobs[0].id, true);
     }).catch(() => {});
   }).catch(() => {});
 }

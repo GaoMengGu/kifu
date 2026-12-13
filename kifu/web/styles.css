@@ -248,6 +248,27 @@ code {
 .action-menu button:hover:not(:disabled) b { color: var(--accent); }
 .action-menu button:disabled { opacity: .45; cursor: not-allowed; }
 
+.job-log-trigger {
+  max-width: 190px;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.job-log-trigger span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.job-log-trigger.is-running {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  color: var(--accent);
+  font-weight: 600;
+}
+.job-log-trigger.is-failed {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  color: var(--danger);
+  font-weight: 600;
+}
 .job-nav-dot {
   width: 7px;
   height: 7px;
@@ -257,6 +278,31 @@ code {
 }
 .job-nav-dot.is-running { animation: pulse 1.3s ease-in-out infinite; }
 .job-nav-dot.is-failed { background: var(--danger); }
+
+.topbar-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+.topbar-progress::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 32%;
+  background: var(--accent);
+  border-radius: 999px;
+  animation: topbarSlide 1.35s cubic-bezier(.4, 0, .2, 1) infinite;
+}
+@keyframes topbarSlide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(360%); }
+}
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
 
 .status-pill {
   display: inline-flex;
@@ -285,25 +331,6 @@ code {
 .status-pill.is-clickable:hover { border-color: var(--accent); color: var(--accent); }
 
 .wrap { max-width: 1380px; margin: 0 auto; padding: 12px 20px 56px; }
-
-/* ---- Job Banner ---- */
-.job-banner {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  padding: 7px 12px;
-  margin-bottom: 10px;
-  box-shadow: var(--shadow-sm);
-}
-.job-banner.is-failed { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
-.job-banner-row { display: flex; align-items: center; gap: 8px; }
-.job-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
-.job-banner.is-running .job-dot { animation: pulse 1.3s ease-in-out infinite; }
-.job-banner.is-failed .job-dot { background: var(--danger); }
-.job-banner.is-done .job-dot { background: var(--ok); }
-@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
-.job-status-text { flex: 1; min-width: 0; font-size: 12.5px; color: var(--ink-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.job-banner-actions { display: flex; gap: 5px; flex: none; }
 
 /* ---- Subbar: Two-Group Desktop Nav + Compact KPI Strip in ONE Row ---- */
 .subbar {
