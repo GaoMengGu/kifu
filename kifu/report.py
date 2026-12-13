@@ -20,6 +20,7 @@ JS_MODULES = (
     "04-timeline.js",
     "05-sessions.js",
     "06-habits.js",
+    "06b-rules.js",
     "07-drawer.js",
     "08-modals-settings.js",
     "09-jobs-boot.js",

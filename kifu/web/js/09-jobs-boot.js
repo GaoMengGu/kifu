@@ -1,24 +1,61 @@
 // ---- Background Jobs, View Switching, Event Delegation & Boot ----
+function closeJobMenu() {
+  const menu = $("#job-action-menu");
+  const caret = $("#btn-job-menu");
+  if (menu) menu.hidden = true;
+  if (caret) caret.setAttribute("aria-expanded", "false");
+}
+
 function initJobs() {
   $("#jobs").hidden = false;
   stopJobPolling();
-  const banner = $("#job-banner"), status = $("#jobstatus"), logEl = $("#job-log-drawer");
+  const banner = $("#job-banner"), status = $("#jobstatus");
   const dismissBtn = $("#btn-job-dismiss");
+  const navDot = $("#job-nav-dot");
   let analysisReady = true;
+
+  const syncPrimaryJobUi = running => {
+    const primaryBtn = $("#btn-job-primary");
+    const caretBtn = $("#btn-job-menu");
+    const runMenuItem = $("#menu-job-run");
+    if (primaryBtn) {
+      primaryBtn.dataset.job = analysisReady ? "run" : "sync_link";
+      primaryBtn.textContent = analysisReady ? "同步并分析" : "同步并汇总";
+      primaryBtn.title = analysisReady
+        ? "同步归档日志，并由服务端大模型分析、向量化聚类汇总与 Git 核实"
+        : "同步归档日志，并将 Agent 已提炼线索向量化聚类汇总上墙（免服务端分析 API）";
+      primaryBtn.disabled = running;
+    }
+    if (caretBtn) caretBtn.disabled = running;
+    if (runMenuItem) {
+      runMenuItem.disabled = running || !analysisReady;
+      runMenuItem.title = analysisReady
+        ? "同步 + 服务端大模型分析 + 汇总 + Git 核实"
+        : "未配置服务端分析 API；请使用「同步并汇总」配合 MCP Agent 自主提炼";
+    }
+    document.querySelectorAll("#job-action-menu button[data-job]").forEach(b => {
+      if (b.id !== "menu-job-run") b.disabled = running;
+    });
+  };
 
   const poll = async id => {
     try {
-      const j = await apiFetch(`api/jobs/${id}?tail=80`);
+      const j = await apiFetch(`api/jobs/${id}?tail=200`);
+      S.activeJobId = j.id;
+      S.activeJobData = j;
       const last = (j.log[j.log.length - 1] || "").trim();
       banner.hidden = false;
       banner.className = `job-banner is-${j.status}`;
       dismissBtn.hidden = j.status === "running";
-      logEl.textContent = (j.log || []).join("\n") || "（暂无日志）";
+      if (navDot) {
+        navDot.hidden = j.status !== "running" && j.status !== "failed";
+        navDot.className = `job-nav-dot is-${j.status}`;
+      }
       status.textContent = j.status === "running"
         ? `${label(j.kind)}中：${last || "正在启动…"}`
         : `${label(j.kind)} · ${label(j.status)}${j.status === "failed" && last ? `：${last}` : ""}`;
-      document.querySelectorAll("#jobs button[data-job]").forEach(b =>
-        b.disabled = j.status === "running" || (b.dataset.job === "run" && !analysisReady));
+      syncPrimaryJobUi(j.status === "running");
+      updateLiveJobDrawer(j);
       if (j.status !== "running") {
         stopJobPolling();
         if (j.status === "done") {
@@ -31,11 +68,14 @@ function initJobs() {
 
   const follow = id => {
     stopJobPolling();
+    S.activeJobId = id;
+    if (S.drawerMode === "job") S.drawerJobId = id;
     S.jobPollTimer = setInterval(() => poll(id), 2000);
     poll(id);
   };
   S.followJob = follow;
   S.startJobKind = async kind => {
+    closeJobMenu();
     try {
       const j = await send("POST", "api/jobs", {kind});
       follow(j.id);
@@ -44,32 +84,40 @@ function initJobs() {
 
   if (!S.jobsWired) {
     S.jobsWired = true;
-    $("#btn-job-log").addEventListener("click", () => {
-      logEl.hidden = !logEl.hidden;
-      $("#btn-job-log").textContent = logEl.hidden ? "日志" : "收起";
+    $("#btn-job-log")?.addEventListener("click", () => openJobDrawer(S.activeJobId));
+    $("#btn-open-job-log")?.addEventListener("click", () => openJobDrawer(S.activeJobId));
+    dismissBtn?.addEventListener("click", () => { banner.hidden = true; });
+    $("#btn-job-primary")?.addEventListener("click", e => {
+      S.startJobKind(e.currentTarget.dataset.job || "sync_link");
     });
-    dismissBtn.addEventListener("click", () => { banner.hidden = true; logEl.hidden = true; });
-    document.querySelectorAll("#jobs button[data-job]").forEach(b =>
+    $("#btn-job-menu")?.addEventListener("click", e => {
+      e.stopPropagation();
+      const menu = $("#job-action-menu");
+      const willOpen = menu.hidden;
+      closeCardMenus();
+      menu.hidden = !willOpen;
+      e.currentTarget.setAttribute("aria-expanded", String(willOpen));
+    });
+    document.querySelectorAll("#job-action-menu button[data-job]").forEach(b =>
       b.addEventListener("click", () => S.startJobKind(b.dataset.job)));
   }
 
   apiFetch("api/health").then(h => {
     S.healthInfo = h;
     analysisReady = h.analysis_configured !== false;
+    syncPrimaryJobUi(Boolean(h.job && h.job.status === "running"));
     const badge = $("#settings-badge");
     if (badge) badge.hidden = Boolean(h.embed_configured);
-    const runBtn = document.querySelector('[data-job="run"]');
-    if (!analysisReady && runBtn) {
-      runBtn.disabled = true;
-      runBtn.title = "未配置服务端分析 API 密钥；可在「设置 → Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
-    }
     if (h.job) follow(h.job.id);
-    else apiFetch("api/jobs").then(jobs => { if (jobs[0]?.status === "failed") follow(jobs[0].id); }).catch(() => {});
+    else apiFetch("api/jobs").then(jobs => {
+      S.recentJobsCache = jobs || [];
+      if (jobs[0]?.status === "failed") follow(jobs[0].id);
+    }).catch(() => {});
   }).catch(() => {});
 }
 
 // ---- View Switching & Density ----
-const renderers = {aji: renderAji, timeline: renderTimeline, sessions: renderSessions, habits: renderHabits};
+const renderers = {aji: renderAji, timeline: renderTimeline, sessions: renderSessions, rules: renderRulesView, habits: renderHabits};
 function applyDensity(d) {
   S.density = d === "full" ? "full" : "compact";
   try { localStorage.setItem("kifu-density", S.density); } catch (e) {}
@@ -87,7 +135,7 @@ function show(v) {
     else b.removeAttribute("aria-current");
   });
   for (const k of Object.keys(renderers)) $("#view-" + k).hidden = k !== v;
-  $("#filters").hidden = v === "habits";
+  $("#filters").hidden = v === "habits" || v === "rules";
   $("#sort").hidden = v !== "aji";
   const dt = $("#density-toggle");
   if (dt) dt.hidden = v !== "aji";
@@ -109,11 +157,13 @@ function wireEventsOnce() {
       return;
     }
     if (e.key === "Escape") {
+      if (!$("#job-action-menu")?.hidden) { closeJobMenu(); return; }
       if (document.querySelector(".card-menu:not([hidden])")) { closeCardMenus(); return; }
-      if (S.drawerAnchor) { closeIdeaDrawer(); return; }
+      if (S.drawerMode) { closeDrawer(); return; }
     }
-    if (S.drawerAnchor) {
+    if (S.drawerMode) {
       if (e.key === "Tab") { trapFocusIn($("#detail-drawer"), e); return; }
+      if (S.drawerMode !== "idea" || !S.drawerAnchor) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (document.activeElement?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
@@ -277,9 +327,10 @@ function wireEventsOnce() {
       closeCardMenus(wrap);
       menu.hidden = !willOpen;
       menuToggle.setAttribute("aria-expanded", String(willOpen));
-      wrap.closest(".card")?.classList.toggle("is-menu-open", willOpen);
+      wrap.closest(".card, .rule-item")?.classList.toggle("is-menu-open", willOpen);
       return;
     }
+    if (!e.target.closest("#job-split-wrap")) closeJobMenu();
     if (!e.target.closest(".card-menu-wrap")) closeCardMenus();
 
     const copyEl = e.target.closest("code.cmd, [data-copy]");
@@ -436,9 +487,11 @@ async function refreshReport() {
   DATA = await apiFetch("api/report");
   syncIndexes();
   render();
-  if (S.drawerAnchor) {
+  if (S.drawerMode === "idea" && S.drawerAnchor) {
     if (DATA.lines.some(x => x.anchor === S.drawerAnchor)) openIdeaDrawer(S.drawerAnchor);
-    else closeIdeaDrawer();
+    else closeDrawer();
+  } else if (S.drawerMode === "session" && S.drawerSessionId) {
+    openSessionDrawer(S.drawerSessionId);
   }
 }
 

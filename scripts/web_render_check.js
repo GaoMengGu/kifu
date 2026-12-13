@@ -82,14 +82,22 @@ async function runCheck(inputHtml, label) {
   await tick(20);
   assert(document.querySelector("#detail-drawer").hidden, `[${label}] Escape must close drawer`);
 
-  // Switch through timeline -> sessions -> habits -> aji
-  for (const [view, sel] of [["timeline", "#tl .bar"], ["sessions", "#view-sessions .srow"], ["habits", "#view-habits .tile"]]) {
+  // Switch through timeline -> sessions -> rules -> habits
+  for (const [view, sel] of [["timeline", "#tl .bar"], ["sessions", "#view-sessions .srow"], ["rules", "#view-rules .rules-studio"], ["habits", "#view-habits .tile"]]) {
     const tab = document.querySelector(`.tabs button[data-view="${view}"]`);
     assert(Boolean(tab), `[${label}] missing tab ${view}`);
     tab.click();
     await tick(30);
     assert(document.querySelectorAll(sel).length >= 1, `[${label}] view ${view} failed to render ${sel}`);
   }
+
+  // Open Job Logs slide-over drawer from topbar button & close via Escape
+  document.querySelector("#btn-open-job-log").click();
+  await tick(30);
+  assert(!document.querySelector("#detail-drawer").hidden, `[${label}] job log drawer must open`);
+  document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await tick(20);
+  assert(document.querySelector("#detail-drawer").hidden, `[${label}] Escape must close job log drawer`);
 
   // Open 4-tab Settings modal and switch through all 4 tabs
   document.querySelector("#btn-settings").click();

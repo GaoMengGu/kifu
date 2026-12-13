@@ -70,7 +70,7 @@ function closeCardMenus(exceptWrap = null) {
     const btn = wrap.querySelector("[data-card-menu-toggle]");
     if (menu) menu.hidden = true;
     if (btn) btn.setAttribute("aria-expanded", "false");
-    wrap.closest(".card")?.classList.remove("is-menu-open");
+    wrap.closest(".card, .rule-item")?.classList.remove("is-menu-open");
   });
 }
 
