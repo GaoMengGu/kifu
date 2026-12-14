@@ -331,17 +331,23 @@ def default_tool_paths() -> dict[str, list[str]]:
             os.path.join(appdata, "Cursor", "User", "globalStorage", "saoudrizwan.claude-dev"),
         ]
     opencode_paths = ["~/.local/share/opencode/opencode.db"]
+    cursor_paths = [
+        "~/.config/Cursor/User/globalStorage/state.vscdb",
+        "~/Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+    ]
     localappdata = os.environ.get("LOCALAPPDATA", "")
     if localappdata:
         opencode_paths.append(os.path.join(localappdata, "opencode", "opencode.db"))
     if appdata:
         opencode_paths.append(os.path.join(appdata, "opencode", "opencode.db"))
+        cursor_paths.append(os.path.join(appdata, "Cursor", "User", "globalStorage", "state.vscdb"))
     return {
         "claude": ["~/.claude/projects"],
         "codex": ["~/.codex/sessions"],
         "gemini": ["~/.gemini/tmp"],
         "antigravity": ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity/brain"],
         "dsh": ["~/.dsh/sessions"],
+        "cursor": cursor_paths,
         "cline": cline_paths,
         "hermes": ["~/.hermes/state.db"],
         "opencode": opencode_paths,

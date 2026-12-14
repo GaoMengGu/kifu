@@ -10,7 +10,7 @@ import json
 import os
 import sys
 
-from . import brief, config, db, ingest, link, marks, report
+from . import brief, config, db, ingest, knowledge, link, marks, report
 from .extract import area_of, project_name
 
 SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -59,6 +59,7 @@ WORK_TOOL_NAMES = frozenset({
     "kifu_decisions",
     "kifu_why",
     "kifu_mark",
+    "kifu_rules",
 })
 INGEST_TOOL_NAMES = frozenset({
     "kifu_ingest_status",
@@ -147,6 +148,22 @@ TOOLS = [
      "annotations": _WRITE_SAFE,
      "inputSchema": _schema({"anchor": {"type": "string"}, "state": {"type": "string", "enum": ["done", "parked", "dismissed", "open"]},
                              "note": {"type": "string"}}, ["anchor", "state"])},
+    {"name": "kifu_rules",
+     "description": "Manage standing AGENTS.md/global rules: 'list' approved rules, 'pull_candidates' to fetch cleaned recurring user corrections for AI rule distillation, or 'propose' distilled candidate rules (single or batch) for human approval.",
+     "annotations": _WRITE_SAFE,
+     "inputSchema": _schema({
+         "action": {"type": "string", "enum": ["list", "pull_candidates", "propose"], "description": "default 'list'"},
+         "scope": {"type": "string", "description": "Optional 'global' or project name"},
+         "rule": {"type": "string", "description": "Single imperative standing rule (for action='propose')"},
+         "why": {"type": "string", "description": "Optional rationale for single rule"},
+         "rules": {
+             "type": "array",
+             "description": "Optional batch of {rule, scope, why} items when action='propose'",
+             "items": _schema({"rule": {"type": "string"}, "scope": {"type": "string"}, "why": {"type": "string"}}, ["rule"]),
+         },
+         "limit": {"type": "integer", "description": "Page size for pull_candidates (default 60)"},
+         "offset": {"type": "integer", "description": "Pagination offset for pull_candidates (default 0)"},
+     })},
     {"name": "kifu_ingest_status",
      "description": "Check Kifu's multi-device session inventory, pending unanalyzed sessions count, pending "
                     "multi-session consolidation clusters count, embedding status, and target output language.",
@@ -230,7 +247,7 @@ def _project():
     return project_name(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 
 
-def call(name, args, *, remote: bool = False):
+def call(name, args, *, remote: bool = False, default_host: str = ""):
     with db.managed() as con:
         if name == "kifu_ingest_status":
             tools = [
@@ -286,6 +303,7 @@ def call(name, args, *, remote: bool = False):
                 auto_link=bool(args.get("auto_link", True)),
                 link_backend="agent",
                 create_missing=bool(args.get("create_missing", True)),
+                default_host=default_host,
             )
             _invalidate_server_cache()
             return res
@@ -300,6 +318,42 @@ def call(name, args, *, remote: bool = False):
             _invalidate_server_cache()
             return res
 
+        if name == "kifu_rules":
+            action = (args.get("action") or "list").strip().lower()
+            if action == "pull_candidates":
+                return knowledge.pull_correction_candidates(
+                    con,
+                    project=args.get("scope") or args.get("project"),
+                    limit=int(args.get("limit") or 60),
+                    offset=int(args.get("offset") or 0),
+                )
+            if action == "propose":
+                batch = args.get("rules")
+                if isinstance(batch, list) and batch:
+                    created_list = [
+                        knowledge.create_rule(
+                            con,
+                            rule=item.get("rule") or "",
+                            scope=item.get("scope") or args.get("scope") or "global",
+                            why=item.get("why") or "",
+                            source="agent:mcp",
+                            status="candidate",
+                        )
+                        for item in batch
+                        if isinstance(item, dict) and (item.get("rule") or "").strip()
+                    ]
+                    return {"proposed_count": len(created_list), "proposed": created_list}
+                created = knowledge.create_rule(
+                    con,
+                    rule=args.get("rule") or "",
+                    scope=args.get("scope") or "global",
+                    why=args.get("why") or "",
+                    source="agent:mcp",
+                    status="candidate",
+                )
+                return {"proposed": created}
+            items = knowledge.list_rules(con, status="approved", scope=args.get("scope"), check_paths=False)
+            return {"total": len(items), "rules": items}
         if name == "kifu_session":
             return _session_detail(con, args)
 
@@ -510,7 +564,7 @@ def instructions_for_mode(mode: str = "all") -> str:
     return INSTRUCTIONS
 
 
-def handle(msg, *, remote: bool = False, mode: str = "all"):
+def handle(msg, *, remote: bool = False, mode: str = "all", default_host: str = ""):
     """One JSON-RPC message in, one response out (None for notifications)."""
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
@@ -536,7 +590,7 @@ def handle(msg, *, remote: bool = False, mode: str = "all"):
             try:
                 if tname not in allowed_names:
                     raise ValueError(f"tool {tname!r} is not enabled in MCP mode {mode!r}")
-                payload = call(tname, params.get("arguments") or {}, remote=remote)
+                payload = call(tname, params.get("arguments") or {}, remote=remote, default_host=default_host)
                 result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": False}
             except Exception as exc:  # a tool error is a result the model can read, not a protocol error
                 result = {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True}

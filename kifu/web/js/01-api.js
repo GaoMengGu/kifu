@@ -25,6 +25,10 @@ const demoState = {
     timezone: "Asia/Shanghai", analysis_configured: true, embed_configured: true,
   },
   jobs: [],
+  rules: [
+    {id: 1, rule: "PR 描述保持中英双语，中文更新概要置顶，英文版本折叠在文末", scope: "global", why: "团队协作与复盘习惯", source: "agent:mcp", status: "approved", stale_paths: []},
+    {id: 2, rule: "修改解析器后必须运行单源同步检查脚本并通过全量单测", scope: "project:kifu", why: "避免单文件脚本漂移", source: "manual", status: "candidate", stale_paths: []},
+  ],
 };
 
 function demoRecalcStats() {
@@ -104,8 +108,74 @@ async function demoApi(url, opts = {}) {
     demoState.jobs.unshift(j);
     return {id: j.id, kind: j.kind, status: j.status, started: j.started};
   }
-  let m = path.match(/^api\/jobs\/([^/]+)$/);
+  let m = path.match(/^api\/jobs\/([^/]+)\/cancel$/);
+  if (m && method === "POST") {
+    const j = demoState.jobs.find(x => x.id === m[1]);
+    if (j) j.status = "cancelled";
+    return {id: m[1], status: "cancelling"};
+  }
+  m = path.match(/^api\/jobs\/([^/]+)$/);
   if (m) return demoState.jobs.find(j => j.id === m[1]) || {id: m[1], kind: "pull", status: "done", log: ["演示任务已完成"]};
+
+  if (path === "api/approved-rules/candidates-preview" && method === "GET") {
+    return {total: 0, items: [], raw_corrections_count: 6, standing_decisions_count: 2};
+  }
+  if (path === "api/approved-rules/export" && method === "GET") {
+    const fmtVal = u.searchParams.get("format") || "agents_md";
+    const sc = u.searchParams.get("scope") || "all";
+    const approved = demoState.rules.filter(r => r.status === "approved" && (sc === "all" || sc === "" || r.scope === sc || r.scope === `project:${sc}`));
+    const lines = fmtVal === "skill_md"
+      ? ["---", "name: kifu-rules-demo", 'description: "Human-approved coding & workflow rules."', "---", "", "# Kifu Approved Rules", "", ...approved.map(r => `- ${r.rule}`)]
+      : ["<!-- kifu:rules:start -->", "## Kifu 已批准规则", ...(approved.length ? approved.map(r => `- ${r.rule}`) : ["- （暂无已批准规则）"]), "<!-- kifu:rules:end -->"];
+    return {format: fmtVal, scope: sc, filename: fmtVal === "skill_md" ? "kifu-rules-demo/SKILL.md" : "AGENTS.md", count: approved.length, content: lines.join("\n") + "\n"};
+  }
+  if (path === "api/approved-rules/batch" && method === "POST") {
+    let n = 0;
+    if (body.action === "delete") {
+      const before = demoState.rules.length;
+      demoState.rules = demoState.rules.filter(r => r.status !== body.status_filter);
+      n = before - demoState.rules.length;
+    } else {
+      const map = {approve: "approved", dismiss: "dismissed", stale: "stale"};
+      const target = map[body.action];
+      for (const r of demoState.rules) {
+        if (!body.status_filter || r.status === body.status_filter) { r.status = target; n += 1; }
+      }
+    }
+    return {action: body.action, affected: n};
+  }
+  if (path === "api/approved-rules" && method === "GET") {
+    const stFilter = u.searchParams.get("status") || "";
+    const scFilter = u.searchParams.get("scope") || "";
+    const counts = {all: demoState.rules.length, candidate: 0, approved: 0, stale: 0, dismissed: 0};
+    for (const r of demoState.rules) if (r.status in counts) counts[r.status] += 1;
+    const items = demoState.rules.filter(r => (!stFilter || r.status === stFilter) && (!scFilter || r.scope === scFilter));
+    return {total: items.length, items, counts};
+  }
+  if (path === "api/approved-rules" && method === "POST") {
+    const nextId = Math.max(0, ...demoState.rules.map(r => r.id)) + 1;
+    const item = {id: nextId, rule: body.rule || "", scope: body.scope || "global", why: body.why || "", source: body.source || "manual", status: body.status || "candidate", stale_paths: []};
+    demoState.rules.unshift(item);
+    return item;
+  }
+  m = path.match(/^api\/approved-rules\/(\d+)$/);
+  if (m) {
+    const id = Number(m[1]);
+    if (method === "DELETE") {
+      demoState.rules = demoState.rules.filter(r => r.id !== id);
+      return {deleted: id};
+    }
+    const item = demoState.rules.find(r => r.id === id);
+    if (!item) throw new Error("未找到该规则");
+    if (body.rule !== undefined) item.rule = body.rule;
+    if (body.scope !== undefined) item.scope = body.scope;
+    if (body.why !== undefined) item.why = body.why;
+    if (body.status !== undefined) item.status = body.status;
+    return item;
+  }
+  if (path === "api/export/markdown" && method === "GET") {
+    return {files: [{path: "Index.md", content: "# Kifu Knowledge Vault\n\n- Demo Obsidian Markdown export preview\n"}, {path: "Rules/AGENTS-rules.md", content: "# Approved Rules\n"}]};
+  }
 
   if (path === "api/projects" && method === "POST") {
     const name = (body.name || "").trim().replace(/^\/+|\/+$/g, "");

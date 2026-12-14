@@ -2,13 +2,15 @@
 function ideaDetailHtml(l, openTrail = true) {
   const quiet = S.stats.now ? days(l.last, S.stats.now) : 0;
   const toolsHtml = (l.tools || []).map(toolChip).join("");
+  const hostsList = l.hosts || [...new Set((l.threads || []).map(t => S.sessById[t.session]?.host).filter(Boolean))];
+  const hostsHtml = hostsList.map(hostChip).join("");
   const trail = l.threads.map(t => {
     const s = S.sessById[t.session] || {};
     const st = safeStatus(t.status);
     return `<li><span class="when">${fmt(t.first)}</span><div>
       <span class="stone s-${st}" title="${label(st)}"></span> ${esc(t.title)}
       <span class="chip">${esc(s.project || t.project || "")}</span>
-      ${s.tool ? toolChip(s.tool) : ""}
+      ${s.tool ? toolChip(s.tool) : ""}${s.host ? hostChip(s.host) : ""}
       ${t.quote ? `<div class="quote">“${esc(t.quote)}”</div>` : ""}
       <div class="trail-meta">${esc(s.title || "")} ${cmdChip(t.resume || resumeCmd(t.session))}
       ${l.threads.length > 1 ? `<button type="button" class="btn btn-ghost btn-xs" data-detach="${esc(t.key)}" data-anchor="${esc(l.anchor)}">拆为独立想法</button>` : ""}</div></div></li>`;
@@ -20,7 +22,7 @@ function ideaDetailHtml(l, openTrail = true) {
     <div class="meta">
       <span class="chip">${label(l.status)}</span>
       ${lineProjectChip(l, " · 已归档")}
-      ${toolsHtml}
+      ${toolsHtml}${hostsHtml}
       <span>${fmt(l.first)}${fmt(l.first) !== fmt(l.last) ? " → " + fmt(l.last) : ""}</span>
       <span>${l.n_sessions} 次会话</span>
       ${(l.journey || []).length ? `<span class="chip" title="跨工具流转">${esc(l.journey.map(j => j.tool).join(" → "))}</span>` : ""}
@@ -70,7 +72,7 @@ function closeCardMenus(exceptWrap = null) {
     const btn = wrap.querySelector("[data-card-menu-toggle]");
     if (menu) menu.hidden = true;
     if (btn) btn.setAttribute("aria-expanded", "false");
-    wrap.closest(".card")?.classList.remove("is-menu-open");
+    wrap.closest(".card, .rule-item")?.classList.remove("is-menu-open");
   });
 }
 
@@ -95,6 +97,8 @@ function card(l, forceFull = false) {
   const markUI = markButtonsHtml(l, false);
   const moreUI = cardMoreMenuHtml(l);
   const toolsHtml = (l.tools || []).map(toolChip).join("");
+  const hostsList = l.hosts || [...new Set((l.threads || []).map(t => S.sessById[t.session]?.host).filter(Boolean))];
+  const hostsHtml = hostsList.map(hostChip).join("");
   const isSelected = S.drawerAnchor === l.anchor;
   const st = safeStatus(l.status);
 
@@ -120,7 +124,7 @@ function card(l, forceFull = false) {
         <div class="meta">
           <span class="chip">${label(st)}</span>
           ${lineProjectChip(l, " · 归档")}
-          ${toolsHtml}
+          ${toolsHtml}${hostsHtml}
           <span>${fmt(l.last)} · 沉寂 ${quiet} 天</span>
           ${effortChip(l.effort)}
           ${l.score ? `<span class="score-badge">Aji ${l.score}</span>` : ""}

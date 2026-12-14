@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import zipfile
 from pathlib import Path
 
 from .common import (
@@ -1123,12 +1124,310 @@ def collect_claude(
     return out
 
 
+# ---- Cursor IDE (state.vscdb: cursorDiskKV / ItemTable) -----------------------------------------------------
+
+
+def _cursor_uri_to_path(uri: str | None) -> str | None:
+    if not uri or not isinstance(uri, str):
+        return None
+    s = uri.strip()
+    if s.startswith("file://"):
+        s = s[7:]
+        if re.match(r"^/[A-Za-z]:/", s):
+            s = s[1:]
+    return s or None
+
+
+def _parse_cursor_composer(cid: str, comp: dict, db_path: str, bubble_lookup) -> dict:
+    raw = _new_raw("cursor", cid, db_path)
+    title = comp.get("name") or comp.get("title")
+    if isinstance(title, str) and title.strip():
+        raw["title"] = title.strip()
+    for ws in comp.get("workspaceUris") or comp.get("workspacePaths") or []:
+        p = _cursor_uri_to_path(ws)
+        if p:
+            raw["cwds"][p] += 1
+    created_ts = iso(comp.get("createdAt") or comp.get("lastUpdatedAt"))
+    if created_ts:
+        raw["started"] = created_ts
+        raw["ended"] = created_ts
+
+    bubbles = []
+    if isinstance(comp.get("conversation"), list) and comp["conversation"]:
+        bubbles = comp["conversation"]
+    else:
+        for hdr in comp.get("fullConversationHeadersOnly") or []:
+            if not isinstance(hdr, dict):
+                continue
+            bid = hdr.get("bubbleId")
+            if not bid:
+                continue
+            b = bubble_lookup(cid, bid)
+            if isinstance(b, dict):
+                if "type" not in b and "type" in hdr:
+                    b = {**b, "type": hdr["type"]}
+                bubbles.append(b)
+
+    cur = None
+    for idx, b in enumerate(bubbles):
+        if not isinstance(b, dict):
+            continue
+        ts = iso(b.get("createdAt") or b.get("timestamp") or b.get("ts")) or raw["ended"] or created_ts
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        btype = b.get("type")
+        role = (b.get("role") or "").lower()
+        is_user = btype == 1 or btype == "user" or role in ("user", "human")
+        is_assistant = btype == 2 or btype == "ai" or btype == "assistant" or role in ("assistant", "ai", "model")
+        text = b.get("text") or b.get("rawText") or any_text(b.get("content"))
+        if is_user:
+            prompt = clean_prompt(str(text or ""))
+            if prompt:
+                cur = new_raw_turn(
+                    raw["turns"],
+                    ts or dt.datetime.now(dt.UTC).isoformat(),
+                    b.get("bubbleId") or f"cursor-{cid}-{idx}",
+                    prompt,
+                )
+        elif is_assistant:
+            append_reply(cur, str(text or ""), ts)
+            for rf in b.get("relevantFiles") or []:
+                fp = _cursor_uri_to_path(rf if isinstance(rf, str) else (rf.get("path") if isinstance(rf, dict) else None))
+                if fp:
+                    record_write(cur, raw["events"], fp, ts)
+    return _finalize_raw(raw)
+
+
+def cursor_items(db_path: str) -> dict:
+    if not os.path.isfile(db_path):
+        return {}
+    out = {}
+    try:
+        with ro_sqlite_ctx(db_path) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "cursorDiskKV" in tables:
+                for row in con.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"):
+                    try:
+                        comp = json.loads(row["value"] or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(comp, dict):
+                        continue
+                    cid = str(comp.get("composerId") or row["key"].split(":", 1)[1]).strip()
+                    n_bub = len(comp.get("conversation") or comp.get("fullConversationHeadersOnly") or [])
+                    last_raw = float(comp.get("lastUpdatedAt") or comp.get("createdAt") or 0)
+                    mtime = last_raw / 1000 if last_raw > 1e11 else last_raw
+                    if cid:
+                        out[cid] = ((n_bub, mtime), db_path)
+    except sqlite3.Error:
+        return {}
+    return out
+
+
+def collect_cursor(
+    db_path: str, host: str, *, state: dict | None = None, cutoff: float = 0, seen_keys: set[str] | None = None
+) -> list[tuple[str, list, float, dict]]:
+    if not os.path.isfile(db_path):
+        return []
+    out = []
+    try:
+        with ro_sqlite_ctx(db_path) as con:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "cursorDiskKV" in tables:
+                def _lookup(cid: str, bid: str):
+                    r = con.execute("SELECT value FROM cursorDiskKV WHERE key=?", (f"bubbleId:{cid}:{bid}",)).fetchone()
+                    if not r or not r["value"]:
+                        return None
+                    try:
+                        return json.loads(r["value"])
+                    except ValueError:
+                        return None
+
+                for row in con.execute("SELECT key, value FROM cursorDiskKV WHERE key LIKE 'composerData:%'"):
+                    try:
+                        comp = json.loads(row["value"] or "{}")
+                    except ValueError:
+                        continue
+                    if not isinstance(comp, dict):
+                        continue
+                    cid = str(comp.get("composerId") or row["key"].split(":", 1)[1]).strip()
+                    if not cid:
+                        continue
+                    n_bub = len(comp.get("conversation") or comp.get("fullConversationHeadersOnly") or [])
+                    last_raw = float(comp.get("lastUpdatedAt") or comp.get("createdAt") or 0)
+                    mtime = last_raw / 1000 if last_raw > 1e11 else last_raw
+                    state_key = f"{db_path}#{cid}"
+                    sig = [n_bub, round(last_raw, 2)]
+                    if should_skip(state_key, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                        continue
+                    raw = _parse_cursor_composer(cid, comp, db_path, _lookup)
+                    if raw["turns"]:
+                        out.append((state_key, sig, mtime, raw_to_wire_session(raw, host)))
+            elif "ItemTable" in tables:
+                row = con.execute("SELECT value FROM ItemTable WHERE key='workbench.panel.aichat.view.aichat.chatdata'").fetchone()
+                if row and row["value"]:
+                    try:
+                        data = json.loads(row["value"])
+                    except ValueError:
+                        data = {}
+                    for tab in data.get("tabs") or []:
+                        if not isinstance(tab, dict):
+                            continue
+                        cid = str(tab.get("tabId") or "").strip()
+                        bubbles = tab.get("bubbles") or []
+                        if not cid or not bubbles:
+                            continue
+                        last_raw = float(tab.get("lastSendTime") or 0)
+                        mtime = last_raw / 1000 if last_raw > 1e11 else last_raw
+                        state_key = f"{db_path}#{cid}"
+                        sig = [len(bubbles), round(last_raw, 2)]
+                        if should_skip(state_key, sig, mtime, state=state, cutoff=cutoff, seen_keys=seen_keys):
+                            continue
+                        comp = {"composerId": cid, "name": tab.get("chatTitle"), "lastUpdatedAt": last_raw, "conversation": bubbles}
+                        raw = _parse_cursor_composer(cid, comp, db_path, lambda _c, _b: None)
+                        if raw["turns"]:
+                            out.append((state_key, sig, mtime, raw_to_wire_session(raw, host)))
+    except sqlite3.Error:
+        return []
+    return out
+
+
+# ---- Web Chat Export Importer (ChatGPT / Claude.ai conversations.json or .zip) ------------------------------
+
+
+def _chatgpt_extract_parts(content: dict | None) -> str:
+    if not isinstance(content, dict):
+        return ""
+    parts = content.get("parts")
+    if isinstance(parts, list):
+        out = []
+        for p in parts:
+            if isinstance(p, str) and p.strip():
+                out.append(p)
+            elif isinstance(p, dict) and p.get("text"):
+                out.append(str(p["text"]))
+        return "\n".join(out)
+    if isinstance(content.get("text"), str):
+        return content["text"]
+    return ""
+
+
+def _parse_chatgpt_conversation(conv: dict, host: str) -> dict | None:
+    mapping = conv.get("mapping")
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    node_id = conv.get("current_node")
+    if not node_id or node_id not in mapping:
+        # Pick the leaf node with the latest create_time
+        node_id = next(iter(reversed(mapping.keys())))
+    chain = []
+    seen = set()
+    while node_id and node_id in mapping and node_id not in seen:
+        seen.add(node_id)
+        node = mapping[node_id]
+        chain.append(node)
+        node_id = node.get("parent")
+    chain.reverse()
+
+    raw_id = str(conv.get("id") or conv.get("conversation_id") or "").strip()
+    if not raw_id:
+        raw_id = hashlib.sha1(json.dumps(conv.get("title") or "", ensure_ascii=False).encode()).hexdigest()[:12]
+    raw = _new_raw("chatgpt", raw_id, f"web://chatgpt/{raw_id}")
+    if conv.get("title"):
+        raw["title"] = str(conv["title"]).strip()
+    cur = None
+    for idx, node in enumerate(chain):
+        msg = node.get("message") if isinstance(node, dict) else None
+        if not isinstance(msg, dict):
+            continue
+        role = ((msg.get("author") or {}).get("role") or "").lower()
+        ts = iso(msg.get("create_time") or conv.get("create_time"))
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        text = _chatgpt_extract_parts(msg.get("content"))
+        if role == "user":
+            prompt = clean_prompt(text)
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), msg.get("id") or f"cgpt-{raw_id}-{idx}", prompt)
+        elif role == "assistant":
+            append_reply(cur, text, ts)
+    if not raw["turns"]:
+        return None
+    return raw_to_wire_session(_finalize_raw(raw), host)
+
+
+def _parse_claude_web_conversation(conv: dict, host: str) -> dict | None:
+    msgs = conv.get("chat_messages")
+    if not isinstance(msgs, list) or not msgs:
+        return None
+    raw_id = str(conv.get("uuid") or conv.get("id") or "").strip()
+    if not raw_id:
+        raw_id = hashlib.sha1(json.dumps(conv.get("name") or "", ensure_ascii=False).encode()).hexdigest()[:12]
+    raw = _new_raw("claude-web", raw_id, f"web://claude-web/{raw_id}")
+    if conv.get("name") or conv.get("title"):
+        raw["title"] = str(conv.get("name") or conv.get("title")).strip()
+    cur = None
+    for idx, m in enumerate(msgs):
+        if not isinstance(m, dict):
+            continue
+        sender = (m.get("sender") or m.get("role") or "").lower()
+        ts = iso(m.get("created_at") or m.get("updated_at") or conv.get("created_at"))
+        if ts:
+            raw["started"], raw["ended"] = raw["started"] or ts, ts
+        text = m.get("text") or any_text(m.get("content"))
+        if sender in ("human", "user"):
+            prompt = clean_prompt(str(text or ""))
+            if prompt:
+                cur = new_raw_turn(raw["turns"], ts or dt.datetime.now(dt.UTC).isoformat(), m.get("uuid") or f"cw-{raw_id}-{idx}", prompt)
+        elif sender in ("assistant", "model"):
+            append_reply(cur, str(text or ""), ts)
+    if not raw["turns"]:
+        return None
+    return raw_to_wire_session(_finalize_raw(raw), host)
+
+
+def parse_web_export(payload, *, host: str = "web", source: str = "auto", project: str | None = None) -> list[dict]:
+    """Convert ChatGPT or Claude.ai official export JSON into Kifu wire sessions."""
+    items = payload.get("conversations") if isinstance(payload, dict) and isinstance(payload.get("conversations"), list) else (
+        payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    )
+    src = (source or "auto").strip().lower()
+    sessions: list[dict] = []
+    for conv in items:
+        if not isinstance(conv, dict):
+            continue
+        wire = None
+        if src == "chatgpt" or (src == "auto" and "mapping" in conv):
+            wire = _parse_chatgpt_conversation(conv, host)
+        elif src in ("claude-web", "claude") or (src == "auto" and "chat_messages" in conv):
+            wire = _parse_claude_web_conversation(conv, host)
+        if wire:
+            if project and not wire.get("project"):
+                wire["project"] = project
+            sessions.append(wire)
+    return sessions
+
+
+def load_web_export_file(path: str, *, host: str = "web", source: str = "auto", project: str | None = None) -> list[dict]:
+    """Read a ChatGPT / Claude.ai export .json or .zip file and convert to Kifu wire sessions."""
+    if path.lower().endswith(".zip"):
+        with zipfile.ZipFile(path, "r") as zf:
+            names = [n for n in zf.namelist() if n.endswith("conversations.json")]
+            if not names:
+                raise ValueError(f"no conversations.json found inside {path}")
+            raw_json = json.loads(zf.read(names[0]).decode("utf-8", errors="replace"))
+    else:
+        raw_json = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+    return parse_web_export(raw_json, host=host, source=source, project=project)
+
+
 COLLECTORS = {
     "claude": collect_claude,
     "codex": collect_codex,
     "gemini": collect_gemini,
     "antigravity": collect_antigravity,
     "dsh": collect_dsh,
+    "cursor": collect_cursor,
     "cline": collect_cline,
     "hermes": collect_hermes,
     "opencode": collect_opencode,

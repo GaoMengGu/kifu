@@ -52,7 +52,12 @@ function confirmDialog(title, message, confirmLabel = "确认") {
 
 // ---- Unified Settings Center (General / Schedule / Projects / Agent Hub) ----
 function settingsTabsHtml(active) {
-  const tabs = [["general", "常规与状态"], ["schedule", "定时整理"], ["projects", "项目管理"], ["agent", "Agent 接入"]];
+  const tabs = [
+    ["general", "常规与状态"],
+    ["schedule", "定时与推送"],
+    ["projects", "项目管理"],
+    ["agent", "Agent 接入"],
+  ];
   return `<div class="settings-tabs" role="tablist">${tabs.map(([id, name]) =>
     `<button type="button" role="tab" data-stab="${id}" aria-selected="${active === id}">${name}</button>`
   ).join("")}</div>`;
@@ -97,9 +102,10 @@ function renderSettingsGeneral(container) {
       </div>
       ${pipeInfo.tip ? `<div class="settings-desc">${esc(pipeInfo.tip)}</div>` : ""}
       <div class="u-row-wrap">
-        <button type="button" class="btn btn-ghost btn-sm" id="st-pull">同步</button>
-        <button type="button" class="btn btn-ghost btn-sm" id="st-link">汇总</button>
-        <button type="button" class="btn btn-primary btn-sm" id="st-run" ${analysisReady ? "" : "disabled"}>分析</button>
+        <button type="button" class="btn btn-primary btn-sm" id="st-primary">${analysisReady ? "同步并分析" : "同步并汇总"}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="st-pull">仅同步归档</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="st-link">仅重新汇总</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="st-logs">查看任务日志</button>
         <button type="button" class="btn btn-ghost btn-sm" id="st-goto-sessions">前往会话记录</button>
       </div>
     </div>
@@ -133,9 +139,10 @@ function renderSettingsGeneral(container) {
       btn.disabled = false;
     }
   });
+  $("#st-primary")?.addEventListener("click", () => { closeModal(); S.startJobKind(analysisReady ? "run" : "sync_link"); });
   $("#st-pull")?.addEventListener("click", () => { closeModal(); S.startJobKind("pull"); });
   $("#st-link")?.addEventListener("click", () => { closeModal(); S.startJobKind("link"); });
-  $("#st-run")?.addEventListener("click", () => { closeModal(); S.startJobKind("run"); });
+  $("#st-logs")?.addEventListener("click", () => { closeModal(); openJobDrawer(S.activeJobId); });
   $("#st-goto-sessions")?.addEventListener("click", () => {
     S.sessionStage = pipeInfo.targetStage || "";
     closeModal();
@@ -149,12 +156,32 @@ function renderSettingsGeneral(container) {
 }
 
 async function renderSettingsSchedule(container) {
-  container.innerHTML = '<div class="empty">正在读取定时整理配置…</div>';
+  container.innerHTML = '<div class="empty">正在读取定时整理与推送配置…</div>';
   try {
-    const sc = await apiFetch("api/schedule");
+    const [sc, wh] = await Promise.all([
+      apiFetch("api/schedule"),
+      apiFetch("api/webhook").catch(() => ({
+        enabled: false, provider: "auto", detected_provider: "auto",
+        url_configured: false, url_masked: "", secret_configured: false,
+        chat_id: "", public_url: "", only_when_actionable: false, top_ideas: 3,
+        sections: {ideas: true, promises: true, rules: true, pending: true}, history: [],
+      })),
+    ]);
     if (!container.isConnected || S.settingsTab !== "schedule") return;
     const presetIntervals = [30, 60, 180, 360, 720, 1440];
     const isCustomInterval = !presetIntervals.includes(Number(sc.interval_minutes));
+    const sec = wh.sections || {ideas: true, promises: true, rules: true, pending: true};
+    const histHtml = (wh.history || []).length
+      ? `<div class="wh-history">
+          <div class="u-muted-sm">最近推送记录（最多 5 条）</div>
+          ${(wh.history || []).map(h => `
+            <div class="wh-hist-row">
+              <span><span class="wh-dot${h.status === "ok" ? "" : " is-err"}"></span>${esc(fmtDateTime(h.at))} · ${esc(h.provider)} · ${h.trigger === "test" ? "测试" : "定时"}</span>
+              <span>${h.status === "ok" ? `成功 (HTTP ${h.http_status || 200})` : esc(h.error || "失败")}</span>
+            </div>`).join("")}
+        </div>`
+      : "";
+
     container.innerHTML = `
       <form id="sched-form" class="settings-card">
         <div class="settings-card-head">
@@ -215,6 +242,84 @@ async function renderSettingsSchedule(container) {
           <button type="button" class="btn btn-ghost btn-sm" id="sched-run-now">立即试运行一次</button>
         </div>
       </form>
+
+      <form id="webhook-form" class="settings-card">
+        <div class="settings-card-head">
+          <h3>定时摘要 Webhook 轻推送</h3>
+          <label class="toggle-chip u-toggle-strong">
+            <input type="checkbox" id="wh-enabled" ${wh.enabled ? "checked" : ""}>
+            <span>启用定时推送</span>
+          </label>
+        </div>
+        <div class="settings-desc">每次定时整理结束后自动推送摘要，已适配飞书 / 企业微信 / 钉钉 / Bark / Telegram 官方协议并校验业务错误码（拦截 HTTP 200 假成功）。</div>
+
+        <div class="sched-grid">
+          <div class="sched-field">
+            <label for="wh-provider">推送通道</label>
+            <select id="wh-provider">
+              <option value="auto" ${wh.provider === "auto" ? "selected" : ""}>自动识别${wh.url_configured && wh.provider === "auto" ? `（当前：${esc(wh.detected_provider)}）` : ""}</option>
+              <option value="feishu" ${wh.provider === "feishu" ? "selected" : ""}>飞书自定义机器人（支持加签 Secret）</option>
+              <option value="wecom" ${wh.provider === "wecom" ? "selected" : ""}>企业微信群机器人（Markdown）</option>
+              <option value="dingtalk" ${wh.provider === "dingtalk" ? "selected" : ""}>钉钉自定义机器人（支持加签 Secret）</option>
+              <option value="bark" ${wh.provider === "bark" ? "selected" : ""}>Bark（JSON POST · 点击直达看板）</option>
+              <option value="telegram" ${wh.provider === "telegram" ? "selected" : ""}>Telegram Bot API（需填 Chat ID）</option>
+              <option value="generic" ${wh.provider === "generic" ? "selected" : ""}>通用 JSON Webhook</option>
+            </select>
+          </div>
+          <div class="sched-field">
+            <label for="wh-top-ideas">摘要列出 Top 想法条数</label>
+            <select id="wh-top-ideas">
+              ${[1, 2, 3, 5, 8].map(n => `<option value="${n}" ${Number(wh.top_ideas || 3) === n ? "selected" : ""}>最多 ${n} 条</option>`).join("")}
+            </select>
+          </div>
+          <div class="sched-field is-full">
+            <label for="wh-url">Webhook 地址${wh.url_configured ? "（留空保持已保存地址）" : ""}</label>
+            <input id="wh-url" type="url" placeholder="${wh.url_configured ? esc(wh.url_masked) : "https://open.feishu.cn/open-apis/bot/v2/hook/..."}" autocomplete="off">
+          </div>
+          <div class="sched-field" id="wh-secret-wrap">
+            <label for="wh-secret">加签密钥 Secret（飞书 / 钉钉可选${wh.secret_configured ? " · 已配置" : ""}）</label>
+            <input id="wh-secret" type="password" placeholder="${wh.secret_configured ? "已保存密钥（留空保持不变）" : "未启用加签可留空"}" autocomplete="new-password">
+          </div>
+          <div class="sched-field" id="wh-chatid-wrap">
+            <label for="wh-chatid">Telegram Chat ID（必填）</label>
+            <input id="wh-chatid" type="text" value="${esc(wh.chat_id || "")}" placeholder="如 123456789 或 -100xxxx">
+          </div>
+          <div class="sched-field">
+            <label for="wh-public-url">点击跳转看板地址（可选）</label>
+            <input id="wh-public-url" type="url" value="${esc(wh.public_url || "")}" placeholder="留空默认使用服务端 KIFU_PUBLIC_URL">
+          </div>
+        </div>
+
+        <div class="wh-hint" id="wh-channel-hint"></div>
+
+        <div class="wh-checks">
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-ideas" ${sec.ideas ? "checked" : ""}><span>待继续想法</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-promises" ${sec.promises ? "checked" : ""}><span>未兑现承诺</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-rules" ${sec.rules ? "checked" : ""}><span>待审批规则</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-sec-pending" ${sec.pending ? "checked" : ""}><span>待提炼队列</span></label>
+          <label class="toggle-chip"><input type="checkbox" id="wh-only-actionable" ${wh.only_when_actionable ? "checked" : ""}><span>无待办时静默不发</span></label>
+        </div>
+
+        <div class="sched-status-box">
+          <div><span>推送状态</span><b>${wh.enabled ? "已启用" : "未启用"}</b></div>
+          <div><span>当前识别通道</span><b>${esc(wh.url_configured ? (wh.detected_provider || wh.provider) : "未配置地址")}</b></div>
+          <div><span>上次推送</span><b>${wh.last_sent ? `${esc(fmtDateTime(wh.last_sent))} (${wh.last_status === "ok" ? "成功" : "失败"})` : "尚未推送"}</b></div>
+        </div>
+        ${wh.last_error ? `<div class="auth-error u-mt-8">上次错误：${esc(wh.last_error)}</div>` : ""}
+
+        <div class="wh-preview-box" id="wh-preview-box">
+          <div class="u-muted-sm">正在加载推送内容实时预览…</div>
+        </div>
+
+        <div class="sched-actions">
+          <button type="submit" class="btn btn-primary btn-sm" id="wh-save">保存推送配置</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="wh-test" ${wh.url_configured ? "" : "disabled"}>发送测试消息</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="wh-refresh-preview">刷新预览</button>
+          ${wh.secret_configured ? '<button type="button" class="btn btn-ghost btn-sm" id="wh-clear-secret">清除密钥</button>' : ""}
+          ${wh.url_configured ? '<button type="button" class="btn btn-danger btn-sm" id="wh-clear-url">清除地址</button>' : ""}
+        </div>
+        ${histHtml}
+      </form>
     `;
 
     const modeSel = $("#sched-mode");
@@ -222,6 +327,104 @@ async function renderSettingsSchedule(container) {
       const isDaily = modeSel.value === "daily";
       $("#sched-interval-wrap").hidden = isDaily;
       $("#sched-daily-wrap").hidden = !isDaily;
+    });
+
+    const whGuides = {
+      feishu: {
+        ph: "https://open.feishu.cn/open-apis/bot/v2/hook/<hook_id>",
+        html: "<b>飞书配置</b>：群设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址。安全设置推荐开启「签名校验」并把密钥填到下方 <code>Secret</code>（或自定义关键词添加 <code>Kifu</code>）；返回体校验 <code>code === 0</code>。",
+      },
+      wecom: {
+        ph: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=<key>",
+        html: "<b>企业微信配置</b>：群设置 → 群机器人 → 添加机器人，复制带 <code>key=</code> 的 Webhook 地址。采用原生 <code>markdown</code> 格式推送，无需加签密钥；返回体校验 <code>errcode === 0</code>。",
+      },
+      dingtalk: {
+        ph: "https://oapi.dingtalk.com/robot/send?access_token=<token>",
+        html: "<b>钉钉配置</b>：群设置 → 机器人 → 自定义机器人，复制带 <code>access_token=</code> 的地址。安全设置勾选「加签」并把 <code>SEC...</code> 填入下方 <code>Secret</code>（或关键词填 <code>Kifu</code>）；发送时自动附加毫秒级 <code>timestamp</code> 与 <code>sign</code>，校验 <code>errcode === 0</code>。",
+      },
+      bark: {
+        ph: "https://api.day.app/<device_key>",
+        html: "<b>Bark 配置</b>：复制 Bark App 里的设备地址（或自建 Bark 服务端根地址 + <code>/&lt;device_key&gt;</code>，末尾斜杠自动去除）。以 JSON POST 发送，填写看板地址后点击推送可直达，校验 <code>code === 200</code>。",
+      },
+      telegram: {
+        ph: "https://api.telegram.org/bot<BOT_TOKEN>/sendMessage",
+        html: "<b>Telegram 配置</b>：向 <code>@BotFather</code> 申请 Token 拼接 <code>/sendMessage</code>，并务必填写下方 <code>Chat ID</code>（可用 <code>@userinfobot</code> 或 <code>getUpdates</code> 查询）；采用 Bot API 7+ <code>link_preview_options</code>，校验 <code>ok === true</code>。",
+      },
+      generic: {
+        ph: "https://hooks.example.com/kifu-digest",
+        html: "<b>通用 JSON Webhook</b>：以 <code>POST application/json</code> 发送 <code>{event, title, body, digest}</code>，适合接入 n8n、Make、Home Assistant 或自建通知脚本。",
+      },
+      auto: {
+        ph: "粘贴飞书 / 企业微信 / 钉钉 / Bark / Telegram 或自定义 Webhook 地址",
+        html: "<b>自动识别</b>：根据 Webhook 域名自动匹配飞书、企业微信、钉钉、Bark、Telegram 或通用 JSON 协议，也可在「推送通道」手动指定以查看对应配置指引。",
+      },
+    };
+
+    const syncWhFields = () => {
+      const prov = $("#wh-provider").value;
+      const typedUrl = $("#wh-url").value.trim().toLowerCase();
+      const eff = prov === "auto"
+        ? (typedUrl.includes("api.telegram.org") ? "telegram"
+          : (typedUrl.includes("feishu") || typedUrl.includes("larksuite")) ? "feishu"
+          : typedUrl.includes("qyapi.weixin.qq.com") ? "wecom"
+          : typedUrl.includes("dingtalk") ? "dingtalk"
+          : typedUrl.includes("api.day.app") ? "bark"
+          : (wh.url_configured ? (wh.detected_provider || "auto") : "auto"))
+        : prov;
+      $("#wh-chatid-wrap").hidden = eff !== "telegram";
+      $("#wh-secret-wrap").hidden = !["auto", "feishu", "dingtalk"].includes(eff);
+      const guide = whGuides[eff] || whGuides.auto;
+      const hintEl = $("#wh-channel-hint");
+      if (hintEl) hintEl.innerHTML = guide.html;
+      if (!wh.url_configured) $("#wh-url").placeholder = guide.ph;
+    };
+    syncWhFields();
+
+    const collectWhOverrides = () => ({
+      provider: $("#wh-provider").value,
+      url: $("#wh-url").value.trim() || undefined,
+      chat_id: $("#wh-chatid").value.trim(),
+      public_url: $("#wh-public-url").value.trim(),
+      top_ideas: Number($("#wh-top-ideas").value || 3),
+      sections: {
+        ideas: $("#wh-sec-ideas").checked,
+        promises: $("#wh-sec-promises").checked,
+        rules: $("#wh-sec-rules").checked,
+        pending: $("#wh-sec-pending").checked,
+      },
+    });
+
+    let previewTimer = null;
+    const loadPreview = async () => {
+      const box = $("#wh-preview-box");
+      if (!box || !box.isConnected) return;
+      try {
+        const res = await send("POST", "api/webhook/preview", collectWhOverrides());
+        if (!box.isConnected) return;
+        const dg = res.digest || {};
+        box.innerHTML = `
+          <div class="u-row-between">
+            <span class="u-muted-sm">实时推送效果预览</span>
+            <span class="chip">通道格式：${esc(res.provider || "generic")}</span>
+          </div>
+          <div class="wh-preview-title">${esc(dg.title || "")}</div>
+          <div class="wh-preview-body">${esc(dg.body || "")}</div>
+          <details><summary>查看实际发送的 JSON Payload</summary><pre class="export-preview">${esc(JSON.stringify(res.payload || {}, null, 2))}</pre></details>
+        `;
+      } catch (ex) {
+        if (box.isConnected) box.innerHTML = `<div class="u-muted-sm is-danger">预览失败：${esc(ex.message)}</div>`;
+      }
+    };
+    const schedulePreview = () => {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(loadPreview, 220);
+    };
+    loadPreview();
+
+    ["#wh-provider", "#wh-url", "#wh-chatid", "#wh-public-url", "#wh-top-ideas",
+      "#wh-sec-ideas", "#wh-sec-promises", "#wh-sec-rules", "#wh-sec-pending"].forEach(sel => {
+      $(sel)?.addEventListener("change", () => { syncWhFields(); schedulePreview(); });
+      $(sel)?.addEventListener("input", () => { syncWhFields(); schedulePreview(); });
     });
 
     $("#sched-form").addEventListener("submit", async e => {
@@ -255,6 +458,62 @@ async function renderSettingsSchedule(container) {
         S.followJob(j.id);
         toast(`已启动「${label(j.kind)}」任务`, "ok");
       } catch (ex) { toast("启动失败：" + ex.message, "error"); }
+    });
+
+    $("#webhook-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const btn = $("#wh-save");
+      btn.disabled = true;
+      try {
+        const ov = collectWhOverrides();
+        const rawUrl = $("#wh-url").value.trim();
+        const rawSecret = $("#wh-secret").value.trim();
+        const body = {
+          enabled: $("#wh-enabled").checked,
+          provider: ov.provider,
+          chat_id: ov.chat_id,
+          public_url: ov.public_url,
+          top_ideas: ov.top_ideas,
+          only_when_actionable: $("#wh-only-actionable").checked,
+          sections: ov.sections,
+        };
+        if (rawUrl) body.url = rawUrl;
+        if (rawSecret) body.secret = rawSecret;
+        await send("PUT", "api/webhook", body);
+        toast("Webhook 推送配置已保存", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast("保存失败：" + ex.message, "error");
+      }
+    });
+
+    $("#wh-test").addEventListener("click", async () => {
+      const btn = $("#wh-test");
+      btn.disabled = true;
+      try {
+        await send("POST", "api/webhook/test", {});
+        toast("测试摘要已发送", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) {
+        btn.disabled = false;
+        toast(ex.message, "error");
+      }
+    });
+    $("#wh-refresh-preview").addEventListener("click", () => loadPreview());
+    $("#wh-clear-secret")?.addEventListener("click", async () => {
+      try {
+        await send("PUT", "api/webhook", {enabled: $("#wh-enabled").checked, provider: $("#wh-provider").value, clear_secret: true});
+        toast("已清除加签密钥", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) { toast(ex.message, "error"); }
+    });
+    $("#wh-clear-url")?.addEventListener("click", async () => {
+      try {
+        await send("PUT", "api/webhook", {enabled: false, provider: $("#wh-provider").value, clear_url: true});
+        toast("已清除 Webhook 地址并停用推送", "ok");
+        renderSettingsSchedule(container);
+      } catch (ex) { toast(ex.message, "error"); }
     });
   } catch (ex) {
     if (container.isConnected) container.innerHTML = `<div class="auth-error">${esc(ex.message)}</div>`;
@@ -364,28 +623,30 @@ async function renderSettingsAgent(container) {
   }
 }`;
 
-    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，IDE 免重启即生效）
-python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
+    const winSetup = `# 推荐：一次持久化配置（含本机设备标签，写入 %APPDATA%\\kifu-sync\\config.json）
+python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-host "win-office" --set-no-proxy
 
 # 备选 PowerShell 环境变量（当前窗口）：
 $env:KIFU_URL = "${baseUrl}"
-$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"`;
+$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"
+$env:KIFU_HOST = "win-office"`;
 
-    const winRun = `# 1. 增量采集本机全部 8 款 Agent 日志并推送至 Kifu（负责多设备采集）
+    const winRun = `# 1. 增量采集本机全部 9 款 Agent 日志并推送至 Kifu（自动附带设备标签）
 python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
 
 # 2.（若已接入远程 MCP 可跳过；内网/离线备选）通过 CLI 拉取并回传提炼结果：
 python skills\\kifu-sync\\scripts\\kifu_push.py pull-pending --limit 5
 python skills\\kifu-sync\\scripts\\kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
 
-    const unixSetup = `# 推荐：一次持久化配置（写入 ~/.config/kifu-sync/config.json，权限 600）
-python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>"
+    const unixSetup = `# 推荐：一次持久化配置（含本机设备标签，写入 ~/.config/kifu-sync/config.json，权限 600）
+python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-host "ubuntu-dev"
 
 # 备选 bash / zsh 环境变量：
 export KIFU_URL="${baseUrl}"
-export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
+export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"
+export KIFU_HOST="ubuntu-dev"`;
 
-    const unixRun = `# 1. 增量采集本机全部 8 款 Agent 日志并推送至 Kifu（负责多设备采集）
+    const unixRun = `# 1. 增量采集本机全部 9 款 Agent 日志并推送至 Kifu（自动附带设备标签）
 python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
 
 # 2.（若已接入远程 MCP 可跳过；内网/离线备选）通过 CLI 拉取并回传提炼结果：
@@ -408,8 +669,8 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
         <p>Kifu 内置 <b>Streamable HTTP MCP</b>（共 11 个工具，覆盖查询、提炼与跨会话汇总）及免依赖 <b>OAuth 2.1 + PKCE + 动态客户端注册</b>。点击复制端点地址：</p>
         <pre class="hub-code" data-copy>${esc(mcpUrl)}</pre>
         <ul class="u-plain-list">
-          <li><b>Google Gemini（网页版 / Windows 官方桌面端）</b>：需将 Kifu 通过 HTTPS 反代或 Cloudflare Tunnel 暴露公网域名并加入 <code>allowed_hosts</code>，在 Gemini <b>Connected Apps → Add a custom app</b> 中填入上方 <code>/mcp</code> 地址，弹窗中输入 <code>KIFU_AUTH_KEY</code> 完成一次 OAuth 授权后即可直接让 Gemini 提炼待分析会话与汇总跨端想法。</li>
-          <li><b>IDE / 本地 MCP 客户端（Antigravity / Cursor / Claude Code 等）</b>：可直接配置 Bearer 密钥免 OAuth 交互：</li>
+          <li><b>Google Gemini（网页版 / Windows 官方桌面端 · 支持多账号区分）</b>：将 Kifu 通过 HTTPS 暴露并加入 <code>allowed_hosts</code> 后，在 Gemini <b>Connected Apps → Add a custom app</b> 填入上方 <code>/mcp</code> 地址；弹窗输入 <code>KIFU_AUTH_KEY</code> 时可顺手填写<b>「设备 / 账号标签」</b>（如 <code>gemini-个人</code>、<code>gemini-工作</code>），或在地址后追加 <code>?source=gemini-work</code>，后续归档会话即自动打上对应账号标签。</li>
+          <li><b>IDE / 本地 MCP 客户端（Antigravity / Cursor / Claude Code 等）</b>：可直接配置 Bearer 密钥（可在 URL 追加 <code>?source=设备名</code> 标注来源）：</li>
         </ul>
         <pre class="hub-code" data-copy>${esc(mcpBearerSnippet)}</pre>
       </div>
@@ -480,59 +741,6 @@ function openSettingsModal(initialTab = "general") {
       renderPanel();
     },
   });
-}
-
-// ---- Session Inspector Modal ----
-async function inspectSession(sid) {
-  openModal({title: `会话详情 · ${sid.slice(0, 12)}`, bodyHtml: '<div class="empty">正在读取会话轮次…</div>'});
-  try {
-    const res = await apiFetch(`api/sessions/${encodeURIComponent(sid)}`);
-    const s = res.session;
-    const cached = S.sessById[s.id];
-    const turnsHtml = (res.turns || []).map((t, i) => {
-      const reply = t.reply || "";
-      const isLong = reply.length > 600;
-      const replyHtml = reply
-        ? (isLong
-            ? `<div class="turn-reply" data-reply-idx="${i}">
-                 <div class="turn-reply-short">${esc(reply.slice(0, 600))}…</div>
-                 <div class="turn-reply-full" hidden>${esc(reply)}</div>
-                 <button type="button" class="btn btn-ghost btn-xs turn-toggle-btn" data-toggle-reply="${i}">展开全文（共 ${reply.length} 字）</button>
-               </div>`
-            : `<div class="turn-reply">${esc(reply)}</div>`)
-        : "";
-      return `
-      <div class="turn-box">
-        <div class="turn-meta">#${t.idx + 1} · ${esc(fmtDateTime(t.ts))}${t.n_tools ? ` · ${t.n_tools} 次工具调用` : ""}</div>
-        <div class="turn-prompt">${esc(t.prompt)}</div>
-        ${replyHtml}
-      </div>`;
-    }).join("") || '<div class="empty">暂无轮次记录</div>';
-    openModal({
-      title: `${s.title || s.ai_title || "未命名会话"} (${s.tool || "claude"})`,
-      bodyHtml: `<div class="meta u-mt-0">
-        <span class="chip">${esc(cached?.project || s.project || "")}</span>
-        <span class="chip">${esc(s.host || "")}</span>
-        ${cached?.pipeline ? pipeBadge(cached.pipeline) : ""}
-        <span>${esc(fmtDateTime(s.started))}${S.tz ? ` (${esc(S.tz)})` : ""}</span>
-      </div>${turnsHtml}`,
-      footHtml: `<button type="button" class="btn btn-primary" data-close-modal="1">关闭</button>`,
-      onOpen: () => {
-        $("#modal-body").querySelectorAll("[data-toggle-reply]").forEach(btn => btn.addEventListener("click", () => {
-          const box = btn.closest("[data-reply-idx]");
-          const shortEl = box.querySelector(".turn-reply-short");
-          const fullEl = box.querySelector(".turn-reply-full");
-          const expanded = !fullEl.hidden;
-          fullEl.hidden = expanded;
-          shortEl.hidden = !expanded;
-          const totalLen = fullEl.textContent.length;
-          btn.textContent = expanded ? `展开全文（共 ${totalLen} 字）` : "收起全文";
-        }));
-      },
-    });
-  } catch (ex) {
-    openModal({title: "读取失败", bodyHtml: `<div class="auth-error">${esc(ex.message)}</div>`});
-  }
 }
 
 // ---- Project Reassignment Modal ----

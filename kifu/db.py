@@ -118,6 +118,12 @@ CREATE TABLE IF NOT EXISTS corrections(
 -- Dynamically registered OAuth 2.1 MCP clients (e.g. Gemini Web/Desktop, Claude Remote MCP).
 CREATE TABLE IF NOT EXISTS oauth_clients(
   client_id TEXT PRIMARY KEY, client_secret TEXT, client_name TEXT, redirect_uris TEXT, created TEXT);
+
+-- Human-approved coding/workflow rules & candidates exported to AGENTS.md / SKILL.md / Obsidian.
+CREATE TABLE IF NOT EXISTS approved_rules(
+  id INTEGER PRIMARY KEY, rule TEXT NOT NULL, scope TEXT DEFAULT 'global', why TEXT DEFAULT '',
+  source TEXT DEFAULT 'manual', status TEXT DEFAULT 'candidate', created TEXT, updated TEXT);
+CREATE INDEX IF NOT EXISTS approved_rules_status_scope ON approved_rules(status, scope);
 """
 
 # Superseded objects from before 1.0.

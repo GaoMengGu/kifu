@@ -79,11 +79,34 @@
       <div class="topbar-actions">
         <button type="button" id="pipeline-pill" class="status-pill is-clickable desktop-only" hidden title="会话同步、提炼与汇总进度"></button>
         <div class="action-group desktop-only" id="jobs" hidden>
-          <button class="btn btn-ghost btn-sm" data-job="pull" title="同步归档日志并扫描入库，不调用模型">同步</button>
-          <button class="btn btn-ghost btn-sm" data-job="link" title="仅使用向量化重新聚类并汇总想法（无需服务端大模型 API）">汇总</button>
-          <button class="btn btn-primary btn-sm" data-job="run" title="同步、向量化并调用服务端大模型分析与核实">分析</button>
+          <div class="split-btn" id="job-split-wrap">
+            <button type="button" class="btn btn-primary btn-sm split-btn-main" id="btn-job-primary" data-job="sync_link" title="同步归档日志并向量化聚类汇总上墙">同步并汇总</button>
+            <button type="button" class="btn btn-primary btn-sm split-btn-caret" id="btn-job-menu" aria-haspopup="menu" aria-expanded="false" aria-label="更多整理步骤" title="选择分步执行（仅同步 / 重新汇总 / 全量分析）">▾</button>
+            <div class="action-menu" id="job-action-menu" role="menu" hidden>
+              <button type="button" role="menuitem" data-job="sync_link">
+                <b>同步并汇总</b>
+                <span>拉取扫描 + 向量化 + 聚类上墙（免分析 API）</span>
+              </button>
+              <button type="button" role="menuitem" data-job="pull">
+                <b>仅同步归档</b>
+                <span>拉取并扫描新会话入库，不调用模型</span>
+              </button>
+              <button type="button" role="menuitem" data-job="link">
+                <b>仅重新汇总</b>
+                <span>对已提炼线索重新向量化聚类</span>
+              </button>
+              <button type="button" role="menuitem" data-job="run" id="menu-job-run">
+                <b>全量同步与分析</b>
+                <span>同步 + 服务端大模型分析 + 汇总 + Git 核实</span>
+              </button>
+            </div>
+          </div>
         </div>
-        <button class="btn btn-ghost btn-sm" id="btn-settings" type="button" title="设置：向量模型状态、定时整理、项目管理、Agent 接入与外观">
+        <button type="button" class="btn btn-ghost btn-sm job-log-trigger" id="btn-open-job-log" hidden aria-live="polite" title="查看后台任务运行日志与历史记录">
+          <span class="job-nav-dot" id="job-nav-dot" hidden></span>
+          <span id="job-nav-label">日志</span>
+        </button>
+        <button class="btn btn-ghost btn-sm" id="btn-settings" type="button" title="设置：向量模型状态、定时推送、项目管理、Agent 接入与外观">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
@@ -93,29 +116,29 @@
         </button>
       </div>
     </div>
+    <div id="topbar-progress" class="topbar-progress" hidden aria-hidden="true"></div>
   </header>
 
   <div class="wrap">
-    <!-- 后台任务横幅与可展开日志抽屉 -->
-    <div id="job-banner" class="job-banner" hidden>
-      <div class="job-banner-row">
-        <span class="job-dot" id="job-dot"></span>
-        <span id="jobstatus" class="job-status-text"></span>
-        <div class="job-banner-actions">
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-job-log">日志</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-job-dismiss" hidden>关闭</button>
-        </div>
-      </div>
-      <pre id="job-log-drawer" class="job-log" hidden></pre>
-    </div>
-
-    <!-- 紧凑单行概览 + 桌面端导航合栏 -->
+    <!-- 紧凑单行双分组导航 + KPI 概览合栏 -->
     <div class="subbar">
-      <nav class="tabs desktop-only" role="tablist" aria-label="主导航">
-        <button role="tab" data-view="aji" aria-selected="true">待继续想法</button>
-        <button role="tab" data-view="timeline" aria-selected="false">时间线</button>
-        <button role="tab" data-view="sessions" aria-selected="false">会话记录</button>
-        <button role="tab" data-view="habits" aria-selected="false">使用习惯</button>
+      <nav class="tabs-grouped desktop-only" role="tablist" aria-label="主导航">
+        <div class="tab-group" data-group="derived">
+          <span class="tab-group-label">提炼应用</span>
+          <div class="tabs">
+            <button role="tab" data-view="aji" aria-selected="true">待继续想法</button>
+            <button role="tab" data-view="rules" aria-selected="false">规则与导出</button>
+            <button role="tab" data-view="habits" aria-selected="false">使用习惯</button>
+          </div>
+        </div>
+        <span class="tab-group-sep" aria-hidden="true"></span>
+        <div class="tab-group" data-group="raw">
+          <span class="tab-group-label">原始脉络</span>
+          <div class="tabs">
+            <button role="tab" data-view="sessions" aria-selected="false">会话记录</button>
+            <button role="tab" data-view="timeline" aria-selected="false">时间线</button>
+          </div>
+        </div>
       </nav>
       <section class="kpi-bar" id="stats" aria-label="总体统计"></section>
     </div>
@@ -135,6 +158,7 @@
         <div class="filters-controls" id="filters-controls">
           <select id="area" aria-label="按项目筛选"><option value="">全部项目</option></select>
           <select id="tool" aria-label="按工具筛选" hidden><option value="">全部工具</option></select>
+          <select id="host" aria-label="按设备或来源筛选" hidden><option value="">全部设备/来源</option></select>
           <select id="sort" aria-label="排序方式">
             <option value="score">按潜力分</option>
             <option value="recent">按最近活跃</option>
@@ -177,6 +201,7 @@
         <div class="tl-scroll" id="tl-scroll"><div class="tl" id="tl"></div></div>
       </section>
       <section id="view-sessions" hidden></section>
+      <section id="view-rules" hidden></section>
       <section id="view-habits" class="viz" hidden></section>
     </main>
   </div>
@@ -187,17 +212,21 @@
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
       <span>想法</span>
     </button>
-    <button type="button" data-view="timeline" aria-selected="false">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h12"/></svg>
-      <span>时间线</span>
+    <button type="button" data-view="rules" aria-selected="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      <span>规则</span>
+    </button>
+    <button type="button" data-view="habits" aria-selected="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M7 16V9M12 16V5M17 16v-4"/></svg>
+      <span>习惯</span>
     </button>
     <button type="button" data-view="sessions" aria-selected="false">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
       <span>会话</span>
     </button>
-    <button type="button" data-view="habits" aria-selected="false">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M7 16V9M12 16V5M17 16v-4"/></svg>
-      <span>习惯</span>
+    <button type="button" data-view="timeline" aria-selected="false">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h10M4 12h16M4 18h12"/></svg>
+      <span>时间线</span>
     </button>
   </nav>
 </div>

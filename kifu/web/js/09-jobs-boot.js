@@ -1,75 +1,156 @@
 // ---- Background Jobs, View Switching, Event Delegation & Boot ----
+function closeJobMenu() {
+  const menu = $("#job-action-menu");
+  const caret = $("#btn-job-menu");
+  if (menu) menu.hidden = true;
+  if (caret) caret.setAttribute("aria-expanded", "false");
+}
+
+const JOB_STAGE_LABELS = {
+  pull: "同步", scan: "扫描", embed: "向量化", analyze: "分析",
+  notes: "记录", link: "汇总", verify: "核实", run: "分析", sync_link: "汇总",
+};
+
+function _currentJobStage(logLines) {
+  for (let i = (logLines || []).length - 1; i >= 0; i--) {
+    const m = String(logLines[i] || "").trim().match(/^\[([a-z_]+)\]$/);
+    if (m && JOB_STAGE_LABELS[m[1]]) return JOB_STAGE_LABELS[m[1]];
+  }
+  return "";
+}
+
 function initJobs() {
   $("#jobs").hidden = false;
+  const logBtn = $("#btn-open-job-log");
+  if (logBtn) logBtn.hidden = false;
   stopJobPolling();
-  const banner = $("#job-banner"), status = $("#jobstatus"), logEl = $("#job-log-drawer");
-  const dismissBtn = $("#btn-job-dismiss");
+  const navDot = $("#job-nav-dot");
+  const navLabel = $("#job-nav-label");
+  const topProgress = $("#topbar-progress");
   let analysisReady = true;
 
-  const poll = async id => {
+  const renderJobIndicator = j => {
+    if (!logBtn) return;
+    if (!j || (j.status !== "running" && j.status !== "failed")) {
+      logBtn.className = "btn btn-ghost btn-sm job-log-trigger";
+      if (navDot) { navDot.hidden = true; navDot.className = "job-nav-dot"; }
+      if (navLabel) navLabel.textContent = "日志";
+      logBtn.title = "查看后台任务运行日志与历史记录";
+      if (topProgress) topProgress.hidden = true;
+      return;
+    }
+    const last = (j.log?.[j.log.length - 1] || "").trim();
+    if (j.status === "running") {
+      const stage = _currentJobStage(j.log);
+      logBtn.className = "btn btn-ghost btn-sm job-log-trigger is-running";
+      if (navDot) { navDot.hidden = false; navDot.className = "job-nav-dot is-running"; }
+      if (navLabel) navLabel.textContent = stage ? `${stage}中…` : `${label(j.kind)}中…`;
+      logBtn.title = `${label(j.kind)}中${last ? `：${last}` : ""}（点击在右侧查看实时日志）`;
+      if (topProgress) topProgress.hidden = false;
+    } else {
+      logBtn.className = "btn btn-ghost btn-sm job-log-trigger is-failed";
+      if (navDot) { navDot.hidden = false; navDot.className = "job-nav-dot is-failed"; }
+      if (navLabel) navLabel.textContent = `${label(j.kind)}失败`;
+      logBtn.title = `${label(j.kind)}失败${last ? `：${last}` : ""}（点击在右侧查看日志详情）`;
+      if (topProgress) topProgress.hidden = true;
+    }
+  };
+
+  const syncPrimaryJobUi = running => {
+    const primaryBtn = $("#btn-job-primary");
+    const caretBtn = $("#btn-job-menu");
+    const runMenuItem = $("#menu-job-run");
+    if (primaryBtn) {
+      primaryBtn.dataset.job = analysisReady ? "run" : "sync_link";
+      primaryBtn.textContent = analysisReady ? "同步并分析" : "同步并汇总";
+      primaryBtn.title = analysisReady
+        ? "同步归档日志，并由服务端大模型分析、向量化聚类汇总与 Git 核实"
+        : "同步归档日志，并将 Agent 已提炼线索向量化聚类汇总上墙（免服务端分析 API）";
+      primaryBtn.disabled = running;
+    }
+    if (caretBtn) caretBtn.disabled = running;
+    if (runMenuItem) {
+      runMenuItem.disabled = running || !analysisReady;
+      runMenuItem.title = analysisReady
+        ? "同步 + 服务端大模型分析 + 汇总 + Git 核实"
+        : "未配置服务端分析 API；请使用「同步并汇总」配合 MCP Agent 自主提炼";
+    }
+    document.querySelectorAll("#job-action-menu button[data-job]").forEach(b => {
+      if (b.id !== "menu-job-run") b.disabled = running;
+    });
+  };
+
+  const poll = async (id, silentFail = false) => {
     try {
-      const j = await apiFetch(`api/jobs/${id}?tail=80`);
-      const last = (j.log[j.log.length - 1] || "").trim();
-      banner.hidden = false;
-      banner.className = `job-banner is-${j.status}`;
-      dismissBtn.hidden = j.status === "running";
-      logEl.textContent = (j.log || []).join("\n") || "（暂无日志）";
-      status.textContent = j.status === "running"
-        ? `${label(j.kind)}中：${last || "正在启动…"}`
-        : `${label(j.kind)} · ${label(j.status)}${j.status === "failed" && last ? `：${last}` : ""}`;
-      document.querySelectorAll("#jobs button[data-job]").forEach(b =>
-        b.disabled = j.status === "running" || (b.dataset.job === "run" && !analysisReady));
+      const j = await apiFetch(`api/jobs/${id}?tail=200`);
+      S.activeJobId = j.id;
+      S.activeJobData = j;
+      renderJobIndicator(j);
+      syncPrimaryJobUi(j.status === "running");
+      updateLiveJobDrawer(j);
       if (j.status !== "running") {
         stopJobPolling();
         if (j.status === "done") {
           toast(`${label(j.kind)}已完成，正在更新数据…`, "ok");
           await refreshReport();
+        } else if (j.status === "failed" && !silentFail) {
+          toast(`${label(j.kind)}失败，点击右上角查看日志`, "error");
         }
       }
     } catch (e) { stopJobPolling(); }
   };
 
-  const follow = id => {
+  const follow = (id, silentFail = false) => {
     stopJobPolling();
-    S.jobPollTimer = setInterval(() => poll(id), 2000);
-    poll(id);
+    S.activeJobId = id;
+    if (S.drawerMode === "job") S.drawerJobId = id;
+    S.jobPollTimer = setInterval(() => poll(id, false), 2000);
+    poll(id, silentFail);
   };
   S.followJob = follow;
   S.startJobKind = async kind => {
+    closeJobMenu();
     try {
       const j = await send("POST", "api/jobs", {kind});
-      follow(j.id);
+      toast(`已启动「${label(kind)}」，点击右上角进度可查看日志`, "ok");
+      follow(j.id, false);
     } catch (ex) { toast(ex.message, "error"); }
   };
 
   if (!S.jobsWired) {
     S.jobsWired = true;
-    $("#btn-job-log").addEventListener("click", () => {
-      logEl.hidden = !logEl.hidden;
-      $("#btn-job-log").textContent = logEl.hidden ? "日志" : "收起";
+    $("#btn-open-job-log")?.addEventListener("click", () => openJobDrawer(S.activeJobId));
+    $("#btn-job-primary")?.addEventListener("click", e => {
+      S.startJobKind(e.currentTarget.dataset.job || "sync_link");
     });
-    dismissBtn.addEventListener("click", () => { banner.hidden = true; logEl.hidden = true; });
-    document.querySelectorAll("#jobs button[data-job]").forEach(b =>
+    $("#btn-job-menu")?.addEventListener("click", e => {
+      e.stopPropagation();
+      const menu = $("#job-action-menu");
+      const willOpen = menu.hidden;
+      closeCardMenus();
+      menu.hidden = !willOpen;
+      e.currentTarget.setAttribute("aria-expanded", String(willOpen));
+    });
+    document.querySelectorAll("#job-action-menu button[data-job]").forEach(b =>
       b.addEventListener("click", () => S.startJobKind(b.dataset.job)));
   }
 
   apiFetch("api/health").then(h => {
     S.healthInfo = h;
     analysisReady = h.analysis_configured !== false;
+    syncPrimaryJobUi(Boolean(h.job && h.job.status === "running"));
     const badge = $("#settings-badge");
     if (badge) badge.hidden = Boolean(h.embed_configured);
-    const runBtn = document.querySelector('[data-job="run"]');
-    if (!analysisReady && runBtn) {
-      runBtn.disabled = true;
-      runBtn.title = "未配置服务端分析 API 密钥；可在「设置 → Agent 接入」由 Antigravity / Gemini / DSH 自主提炼";
-    }
-    if (h.job) follow(h.job.id);
-    else apiFetch("api/jobs").then(jobs => { if (jobs[0]?.status === "failed") follow(jobs[0].id); }).catch(() => {});
+    if (h.job) follow(h.job.id, false);
+    else apiFetch("api/jobs").then(jobs => {
+      S.recentJobsCache = jobs || [];
+      if (jobs[0]?.status === "failed") follow(jobs[0].id, true);
+    }).catch(() => {});
   }).catch(() => {});
 }
 
 // ---- View Switching & Density ----
-const renderers = {aji: renderAji, timeline: renderTimeline, sessions: renderSessions, habits: renderHabits};
+const renderers = {aji: renderAji, timeline: renderTimeline, sessions: renderSessions, rules: renderRulesView, habits: renderHabits};
 function applyDensity(d) {
   S.density = d === "full" ? "full" : "compact";
   try { localStorage.setItem("kifu-density", S.density); } catch (e) {}
@@ -87,7 +168,7 @@ function show(v) {
     else b.removeAttribute("aria-current");
   });
   for (const k of Object.keys(renderers)) $("#view-" + k).hidden = k !== v;
-  $("#filters").hidden = v === "habits";
+  $("#filters").hidden = v === "habits" || v === "rules";
   $("#sort").hidden = v !== "aji";
   const dt = $("#density-toggle");
   if (dt) dt.hidden = v !== "aji";
@@ -109,11 +190,13 @@ function wireEventsOnce() {
       return;
     }
     if (e.key === "Escape") {
+      if (!$("#job-action-menu")?.hidden) { closeJobMenu(); return; }
       if (document.querySelector(".card-menu:not([hidden])")) { closeCardMenus(); return; }
-      if (S.drawerAnchor) { closeIdeaDrawer(); return; }
+      if (S.drawerMode) { closeDrawer(); return; }
     }
-    if (S.drawerAnchor) {
+    if (S.drawerMode) {
       if (e.key === "Tab") { trapFocusIn($("#detail-drawer"), e); return; }
+      if (S.drawerMode !== "idea" || !S.drawerAnchor) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (document.activeElement?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
@@ -164,7 +247,7 @@ function wireEventsOnce() {
     clearTimeout(qTimer);
     qTimer = setTimeout(render, 150);
   });
-  ["#area", "#tool", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
+  ["#area", "#tool", "#host", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
   document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
     applyDensity(b.dataset.density);
     if (S.density === "full" && S.drawerAnchor) closeIdeaDrawer();
@@ -277,9 +360,10 @@ function wireEventsOnce() {
       closeCardMenus(wrap);
       menu.hidden = !willOpen;
       menuToggle.setAttribute("aria-expanded", String(willOpen));
-      wrap.closest(".card")?.classList.toggle("is-menu-open", willOpen);
+      wrap.closest(".card, .rule-item")?.classList.toggle("is-menu-open", willOpen);
       return;
     }
+    if (!e.target.closest("#job-split-wrap")) closeJobMenu();
     if (!e.target.closest(".card-menu-wrap")) closeCardMenus();
 
     const copyEl = e.target.closest("code.cmd, [data-copy]");
@@ -436,9 +520,11 @@ async function refreshReport() {
   DATA = await apiFetch("api/report");
   syncIndexes();
   render();
-  if (S.drawerAnchor) {
+  if (S.drawerMode === "idea" && S.drawerAnchor) {
     if (DATA.lines.some(x => x.anchor === S.drawerAnchor)) openIdeaDrawer(S.drawerAnchor);
-    else closeIdeaDrawer();
+    else closeDrawer();
+  } else if (S.drawerMode === "session" && S.drawerSessionId) {
+    openSessionDrawer(S.drawerSessionId);
   }
 }
 

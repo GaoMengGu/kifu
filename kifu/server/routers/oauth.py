@@ -33,6 +33,17 @@ def _append_query(uri: str, params: dict[str, str]) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(existing), ""))
 
 
+def _source_from_resource(resource: str) -> str:
+    if not resource:
+        return ""
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(resource).query)
+    except ValueError:
+        return ""
+    raw = (qs.get("source") or qs.get("host") or [""])[0]
+    return oauth.normalize_source_label(raw)
+
+
 def _render_consent_page(
     *,
     client_name: str,
@@ -43,6 +54,7 @@ def _render_consent_page(
     state: str,
     resource: str,
     scope: str,
+    source_label: str = "",
     error: str = "",
     status_code: int = 200,
 ) -> HTMLResponse:
@@ -63,7 +75,8 @@ def _render_consent_page(
   .meta strong {{ color:#1f1d1a; }}
   .err {{ background:#fef2f2; border:1px solid #fecaca; color:#b91c1c; border-radius:8px; padding:10px 12px; font-size:12.5px; margin-bottom:14px; }}
   label {{ display:block; font-size:12.5px; font-weight:600; margin-bottom:6px; }}
-  input[type=password] {{ width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #d5cfc2; border-radius:8px; font-size:14px; margin-bottom:14px; }}
+  input[type=password], input[type=text] {{ width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid #d5cfc2; border-radius:8px; font-size:14px; margin-bottom:14px; }}
+  .hint {{ margin:-10px 0 14px; font-size:11.5px; color:#777064; line-height:1.45; }}
   .actions {{ display:flex; flex-direction:row-reverse; gap:10px; }}
   button {{ flex:1; padding:10px 14px; border-radius:8px; font-size:14px; font-weight:600; cursor:pointer; border:1px solid #d5cfc2; background:#fff; color:#4b463e; }}
   button.primary {{ background:#1f1d1a; border-color:#1f1d1a; color:#fff; }}
@@ -90,6 +103,9 @@ def _render_consent_page(
       <input type="hidden" name="scope" value="{html.escape(scope)}">
       <label for="key">Kifu 访问密钥（KIFU_AUTH_KEY）</label>
       <input id="key" name="key" type="password" autocomplete="current-password" autofocus required placeholder="输入你的访问密钥">
+      <label for="source_label">设备 / 账号标签（可选）</label>
+      <input id="source_label" name="source_label" type="text" maxlength="48" value="{html.escape(source_label)}" placeholder="如 gemini-个人、gemini-工作、win-office">
+      <div class="hint">填写后会签入本次授权令牌（续期自动保留），后续该账号归档的会话将自动打上此来源标签，便于多账号筛选区分。</div>
       <div class="actions">
         <button class="primary" type="submit" name="action" value="approve">授权连接</button>
         <button type="submit" name="action" value="deny" formnovalidate>拒绝</button>
@@ -196,6 +212,7 @@ def oauth_authorize_get(request: Request):
             "<h1>Kifu 未启用访问密钥</h1><p>请先配置 <code>KIFU_AUTH_KEY</code> 后再通过 OAuth 授权远程 MCP 客户端。</p>",
             status_code=503,
         )
+    prefill_src = oauth.normalize_source_label(params.get("source") or params.get("source_label")) or _source_from_resource(params.get("resource") or "")
     return _render_consent_page(
         client_name=client["client_name"],
         redirect_uri=params["redirect_uri"],
@@ -205,6 +222,7 @@ def oauth_authorize_get(request: Request):
         state=params.get("state") or "",
         resource=params.get("resource") or "",
         scope=params.get("scope") or "mcp",
+        source_label=prefill_src,
     )
 
 
@@ -226,6 +244,7 @@ async def oauth_authorize_post(request: Request):
     state = params.get("state") or ""
     resource = params.get("resource") or ""
     scope = params.get("scope") or "mcp"
+    source_label = oauth.normalize_source_label(params.get("source_label")) or _source_from_resource(resource)
 
     origin = oauth.public_origin(request)
     if params.get("action") == "deny":
@@ -246,6 +265,7 @@ async def oauth_authorize_post(request: Request):
             state=state,
             resource=resource,
             scope=scope,
+            source_label=source_label,
             error="尝试次数过多，请稍后再试。",
             status_code=429,
         )
@@ -262,6 +282,7 @@ async def oauth_authorize_post(request: Request):
             state=state,
             resource=resource,
             scope=scope,
+            source_label=source_label,
             error="访问密钥不正确，请重试。",
             status_code=401,
         )
@@ -273,6 +294,7 @@ async def oauth_authorize_post(request: Request):
         params["code_challenge"],
         resource=resource or f"{origin}/mcp",
         scope=scope,
+        source_label=source_label,
     )
     logger.info("oauth authorize approved client=%s iss=%s", client["client_id"][:12], origin)
     return RedirectResponse(_append_query(redirect_uri, {"code": code, "state": state, "iss": origin}), status_code=302)
@@ -339,7 +361,12 @@ async def oauth_token(request: Request):
             logger.warning("oauth token invalid_grant client=%s reason=%s", client["client_id"][:12], exc)
             return _oauth_error("invalid_grant", str(exc))
         resource = (params.get("resource") or "").strip() or rec.get("resource") or f"{oauth.public_origin(request)}/mcp"
-        tokens = oauth.issue_tokens(client["client_id"], resource=resource, scope=rec.get("scope") or "mcp")
+        tokens = oauth.issue_tokens(
+            client["client_id"],
+            resource=resource,
+            scope=rec.get("scope") or "mcp",
+            source_label=str(rec.get("src") or ""),
+        )
         logger.info("oauth token issued grant=authorization_code client=%s", client["client_id"][:12])
         return JSONResponse(tokens, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
@@ -352,7 +379,12 @@ async def oauth_token(request: Request):
         if client and not oauth.verify_client_secret(client, client_secret):
             return _oauth_error("invalid_client", "invalid client_secret", status_code=401)
         resource = (params.get("resource") or "").strip() or str(payload.get("aud") or f"{oauth.public_origin(request)}/mcp")
-        tokens = oauth.issue_tokens(resolved_cid, resource=resource, scope=str(payload.get("scp") or "mcp"))
+        tokens = oauth.issue_tokens(
+            resolved_cid,
+            resource=resource,
+            scope=str(payload.get("scp") or "mcp"),
+            source_label=str(payload.get("src") or ""),
+        )
         return JSONResponse(tokens, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
     return _oauth_error("unsupported_grant_type", f"unsupported grant_type: {grant_type!r}")

@@ -103,16 +103,18 @@ def run_job(job: dict) -> None:
         last_err = job["log"][-1] if status_now in ("failed", "cancelled") and job["log"] else None
     if job.get("trigger") == "schedule":
         try:
-            from . import scheduler
-            with managed_con() as c, scheduler._schedule_lock:
-                sched = scheduler.load_schedule_unlocked(c, compute=False)
-                sched["last_run"] = finished
-                sched["last_status"] = status_now
-                sched["last_job_id"] = job["id"]
-                sched["last_error"] = last_err
-                scheduler.save_schedule_unlocked(c, sched)
+            from . import notify, scheduler
+            with managed_con() as c:
+                with scheduler._schedule_lock:
+                    sched = scheduler.load_schedule_unlocked(c, compute=False)
+                    sched["last_run"] = finished
+                    sched["last_status"] = status_now
+                    sched["last_job_id"] = job["id"]
+                    sched["last_error"] = last_err
+                    scheduler.save_schedule_unlocked(c, sched)
+                notify.send_digest(c, trigger="schedule", job_status=status_now)
         except Exception:
-            log.exception("failed to persist scheduled job result")
+            log.exception("failed to persist scheduled job result or send webhook")
     invalidate()
 
 

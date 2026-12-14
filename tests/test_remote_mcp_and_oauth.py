@@ -898,10 +898,10 @@ def test_mcp_modes_work_ingest_all_and_parked_mark_calibration(tmp_path, monkeyp
     mcp_headers = {"Authorization": "Bearer ingest-only-key"}
     web_headers = {"Authorization": "Bearer super-secret-kifu-key"}
 
-    # 1. Verify /mcp mode presets (all=12, work=7, ingest=5, invalid=400)
+    # 1. Verify /mcp mode presets (all=13, work=8, ingest=5, invalid=400)
     r_all = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=mcp_headers)
     assert r_all.status_code == 200
-    assert len(r_all.json()["result"]["tools"]) == 12
+    assert len(r_all.json()["result"]["tools"]) == 13
 
     r_work = client.post("/mcp?mode=work", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=mcp_headers)
     assert r_work.status_code == 200
@@ -914,8 +914,9 @@ def test_mcp_modes_work_ingest_all_and_parked_mark_calibration(tmp_path, monkeyp
         "kifu_decisions",
         "kifu_why",
         "kifu_mark",
+        "kifu_rules",
     ]
-    assert len(json.dumps(work_tools, ensure_ascii=False)) < 5000
+    assert len(json.dumps(work_tools, ensure_ascii=False)) < 5600
 
     # Ingest tool rejected cleanly in work mode
     blocked = client.post(

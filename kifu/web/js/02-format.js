@@ -48,6 +48,19 @@ function syncIndexes() {
   } else {
     toolSel.hidden = true;
   }
+
+  const hostSel = $("#host");
+  if (hostSel) {
+    const curHost = hostSel.value;
+    const hosts = [...new Set([...(S.stats.hosts || []), ...DATA.sessions.map(s => s.host).filter(Boolean)])].sort();
+    if (hosts.length > 1) {
+      hostSel.innerHTML = '<option value="">全部设备/来源</option>' + hosts.map(h => `<option value="${esc(h)}">${esc(h)}</option>`).join("");
+      if (hosts.includes(curHost)) hostSel.value = curHost;
+      hostSel.hidden = false;
+    } else {
+      hostSel.hidden = true;
+    }
+  }
 }
 
 function pipelineSummaryText(pipe) {
@@ -106,7 +119,7 @@ function renderStats() {
 
 function updateFilterBadge() {
   const active = Boolean(
-    $("#area").value || $("#tool").value || (S.view === "sessions" && S.sessionStage) ||
+    $("#area").value || $("#tool").value || $("#host")?.value || (S.view === "sessions" && S.sessionStage) ||
     $("#minor").checked || $("#marked").checked || $("#show-archived")?.checked || $("#sort").value !== "score"
   );
   const dot = $("#filter-badge");
@@ -126,7 +139,7 @@ function lineProjectChip(l, suffix = "") {
 
 function visible(l) {
   const q = $("#q").value.trim().toLowerCase();
-  const area = $("#area").value, tool = $("#tool").value;
+  const area = $("#area").value, tool = $("#tool").value, host = $("#host")?.value || "";
   if (!area && !$("#show-archived")?.checked && l.archived) return false;
   if (area === UNASSIGNED_AREA) {
     if (!isUnassignedLine(l)) return false;
@@ -134,9 +147,13 @@ function visible(l) {
     return false;
   }
   if (tool && !(l.tools || []).includes(tool)) return false;
+  if (host) {
+    const lineHosts = l.hosts || [...new Set((l.threads || []).map(t => S.sessById[t.session]?.host).filter(Boolean))];
+    if (!lineHosts.includes(host)) return false;
+  }
   if (!$("#minor").checked && l.kinds.length && l.kinds.every(k => MINOR.has(k))) return false;
   if (!q) return true;
-  const hay = [l.title, l.summary, l.verdict, l.next, l.project, ...l.loose,
+  const hay = [l.title, l.summary, l.verdict, l.next, l.project, ...(l.hosts || []), ...l.loose,
                ...l.threads.flatMap(t => [t.title, t.quote, ...t.loose])].join(" ").toLowerCase();
   return q.split(/\s+/).every(w => hay.includes(w));
 }
@@ -154,6 +171,7 @@ function sortLines(list) {
 const resumeCmd = sid => (S.sessById[sid] || {}).resume || "";
 const cmdChip = command => command ? `<code class="cmd" title="点击复制命令">${esc(command)}</code>` : "";
 const toolChip = tool => tool ? `<span class="chip chip-tool" data-tool="${esc(tool)}">${esc(tool)}</span>` : "";
+const hostChip = host => host ? `<span class="chip chip-host" title="${esc("来源设备 / 账号：" + host)}">@${esc(host)}</span>` : "";
 const hours = min => min >= 90 ? `${Math.round(min / 6) / 10} 小时` : `${Math.round(min)} 分钟`;
 const tokens = n => n >= 1e6 ? `${Math.round(n / 1e5) / 10}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : `${n}`;
 

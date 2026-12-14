@@ -16,10 +16,10 @@ logger = logging.getLogger("uvicorn.error")
 MAX_MCP_BYTES = int(os.environ.get("KIFU_MAX_MCP_BYTES") or 4 * 1024 * 1024)
 
 
-def _mcp_bearer_or_header_authenticated(request: Request, origin: str) -> tuple[bool, bool]:
+def _mcp_bearer_or_header_authenticated(request: Request, origin: str) -> tuple[bool, bool, str]:
     """Check non-cookie MCP credentials (OAuth Bearer token or direct management/ingest key).
 
-    Returns (is_authenticated, presented_any_credential). Cookies are intentionally ignored on `/mcp`.
+    Returns (is_authenticated, presented_any_credential, bound_source_label). Cookies are intentionally ignored on `/mcp`.
     """
     headers = request.headers
     presented = False
@@ -28,17 +28,18 @@ def _mcp_bearer_or_header_authenticated(request: Request, origin: str) -> tuple[
         presented = True
         if auth_header.lower().startswith("bearer "):
             token = auth_header[7:].strip()
-            if oauth.verify_access_token(token, expected_resource=f"{origin}/mcp") is not None:
-                return True, True
+            oa_payload = oauth.verify_access_token(token, expected_resource=f"{origin}/mcp")
+            if oa_payload is not None:
+                return True, True, oauth.normalize_source_label(oa_payload.get("src"))
             if auth.verify_key(token, allow_ingest=True):
-                return True, True
+                return True, True, ""
     for header in ("x-management-key", "x-api-key", "x-kifu-key"):
         val = (headers.get(header) or "").strip()
         if val:
             presented = True
             if auth.verify_key(val, allow_ingest=True):
-                return True, True
-    return False, presented
+                return True, True, ""
+    return False, presented, ""
 
 
 def _challenge_401(origin: str) -> JSONResponse:
@@ -70,11 +71,12 @@ def mcp_options():
 @router.post("/mcp", include_in_schema=False)
 async def mcp_post(request: Request):
     origin = oauth.public_origin(request)
+    token_source = ""
     if auth.auth_required():
         ip = auth.client_ip(request)
         if auth.rate_limited(ip):
             return JSONResponse({"detail": "尝试次数过多，请稍后再试。", "code": "rate_limited"}, status_code=429)
-        ok, presented = _mcp_bearer_or_header_authenticated(request, origin)
+        ok, presented, token_source = _mcp_bearer_or_header_authenticated(request, origin)
         if not ok:
             if presented:
                 auth.record_failure(ip)
@@ -101,12 +103,15 @@ async def mcp_post(request: Request):
             status_code=400,
         )
 
+    query_source = oauth.normalize_source_label(request.query_params.get("source") or request.query_params.get("host"))
+    default_host = token_source or query_source
+
     if isinstance(msg, list):
         if not msg:
             return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "empty batch"}}, status_code=400)
         responses = []
         for item in msg:
-            resp = mcp.handle(item, remote=True, mode=mode)
+            resp = mcp.handle(item, remote=True, mode=mode, default_host=default_host)
             if resp is not None:
                 responses.append(resp)
         if not responses:
@@ -119,7 +124,7 @@ async def mcp_post(request: Request):
     method = msg.get("method")
     proto_hdr = request.headers.get("mcp-protocol-version") or ""
     accept_hdr = request.headers.get("accept") or ""
-    resp = mcp.handle(msg, remote=True, mode=mode)
+    resp = mcp.handle(msg, remote=True, mode=mode, default_host=default_host)
     if resp is None:
         logger.info("mcp rpc method=%s notif=true proto=%s accept=%s -> 202", method, proto_hdr, accept_hdr)
         return Response(status_code=202)

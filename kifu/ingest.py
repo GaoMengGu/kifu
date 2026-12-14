@@ -241,10 +241,10 @@ def _build_turn_rows(sid: str, item: dict, *, title: str, started: str, ended: s
     return turn_rows
 
 
-def _create_missing_session(con, sid: str, item: dict, *, analyzer: str) -> dict:
+def _create_missing_session(con, sid: str, item: dict, *, analyzer: str, default_host: str = "") -> dict:
     """Auto-create a parent session record when archiving a live AI chat (e.g. @Kifu in Gemini) directly."""
     tool = (item.get("tool") or "").strip().lower() or _infer_tool_from_analyzer(analyzer)
-    host = (item.get("host") or "").strip() or "mcp"
+    host = (item.get("host") or item.get("account") or default_host or "").strip() or "mcp"
     raw_threads = [t for t in (item.get("threads") or []) if isinstance(t, dict)]
     first_title = (raw_threads[0].get("title") or "").strip() if raw_threads else ""
     title = redact((item.get("title") or first_title or f"{tool} 对话归档").strip())
@@ -282,13 +282,15 @@ def _create_missing_session(con, sid: str, item: dict, *, analyzer: str) -> dict
     return con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
 
 
-def _update_existing_mcp_session(con, s, sid: str, item: dict) -> dict:
-    """When re-archiving the same session via MCP with updated turns/title/ended/project, refresh stored turns."""
+def _update_existing_mcp_session(con, s, sid: str, item: dict, *, default_host: str = "") -> dict:
+    """When re-archiving the same session via MCP with updated turns/title/ended/project/host, refresh stored fields."""
     raw_turns = item.get("turns") or item.get("messages")
     new_title = redact((item.get("title") or "").strip()) if item.get("title") else s["title"]
     new_started = _to_utc_iso(item.get("started")) or s["started"] or _now_iso()
     new_ended = _to_utc_iso(item.get("ended")) or s["ended"] or new_started
     new_project = redact((item.get("project") or "").strip()) if item.get("project") else s["project"]
+    explicit_host = (item.get("host") or item.get("account") or "").strip()
+    new_host = explicit_host or (default_host if (default_host and (s["host"] or "") in ("", "mcp")) else (s["host"] or ""))
 
     updated_turns = False
     if isinstance(raw_turns, list) and raw_turns:
@@ -306,22 +308,22 @@ def _update_existing_mcp_session(con, s, sid: str, item: dict) -> dict:
             con.execute("DELETE FROM moves WHERE session_id=?", (sid,))
             con.execute("DELETE FROM moved_sessions WHERE session_id=?", (sid,))
             con.execute(
-                """UPDATE sessions SET title=?, project=?, started=?, ended=?, n_prompts=?, n_turns=?,
+                """UPDATE sessions SET title=?, project=?, started=?, ended=?, host=?, n_prompts=?, n_turns=?,
                    bytes=?, digest_hash=? WHERE id=?""",
-                (new_title, new_project, new_started, new_ended, len(turn_rows), len(turn_rows),
+                (new_title, new_project, new_started, new_ended, new_host, len(turn_rows), len(turn_rows),
                  payload_bytes, digest, sid),
             )
             updated_turns = True
 
-    if not updated_turns and (new_title != s["title"] or new_ended != s["ended"] or new_project != s["project"]):
+    if not updated_turns and (new_title != s["title"] or new_ended != s["ended"] or new_project != s["project"] or new_host != (s["host"] or "")):
         con.execute(
-            "UPDATE sessions SET title=?, project=?, ended=? WHERE id=?",
-            (new_title, new_project, new_ended, sid),
+            "UPDATE sessions SET title=?, project=?, ended=?, host=? WHERE id=?",
+            (new_title, new_project, new_ended, new_host, sid),
         )
     return con.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
 
 
-def _store_one_analysis(con, item: dict, *, default_analyzer: str, create_missing: bool = False) -> dict:
+def _store_one_analysis(con, item: dict, *, default_analyzer: str, create_missing: bool = False, default_host: str = "") -> dict:
     if not isinstance(item, dict):
         raise ValueError("each analysis item must be a JSON object")
     analyzer = (item.get("analyzer") or default_analyzer or "agent:skill").strip()
@@ -344,10 +346,10 @@ def _store_one_analysis(con, item: dict, *, default_analyzer: str, create_missin
     if not s:
         if not create_missing:
             raise ValueError(f"session not found: {sid}")
-        s = _create_missing_session(con, sid, item, analyzer=analyzer)
+        s = _create_missing_session(con, sid, item, analyzer=analyzer, default_host=default_host)
         created_session = True
-    elif create_missing and (item.get("turns") or item.get("messages") or item.get("title") or item.get("ended") or item.get("project")):
-        s = _update_existing_mcp_session(con, s, sid, item)
+    elif create_missing and (item.get("turns") or item.get("messages") or item.get("title") or item.get("ended") or item.get("project") or item.get("host") or item.get("account") or (default_host and (s["host"] or "") in ("", "mcp"))):
+        s = _update_existing_mcp_session(con, s, sid, item, default_host=default_host)
         updated_session = True
     moves = con.execute("SELECT * FROM moves WHERE session_id=? ORDER BY first_idx", (sid,)).fetchall()
     if not moves:
@@ -437,9 +439,10 @@ def _store_one_analysis(con, item: dict, *, default_analyzer: str, create_missin
 
 
 def ingest_analysis(con, payload: dict, *, auto_embed: bool = True, auto_link: bool = True,
-                    link_backend: str = "agent", create_missing: bool = False) -> dict:
+                    link_backend: str = "agent", create_missing: bool = False, default_host: str = "") -> dict:
     """Store agent-distilled threads/notes for one or more sessions, embed threads, and optionally relink."""
     default_analyzer = (payload.get("analyzer") or "agent:skill").strip()
+    effective_host = (payload.get("host") or default_host or "").strip()
     create_missing = bool(payload.get("create_missing", create_missing))
     items = payload.get("analyses")
     if items is None:
@@ -454,7 +457,10 @@ def ingest_analysis(con, payload: dict, *, auto_embed: bool = True, auto_link: b
             con.executescript(notes.SCHEMA_SQL)
         with con:
             results = [
-                _store_one_analysis(con, item, default_analyzer=default_analyzer, create_missing=create_missing)
+                _store_one_analysis(
+                    con, item, default_analyzer=default_analyzer,
+                    create_missing=create_missing, default_host=effective_host,
+                )
                 for item in items
             ]
 
