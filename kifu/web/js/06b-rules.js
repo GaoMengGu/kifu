@@ -24,7 +24,7 @@ function openRuleEditorModal(existing = null, onSaved = null) {
       </div>
       <div class="proj-quick-chips">${chipsHtml}</div>
       <div class="field">
-        <label for="rule-modal-why">原因或触发背景（可选）</label>
+        <label for="rule-modal-why">原因或触发背景（可选，仅供审核参考，不写入 AGENTS.md / SKILL.md）</label>
         <input id="rule-modal-why" class="modal-input" type="text" value="${esc(existing?.why || "")}" placeholder="说明为什么需要这条约束…">
       </div>
     `,

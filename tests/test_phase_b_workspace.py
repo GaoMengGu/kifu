@@ -232,11 +232,13 @@ def test_context_rules_approval_export_and_cli_sync(tmp_path, monkeypatch, capsy
     assert "build_skill_push.py" in ctx_after["text"]
     assert ctx_after["approx_tokens"] < 300
 
-    # Export as fenced AGENTS.md and valid quoted SKILL.md
+    # Export as fenced AGENTS.md and valid quoted SKILL.md (must exclude human-only review rationale `why`!)
     exp_agents = client.get("/api/approved-rules/export", params={"scope": "kifu", "format": "agents_md"}, headers=ing).json()
     assert "<!-- kifu:rules:start -->" in exp_agents["content"] and exp_agents["count"] == 1
+    assert "build_skill_push.py" in exp_agents["content"] and "避免单文件漂移" not in exp_agents["content"]
     exp_skill = client.get("/api/approved-rules/export", params={"scope": "kifu", "format": "skill_md"}, headers=ing).json()
     assert 'description: "' in exp_skill["content"] and "build_skill_push.py" in exp_skill["content"]
+    assert "避免单文件漂移" not in exp_skill["content"]
 
     # Export Obsidian Markdown (.zip and JSON)
     zip_res = client.get("/api/export/markdown", params={"project": "kifu", "format": "zip"}, headers=ing)

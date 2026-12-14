@@ -420,8 +420,7 @@ def export_rules_markdown(con, *, scope: str | None = None, fmt: str = "agents_m
             for sc, items in grouped.items():
                 lines.append(f"## {sc}")
                 for it in items:
-                    suffix = f" （原因：{it['why']}）" if it["why"] else ""
-                    lines.append(f"- {it['rule']}{suffix}")
+                    lines.append(f"- {it['rule']}")
                 lines.append("")
         content = "\n".join(lines).rstrip() + "\n"
         return {
@@ -442,8 +441,7 @@ def export_rules_markdown(con, *, scope: str | None = None, fmt: str = "agents_m
             if len(grouped) > 1:
                 lines.append(f"### {sc}")
             for it in items:
-                suffix = f" — {it['why']}" if it["why"] else ""
-                lines.append(f"- {it['rule']}{suffix}")
+                lines.append(f"- {it['rule']}")
     lines.append(FENCE_END)
     content = "\n".join(lines) + "\n"
     return {
