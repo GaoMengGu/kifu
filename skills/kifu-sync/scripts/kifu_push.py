@@ -1864,6 +1864,15 @@ def _resolve_no_proxy(arg: bool, cfg: dict | None = None) -> bool:
     return bool(cfg.get("no_proxy", False))
 
 
+def _resolve_host(arg: str | None = None, cfg: dict | None = None, *, default_fallback: str | None = None) -> str:
+    """Resolve the device/source tag: CLI --host > KIFU_HOST/KIFU_DEVICE env > saved config host > hostname."""
+    cfg = _load_config() if cfg is None else cfg
+    for val in (arg, os.environ.get("KIFU_HOST"), os.environ.get("KIFU_DEVICE"), cfg.get("host"), default_fallback):
+        if val and str(val).strip():
+            return str(val).strip()
+    return socket.gethostname()
+
+
 class KifuHttpError(RuntimeError):
     """Raised when a Kifu HTTP request fails (converted to SystemExit in CLI or isError in mcp-local)."""
 
@@ -1987,7 +1996,14 @@ def cmd_config(args):
                 "url": eff_url,
                 "key_configured": bool(eff_key),
                 "key_source": key_source,
-                "host": cfg.get("host") or socket.gethostname(),
+                "host": _resolve_host(None, cfg),
+                "host_source": (
+                    "env"
+                    if (os.environ.get("KIFU_HOST") or os.environ.get("KIFU_DEVICE"))
+                    else "config"
+                    if cfg.get("host")
+                    else "hostname"
+                ),
                 "no_proxy": _resolve_no_proxy(args.no_proxy, cfg),
             },
             indent=2,
@@ -2073,7 +2089,7 @@ def _collect_local(
                 candidates.append((state_key, sig, session))
 
     if not candidates:
-        out = {"collected": 0, "message": "No new or changed sessions found"}
+        out = {"host": host, "collected": 0, "message": "No new or changed sessions found"}
         if scanned_roots:
             out["scanned_roots"] = scanned_roots
         if warnings:
@@ -2084,6 +2100,7 @@ def _collect_local(
         by_tool = collections.Counter(s["tool"] for _, _, s in candidates)
         out = {
             "dry_run": True,
+            "host": host,
             "would_push": len(candidates),
             "by_tool": dict(by_tool),
             "scanned_roots": scanned_roots,
@@ -2115,7 +2132,7 @@ def _collect_local(
             state[state_key] = sig
         _save_state(state_path, state)
 
-    out = {"batches": len(pushed), "total_pushed": len(candidates), "by_tool": dict(by_tool), "results": pushed}
+    out = {"host": host, "batches": len(pushed), "total_pushed": len(candidates), "by_tool": dict(by_tool), "results": pushed}
     if warnings:
         out["warnings"] = warnings
     return out
@@ -2123,7 +2140,7 @@ def _collect_local(
 
 def cmd_collect(args):
     url, key, cfg, no_proxy = _ctx(args)
-    host = args.host or cfg.get("host") or socket.gethostname()
+    host = _resolve_host(args.host, cfg)
     res = _collect_local(
         url,
         key,
@@ -2271,7 +2288,7 @@ def cmd_export_md(args):
 
 def cmd_import_web(args):
     url, key, cfg, no_proxy = _ctx(args)
-    host = args.host or cfg.get("host") or "web"
+    host = _resolve_host(args.host, cfg, default_fallback="web")
     sessions = load_web_export_file(args.file, host=host, source=args.source, project=args.project)
     if not sessions:
         print(json.dumps({"imported": 0, "message": "No valid ChatGPT or Claude.ai conversations found"}, ensure_ascii=False))
@@ -2328,6 +2345,7 @@ _LOCAL_MCP_TOOLS = [
                 "batch": {"type": "integer", "description": "Sessions per HTTP batch (default 10)"},
                 "dry_run": {"type": "boolean", "description": "Preview matching sessions without pushing (default false)"},
                 "force": {"type": "boolean", "description": "Ignore incremental state file and re-push matched sessions (default false)"},
+                "host": {"type": "string", "description": "Optional device/source tag override (defaults to config host, KIFU_HOST, or hostname)"},
                 "path": {"type": "string", "description": "Optional directory/db override when tool != 'all'"},
             },
             "required": [],
@@ -2376,7 +2394,7 @@ def _local_mcp_handle(msg: dict, args) -> dict | None:
         targs = params.get("arguments") or {}
         try:
             url, key, cfg, no_proxy = _ctx(args)
-            host = getattr(args, "host", None) or cfg.get("host") or socket.gethostname()
+            host = _resolve_host(targs.get("host") or getattr(args, "host", None), cfg)
             state_path = getattr(args, "state", None) or DEFAULT_STATE
             if name == "kifu_local_status":
                 defaults = default_tool_paths()

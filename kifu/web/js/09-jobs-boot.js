@@ -247,7 +247,7 @@ function wireEventsOnce() {
     clearTimeout(qTimer);
     qTimer = setTimeout(render, 150);
   });
-  ["#area", "#tool", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
+  ["#area", "#tool", "#host", "#sort", "#minor", "#marked", "#show-archived"].forEach(s => $(s)?.addEventListener("input", render));
   document.querySelectorAll("#density-toggle button").forEach(b => b.addEventListener("click", () => {
     applyDensity(b.dataset.density);
     if (S.density === "full" && S.drawerAnchor) closeIdeaDrawer();

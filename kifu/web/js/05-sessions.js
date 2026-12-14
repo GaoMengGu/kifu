@@ -12,7 +12,7 @@ function pipeBadge(p) {
 }
 
 function renderSessions() {
-  const q = $("#q").value.trim().toLowerCase(), area = $("#area").value, tool = $("#tool").value;
+  const q = $("#q").value.trim().toLowerCase(), area = $("#area").value, tool = $("#tool").value, host = $("#host")?.value || "";
   const stage = S.sessionStage;
   const showArchived = Boolean($("#show-archived")?.checked);
   const ideasBySession = {};
@@ -31,6 +31,7 @@ function renderSessions() {
       continue;
     }
     if (tool && s.tool !== tool) continue;
+    if (host && s.host !== host) continue;
     const ideas = ideasBySession[s.id] || [];
     const hay = [s.title, s.project, s.tool, s.host, ...ideas.map(([l, t]) => t.title + " " + t.quote)].join(" ").toLowerCase();
     if (q && !q.split(/\s+/).every(w => hay.includes(w))) continue;
@@ -102,7 +103,7 @@ function renderSessions() {
       }
       html += `<div class="srow${stg === "archived" ? " is-archived" : ""}">
         <span class="t" title="${esc(fmtDateTime(s.started))}">${esc(fmtTime(s.started))}</span>
-        <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${s.local ? "" : `<span class="chip">${esc(s.host)}</span>`}<span>${esc(projDisplay)}</span></span>
+        <span class="p" title="${esc(projTip)}">${toolChip(s.tool)}${hostChip(s.host)}<span>${esc(projDisplay)}</span></span>
         <span class="ttl">
           <span>${esc(s.title || "（未命名）")}</span>
           ${pipeBadge(s.pipeline)}

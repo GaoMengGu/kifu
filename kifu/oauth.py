@@ -236,8 +236,17 @@ def verify_client_secret(client: dict, provided_secret: str | None) -> bool:
     return secrets.compare_digest(provided_secret.encode(), expected.encode())
 
 
+def normalize_source_label(raw: str | None) -> str:
+    """Clean an optional device/account label bound into OAuth tokens or MCP query params."""
+    s = " ".join(str(raw or "").split()).strip()
+    if not s:
+        return ""
+    cleaned = "".join(ch for ch in s if ord(ch) >= 32 and ch not in "<>\"'\\")
+    return cleaned[:48].strip()
+
+
 def issue_auth_code(client_id: str, redirect_uri: str, code_challenge: str,
-                    *, resource: str = "", scope: str = "mcp") -> str:
+                    *, resource: str = "", scope: str = "mcp", source_label: str = "") -> str:
     """Issue a short-lived single-use authorization code bound to PKCE challenge & redirect URI."""
     now = time.time()
     code = secrets.token_urlsafe(32)
@@ -251,6 +260,7 @@ def issue_auth_code(client_id: str, redirect_uri: str, code_challenge: str,
             "code_challenge": code_challenge,
             "resource": resource,
             "scope": scope or "mcp",
+            "src": normalize_source_label(source_label),
             "exp": now + AUTH_CODE_TTL,
         }
         while len(_auth_codes) > MAX_CODES:
@@ -336,7 +346,7 @@ def _audience_matches(aud: str, expected_resource: str) -> bool:
     return a == e or e.startswith(a + "/") or a.startswith(e + "/")
 
 
-def issue_tokens(client_id: str, *, resource: str = "", scope: str = "mcp") -> dict:
+def issue_tokens(client_id: str, *, resource: str = "", scope: str = "mcp", source_label: str = "") -> dict:
     """Issue a signed OAuth 2.1 access token + refresh token pair."""
     now = int(time.time())
     epoch = auth.current_epoch()
@@ -347,6 +357,9 @@ def issue_tokens(client_id: str, *, resource: str = "", scope: str = "mcp") -> d
         "ep": epoch,
         "iat": now,
     }
+    clean_src = normalize_source_label(source_label)
+    if clean_src:
+        base["src"] = clean_src
     access = _sign_token({**base, "typ": "at", "exp": now + ACCESS_TOKEN_TTL, "jti": secrets.token_hex(6)})
     refresh = _sign_token({**base, "typ": "rt", "exp": now + REFRESH_TOKEN_TTL, "jti": secrets.token_hex(6)})
     return {

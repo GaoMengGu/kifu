@@ -247,7 +247,7 @@ def _project():
     return project_name(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
 
 
-def call(name, args, *, remote: bool = False):
+def call(name, args, *, remote: bool = False, default_host: str = ""):
     with db.managed() as con:
         if name == "kifu_ingest_status":
             tools = [
@@ -303,6 +303,7 @@ def call(name, args, *, remote: bool = False):
                 auto_link=bool(args.get("auto_link", True)),
                 link_backend="agent",
                 create_missing=bool(args.get("create_missing", True)),
+                default_host=default_host,
             )
             _invalidate_server_cache()
             return res
@@ -563,7 +564,7 @@ def instructions_for_mode(mode: str = "all") -> str:
     return INSTRUCTIONS
 
 
-def handle(msg, *, remote: bool = False, mode: str = "all"):
+def handle(msg, *, remote: bool = False, mode: str = "all", default_host: str = ""):
     """One JSON-RPC message in, one response out (None for notifications)."""
     if not isinstance(msg, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
@@ -589,7 +590,7 @@ def handle(msg, *, remote: bool = False, mode: str = "all"):
             try:
                 if tname not in allowed_names:
                     raise ValueError(f"tool {tname!r} is not enabled in MCP mode {mode!r}")
-                payload = call(tname, params.get("arguments") or {}, remote=remote)
+                payload = call(tname, params.get("arguments") or {}, remote=remote, default_host=default_host)
                 result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "isError": False}
             except Exception as exc:  # a tool error is a result the model can read, not a protocol error
                 result = {"content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}], "isError": True}

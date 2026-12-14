@@ -525,6 +525,13 @@ code {
 .chip-tool[data-tool="hermes"] { color: light-dark(#b75d24, #f5b076); border-color: light-dark(rgba(183, 93, 36, 0.25), rgba(245, 176, 118, 0.30)); background: light-dark(rgba(183, 93, 36, 0.08), rgba(245, 176, 118, 0.14)); }
 .chip-tool[data-tool="cline"] { color: light-dark(#4355b9, #93a8f8); border-color: light-dark(rgba(67, 85, 185, 0.25), rgba(147, 168, 248, 0.30)); background: light-dark(rgba(67, 85, 185, 0.08), rgba(147, 168, 248, 0.14)); }
 .chip-tool[data-tool="opencode"] { color: light-dark(#9a3412, #fb923c); border-color: light-dark(rgba(154, 52, 18, 0.25), rgba(251, 146, 60, 0.30)); background: light-dark(rgba(154, 52, 18, 0.08), rgba(251, 146, 60, 0.14)); }
+.chip-tool[data-tool="cursor"] { color: light-dark(#1d4ed8, #93c5fd); border-color: light-dark(rgba(29, 78, 216, 0.25), rgba(147, 197, 253, 0.30)); background: light-dark(rgba(29, 78, 216, 0.08), rgba(147, 197, 253, 0.14)); }
+.chip-host {
+  font-weight: 500;
+  color: var(--ink-soft);
+  background: var(--panel);
+  border: 1px dashed var(--line-strong);
+}
 .chip.done-ish { color: var(--shipped); background: var(--ok-soft); font-weight: 500; }
 
 /* ---- Idea Grid & Compact Cards (2-Col Equal-Height on Desktop 1080p!) ---- */
@@ -1096,7 +1103,7 @@ code.cmd:hover { border-color: var(--accent); }
 .day { margin: 4px 6px 6px; font-weight: 600; color: var(--muted); font-size: 12px; letter-spacing: .03em; }
 .srow {
   display: grid;
-  grid-template-columns: 50px minmax(0, 200px) 1fr;
+  grid-template-columns: 50px minmax(0, 260px) 1fr;
   gap: 4px 10px;
   padding: 7px 8px;
   border-radius: var(--radius-sm);

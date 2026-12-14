@@ -623,28 +623,30 @@ async function renderSettingsAgent(container) {
   }
 }`;
 
-    const winSetup = `# 推荐：一次持久化配置（写入 %APPDATA%\\kifu-sync\\config.json，IDE 免重启即生效）
-python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-no-proxy
+    const winSetup = `# 推荐：一次持久化配置（含本机设备标签，写入 %APPDATA%\\kifu-sync\\config.json）
+python skills\\kifu-sync\\scripts\\kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-host "win-office" --set-no-proxy
 
 # 备选 PowerShell 环境变量（当前窗口）：
 $env:KIFU_URL = "${baseUrl}"
-$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"`;
+$env:KIFU_API_KEY = "<你的访问密钥或 KIFU_INGEST_KEY>"
+$env:KIFU_HOST = "win-office"`;
 
-    const winRun = `# 1. 增量采集本机全部 8 款 Agent 日志并推送至 Kifu（负责多设备采集）
+    const winRun = `# 1. 增量采集本机全部 9 款 Agent 日志并推送至 Kifu（自动附带设备标签）
 python skills\\kifu-sync\\scripts\\kifu_push.py collect --tool all
 
 # 2.（若已接入远程 MCP 可跳过；内网/离线备选）通过 CLI 拉取并回传提炼结果：
 python skills\\kifu-sync\\scripts\\kifu_push.py pull-pending --limit 5
 python skills\\kifu-sync\\scripts\\kifu_push.py push-analysis result.json --analyzer agent:antigravity`;
 
-    const unixSetup = `# 推荐：一次持久化配置（写入 ~/.config/kifu-sync/config.json，权限 600）
-python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>"
+    const unixSetup = `# 推荐：一次持久化配置（含本机设备标签，写入 ~/.config/kifu-sync/config.json，权限 600）
+python3 skills/kifu-sync/scripts/kifu_push.py config --set-url "${baseUrl}" --set-key "<你的访问密钥或 KIFU_INGEST_KEY>" --set-host "ubuntu-dev"
 
 # 备选 bash / zsh 环境变量：
 export KIFU_URL="${baseUrl}"
-export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"`;
+export KIFU_API_KEY="<你的访问密钥或 KIFU_INGEST_KEY>"
+export KIFU_HOST="ubuntu-dev"`;
 
-    const unixRun = `# 1. 增量采集本机全部 8 款 Agent 日志并推送至 Kifu（负责多设备采集）
+    const unixRun = `# 1. 增量采集本机全部 9 款 Agent 日志并推送至 Kifu（自动附带设备标签）
 python3 skills/kifu-sync/scripts/kifu_push.py collect --tool all
 
 # 2.（若已接入远程 MCP 可跳过；内网/离线备选）通过 CLI 拉取并回传提炼结果：
@@ -667,8 +669,8 @@ python3 skills/kifu-sync/scripts/kifu_push.py push-analysis result.json --analyz
         <p>Kifu 内置 <b>Streamable HTTP MCP</b>（共 11 个工具，覆盖查询、提炼与跨会话汇总）及免依赖 <b>OAuth 2.1 + PKCE + 动态客户端注册</b>。点击复制端点地址：</p>
         <pre class="hub-code" data-copy>${esc(mcpUrl)}</pre>
         <ul class="u-plain-list">
-          <li><b>Google Gemini（网页版 / Windows 官方桌面端）</b>：需将 Kifu 通过 HTTPS 反代或 Cloudflare Tunnel 暴露公网域名并加入 <code>allowed_hosts</code>，在 Gemini <b>Connected Apps → Add a custom app</b> 中填入上方 <code>/mcp</code> 地址，弹窗中输入 <code>KIFU_AUTH_KEY</code> 完成一次 OAuth 授权后即可直接让 Gemini 提炼待分析会话与汇总跨端想法。</li>
-          <li><b>IDE / 本地 MCP 客户端（Antigravity / Cursor / Claude Code 等）</b>：可直接配置 Bearer 密钥免 OAuth 交互：</li>
+          <li><b>Google Gemini（网页版 / Windows 官方桌面端 · 支持多账号区分）</b>：将 Kifu 通过 HTTPS 暴露并加入 <code>allowed_hosts</code> 后，在 Gemini <b>Connected Apps → Add a custom app</b> 填入上方 <code>/mcp</code> 地址；弹窗输入 <code>KIFU_AUTH_KEY</code> 时可顺手填写<b>「设备 / 账号标签」</b>（如 <code>gemini-个人</code>、<code>gemini-工作</code>），或在地址后追加 <code>?source=gemini-work</code>，后续归档会话即自动打上对应账号标签。</li>
+          <li><b>IDE / 本地 MCP 客户端（Antigravity / Cursor / Claude Code 等）</b>：可直接配置 Bearer 密钥（可在 URL 追加 <code>?source=设备名</code> 标注来源）：</li>
         </ul>
         <pre class="hub-code" data-copy>${esc(mcpBearerSnippet)}</pre>
       </div>

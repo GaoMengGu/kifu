@@ -116,6 +116,7 @@ async function openSessionDrawer(sid) {
     }
     actionsEl.innerHTML = `
       ${toolChip(s.tool || "claude")}
+      ${hostChip(s.host || cached?.host || "")}
       <span class="chip">${esc(cached?.project || s.project || "未归类")}</span>
       ${cached?.pipeline ? pipeBadge(cached.pipeline) : ""}
       <button type="button" class="btn btn-ghost btn-xs" data-assign-session-project="${esc(s.id)}">改项目</button>

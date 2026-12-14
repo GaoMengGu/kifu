@@ -483,3 +483,183 @@ def test_cursor_sqlite_collector_and_web_chat_export_import(tmp_path, monkeypatc
     with db.managed() as dcon:
         tools_found = {r[0] for r in dcon.execute("SELECT tool FROM sessions WHERE tool IN ('chatgpt', 'claude-web')")}
         assert tools_found == {"chatgpt", "claude-web"}
+
+
+def test_device_and_gemini_oauth_account_tagging_and_report_hosts(tmp_path, monkeypatch):
+    import base64
+    import urllib.parse
+
+    from kifu import oauth
+
+    oauth.reset_state()
+    client = _setup_env(tmp_path, monkeypatch)
+    ing = {"Authorization": "Bearer ingest-only-key"}
+    mgmt = {"Authorization": "Bearer mgmt-secret-key"}
+
+    # 1. OAuth 2.1 consent page pre-fills source_label from resource?source=, binds it into access + refresh tokens!
+    dcr = client.post(
+        "/oauth/register",
+        json={"client_name": "Gemini Web", "redirect_uris": ["https://gemini.google.com/oauth/callback"]},
+    )
+    assert dcr.status_code == 201
+    cid = dcr.json()["client_id"]
+    verifier = "v" * 48
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+    get_consent = client.get(
+        "/oauth/authorize",
+        params={
+            "response_type": "code",
+            "client_id": cid,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "st1",
+            "resource": "http://127.0.0.1/mcp?source=gemini-prefill",
+        },
+    )
+    assert get_consent.status_code == 200 and 'value="gemini-prefill"' in get_consent.text
+
+    post_consent = client.post(
+        "/oauth/authorize",
+        data={
+            "response_type": "code",
+            "client_id": cid,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "st1",
+            "resource": "http://127.0.0.1/mcp",
+            "scope": "mcp",
+            "key": "mgmt-secret-key",
+            "source_label": "gemini-工作",
+            "action": "approve",
+        },
+        follow_redirects=False,
+    )
+    assert post_consent.status_code == 302
+    code = urllib.parse.parse_qs(urllib.parse.urlsplit(post_consent.headers["location"]).query)["code"][0]
+
+    tok = client.post(
+        "/oauth/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": cid,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "code": code,
+            "code_verifier": verifier,
+        },
+    ).json()
+    oa_headers = {"Authorization": f"Bearer {tok['access_token']}"}
+
+    # Archive via OAuth token WITHOUT explicit host -> automatically tagged 'gemini-工作'
+    r1 = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "kifu_push_analysis",
+                "arguments": {
+                    "analyzer": "agent:gemini",
+                    "analyses": [
+                        {
+                            "session_id": "gem-work-01",
+                            "project": "kifu",
+                            "title": "Gemini 工作账号归档",
+                            "threads": [{"title": "多账号来源自动标记", "kind": "idea", "status": "started", "summary": "测试 OAuth 令牌账号标签。"}],
+                        }
+                    ],
+                },
+            },
+        },
+        headers=oa_headers,
+    )
+    assert r1.status_code == 200 and r1.json()["result"]["isError"] is False
+
+    # Refresh token MUST preserve source_label='gemini-工作'!
+    refreshed = client.post(
+        "/oauth/token",
+        data={"grant_type": "refresh_token", "client_id": cid, "refresh_token": tok["refresh_token"]},
+    ).json()
+    oa_headers2 = {"Authorization": f"Bearer {refreshed['access_token']}"}
+    r2 = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "kifu_push_analysis",
+                "arguments": {
+                    "analyzer": "agent:gemini",
+                    "analyses": [
+                        {
+                            "session_id": "gem-work-02",
+                            "project": "kifu",
+                            "title": "刷新令牌后续期归档",
+                            "threads": [{"title": "刷新续期保留账号标签", "kind": "idea", "status": "proposed", "summary": "确认 refresh_token 透传 src。"}],
+                        }
+                    ],
+                },
+            },
+        },
+        headers=oa_headers2,
+    )
+    assert r2.status_code == 200 and r2.json()["result"]["isError"] is False
+
+    # 2. Bearer key + ?source= URL query fallback AND explicit item.host override
+    r3 = client.post(
+        "/mcp?source=win-office",
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "kifu_push_analysis",
+                "arguments": {
+                    "analyses": [
+                        {
+                            "session_id": "win-sess-01",
+                            "project": "kifu",
+                            "title": "URL source 兜底",
+                            "threads": [{"title": "设备标签筛选验证", "kind": "idea", "status": "started", "summary": "来自 ?source=win-office"}],
+                        },
+                        {
+                            "session_id": "mac-sess-01",
+                            "host": "mac-pro",
+                            "project": "kifu",
+                            "title": "显式 host 覆盖",
+                            "threads": [{"title": "显式覆盖设备标签", "kind": "idea", "status": "started", "summary": "显式 host 优先"}],
+                        },
+                    ]
+                },
+            },
+        },
+        headers=ing,
+    )
+    assert r3.status_code == 200 and r3.json()["result"]["isError"] is False
+
+    # 3. Verify SQLite hosts + /api/report stats.hosts & line.hosts
+    with db.managed() as dcon:
+        host_map = dict(dcon.execute("SELECT id, host FROM sessions").fetchall())
+    assert host_map["gem-work-01"] == "gemini-工作"
+    assert host_map["gem-work-02"] == "gemini-工作"
+    assert host_map["win-sess-01"] == "win-office"
+    assert host_map["mac-sess-01"] == "mac-pro"
+
+    rep = client.get("/api/report", headers=mgmt).json()
+    assert {"gemini-工作", "win-office", "mac-pro"}.issubset(set(rep["stats"]["hosts"]))
+    assert any("gemini-工作" in (l.get("hosts") or []) for l in rep["lines"])
+
+    # 4. Verify kifu_push.py _resolve_host precedence (CLI > KIFU_HOST/KIFU_DEVICE > config > hostname)
+    push = _load_push_cli()
+    monkeypatch.delenv("KIFU_HOST", raising=False)
+    monkeypatch.delenv("KIFU_DEVICE", raising=False)
+    assert push._resolve_host(None, {"host": "cfg-box"}) == "cfg-box"
+    monkeypatch.setenv("KIFU_DEVICE", "env-dev")
+    assert push._resolve_host(None, {"host": "cfg-box"}) == "env-dev"
+    monkeypatch.setenv("KIFU_HOST", "env-host")
+    assert push._resolve_host(None, {"host": "cfg-box"}) == "env-host"
+    assert push._resolve_host("cli-host", {"host": "cfg-box"}) == "cli-host"
